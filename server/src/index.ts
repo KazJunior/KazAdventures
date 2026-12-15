@@ -16,15 +16,50 @@ dotenv.config();
 
 const app = express();
 const PORT = Number(process.env.PORT ?? 3001);
-const CLIENT_URL = process.env.CLIENT_URL ?? 'http://localhost:5173';
+
+const normalizeOrigin = (url: string) => url.trim().replace(/\/+$/, '');
+
+const allowedOrigins = Array.from(
+  new Set(
+    [
+      ...(process.env.CLIENT_URL ? process.env.CLIENT_URL.split(',') : []),
+      'https://kaz-adventures-psi.vercel.app',
+      'https://kaz-adventures-kazjuniors-projects.vercel.app',
+      'http://localhost:5173',
+      'http://127.0.0.1:5173',
+    ]
+      .map(normalizeOrigin)
+      .filter(Boolean)
+  )
+);
 
 app.use(
   cors({
-    origin: [CLIENT_URL, 'http://localhost:5173', 'http://127.0.0.1:5173'],
+    origin: (origin, callback) => {
+      // Allow non-browser / same-origin proxy requests (no Origin header)
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      const normalized = normalizeOrigin(origin);
+      if (allowedOrigins.includes(normalized)) {
+        callback(null, true);
+        return;
+      }
+      callback(null, false);
+    },
     credentials: true,
   })
 );
 app.use(express.json());
+
+app.get('/', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'kaz-adventures-api',
+    timestamp: new Date().toISOString(),
+  });
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -49,6 +84,10 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 // Validate JWT_SECRET configuration on startup (warns in dev if missing)
 getJwtSecret();
 
-app.listen(PORT, () => {
-  console.log(`⚔️  KazAdventures API rodando em http://localhost:${PORT}`);
-});
+if (process.env.VERCEL !== '1') {
+  app.listen(PORT, () => {
+    console.log(`⚔️  KazAdventures API rodando em http://localhost:${PORT}`);
+  });
+}
+
+export default app;

@@ -2,7 +2,7 @@
   "rewrites": [
     {
       "source": "/api/:path*",
-      "destination": "https://COLE-AQUI-A-URL-DO-SEU-SERVER.vercel.app/api/:path*"
+      "destination": "https://server-vert-nine-64.vercel.app/api/:path*"
     },
     {
       "source": "/(.*)",
