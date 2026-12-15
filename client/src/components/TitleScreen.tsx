@@ -1,0 +1,462 @@
+import { useState } from 'react';
+import {
+  BookOpen,
+  Clock,
+  Compass,
+  Crosshair,
+  Heart,
+  Loader2,
+  LogIn,
+  LogOut,
+  Play,
+  Settings,
+  Shield,
+  Sparkles,
+  Swords,
+  Trophy,
+  User,
+  Volume2,
+  VolumeX,
+  Wand2,
+  X,
+} from 'lucide-react';
+import { HERO_CLASSES } from '../data/gameData';
+import { useAuthStore } from '../store/authStore';
+import { useBattleStore } from '../store/battleStore';
+import { sound } from '../utils/sound';
+
+function ClassIcon({ name, className }: { name: string; className?: string }) {
+  if (name === 'Cavaleiro') return <Shield className={className} />;
+  if (name === 'Curandeiro') return <Heart className={className} />;
+  if (name === 'Arqueira') return <Crosshair className={className} />;
+  return <Wand2 className={className} />;
+}
+
+export function TitleScreen() {
+  const user = useAuthStore((s) => s.user);
+  const isAuthenticated = useAuthStore((s) => s.isAuthenticated);
+  const restoringSession = useAuthStore((s) => s.restoringSession);
+  const activeRunSummary = useAuthStore((s) => s.activeRunSummary);
+  const openAuthModal = useAuthStore((s) => s.openAuthModal);
+  const logout = useAuthStore((s) => s.logout);
+
+  const isBusy = useBattleStore((s) => s.isBusy);
+  const errorMessage = useBattleStore((s) => s.errorMessage);
+  const goToPartySetup = useBattleStore((s) => s.goToPartySetup);
+  const resumeActiveRun = useBattleStore((s) => s.resumeActiveRun);
+  const openLeaderboard = useBattleStore((s) => s.openLeaderboard);
+  const returnToMenu = useBattleStore((s) => s.returnToMenu);
+
+  const [muted, setMuted] = useState(() => sound.isMuted());
+  const [guideOpen, setGuideOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+
+  const handleToggleMute = () => {
+    const nextMuted = sound.toggleMute();
+    setMuted(nextMuted);
+  };
+
+  const handlePrimaryPlay = () => {
+    sound.playClick();
+    if (!isAuthenticated) {
+      openAuthModal('login', 'play');
+      return;
+    }
+    goToPartySetup();
+  };
+
+  const handleContinueJourney = async () => {
+    sound.playClick();
+    await resumeActiveRun();
+  };
+
+  const handleNewExpedition = () => {
+    sound.playClick();
+    if (!isAuthenticated) {
+      openAuthModal('login', 'setup');
+      return;
+    }
+    goToPartySetup();
+  };
+
+  const handleLogout = () => {
+    sound.playClick();
+    logout();
+    returnToMenu();
+  };
+
+  return (
+    <div className="relative z-10 flex min-h-screen w-full flex-col justify-between overflow-x-hidden">
+      {/* Soft cinematic radial + bottom dark vignette letting the 3D forest breathe */}
+      <div
+        className="pointer-events-none fixed inset-0 z-0"
+        style={{
+          background:
+            'radial-gradient(circle at 50% 42%, rgba(6, 15, 13, 0.08) 0%, rgba(4, 10, 12, 0.56) 62%, rgba(2, 6, 10, 0.88) 100%)',
+        }}
+      />
+      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-0 h-64 bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-transparent" />
+
+      {/* ================================================================= */}
+      {/* TOP BAR: Profile / Auth Pill + Discreet Audio Toggle              */}
+      {/* ================================================================= */}
+      <header className="relative z-20 flex items-center justify-end gap-2.5 p-5 sm:px-8 sm:pt-6">
+        {restoringSession ? (
+          <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-slate-950/65 px-4 py-2 text-xs text-slate-300 backdrop-blur-md">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" />
+            Restaurando sessão...
+          </div>
+        ) : isAuthenticated && user ? (
+          <div className="flex items-center gap-2 rounded-full border border-emerald-400/30 bg-slate-950/72 pl-2 pr-2 py-1.5 backdrop-blur-md shadow-xl">
+            <div className="flex h-7 w-7 items-center justify-center rounded-full bg-gradient-to-br from-emerald-500/30 to-amber-500/25 border border-emerald-400/50 text-emerald-200">
+              <User className="h-3.5 w-3.5" />
+            </div>
+            <span className="pr-1.5 text-xs font-bold text-slate-100">
+              @{user.username}
+            </span>
+            <span className="h-4 w-px bg-white/12" />
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold text-slate-300 hover:bg-rose-500/20 hover:text-rose-200 transition"
+            >
+              <LogOut className="h-3 w-3" />
+              Sair
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={() => {
+              sound.playClick();
+              openAuthModal('login', 'none');
+            }}
+            className="inline-flex items-center gap-2 rounded-full border border-emerald-400/35 bg-slate-950/72 px-4 py-2 text-xs font-bold text-emerald-100 backdrop-blur-md shadow-xl hover:border-amber-300/70 hover:bg-slate-900/90 transition"
+          >
+            <LogIn className="h-3.5 w-3.5 text-emerald-300" />
+            Entrar / Criar Conta
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={handleToggleMute}
+          title={muted ? 'Ativar áudio' : 'Silenciar áudio'}
+          className={`flex h-9 w-9 items-center justify-center rounded-full border backdrop-blur-md shadow-xl transition ${
+            muted
+              ? 'border-rose-400/40 bg-rose-950/60 text-rose-300 hover:bg-rose-900/70'
+              : 'border-white/15 bg-slate-950/72 text-slate-200 hover:border-emerald-400/50 hover:text-emerald-200'
+          }`}
+        >
+          {muted ? (
+            <VolumeX className="h-4 w-4" />
+          ) : (
+            <Volume2 className="h-4 w-4" />
+          )}
+        </button>
+      </header>
+
+      {/* ================================================================= */}
+      {/* CENTER HEROIC LOGO & PRIMARY ACTIONS (No Heavy Card!)             */}
+      {/* ================================================================= */}
+      <section className="relative z-20 flex flex-1 flex-col items-center justify-center px-6 text-center -mt-6">
+        <div className="mb-3 inline-flex items-center gap-2 text-[11px] font-bold uppercase tracking-[0.3em] text-emerald-300/85 drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
+          <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+          RPG Roguelike por Turnos
+          <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+        </div>
+
+        <h1
+          className="font-display text-5xl sm:text-6xl md:text-7xl font-black tracking-[0.08em] text-transparent bg-clip-text bg-gradient-to-b from-amber-100 via-amber-300 to-emerald-400 select-none"
+          style={{
+            filter:
+              'drop-shadow(0 6px 28px rgba(16, 185, 129, 0.35)) drop-shadow(0 2px 10px rgba(0, 0, 0, 0.95))',
+          }}
+        >
+          KAZADVENTURES
+        </h1>
+
+        <p className="mt-3 max-w-xl text-sm sm:text-base font-medium text-slate-200/92 drop-shadow-[0_2px_8px_rgba(0,0,0,0.95)]">
+          Aventura Roguelike Tática nas Terras Sombrias
+        </p>
+
+        {errorMessage && (
+          <div className="mt-5 max-w-md rounded-xl border border-rose-500/50 bg-rose-950/85 px-4 py-2 text-xs text-rose-200 backdrop-blur-md shadow-xl">
+            {errorMessage}
+          </div>
+        )}
+
+        {/* Primary Action Area */}
+        <div className="mt-10 flex flex-col items-center gap-3 w-full max-w-sm">
+          {isAuthenticated && activeRunSummary ? (
+            <>
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={() => void handleContinueJourney()}
+                className="group w-full flex flex-col items-center justify-center rounded-2xl border border-emerald-300/60 bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-500 px-8 py-4 text-slate-950 shadow-[0_0_36px_rgba(16,185,129,0.42)] hover:brightness-110 active:scale-[0.99] transition disabled:opacity-60"
+              >
+                <span className="inline-flex items-center gap-2.5 font-display text-lg font-black tracking-wide">
+                  {isBusy ? (
+                    <Loader2 className="h-5 w-5 animate-spin" />
+                  ) : (
+                    <Play className="h-5 w-5 fill-slate-950" />
+                  )}
+                  Continuar Jornada
+                </span>
+                <span className="mt-0.5 inline-flex items-center gap-1.5 text-xs font-bold text-slate-900/85">
+                  <Compass className="h-3.5 w-3.5" />
+                  Ato {activeRunSummary.currentAct ?? 1} • {activeRunSummary.biome} •{' '}
+                  {activeRunSummary.currentStage}/{activeRunSummary.maxStages}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={handleNewExpedition}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-white/20 bg-slate-950/68 px-6 py-3 text-sm font-bold text-slate-100 backdrop-blur-md hover:border-amber-400/65 hover:bg-slate-900/85 hover:text-amber-200 transition"
+              >
+                <Swords className="h-4 w-4 text-amber-300" />
+                Nova Expedição
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={isBusy || restoringSession}
+              onClick={handlePrimaryPlay}
+              className="group w-full sm:w-72 inline-flex items-center justify-center gap-3 rounded-2xl border border-amber-200/70 bg-gradient-to-r from-amber-500 via-orange-400 to-amber-500 px-10 py-4 font-display text-xl font-black tracking-wider text-slate-950 shadow-[0_0_40px_rgba(245,158,11,0.45)] hover:brightness-110 hover:scale-[1.02] active:scale-[0.99] transition disabled:opacity-60"
+            >
+              <Play className="h-5 w-5 fill-slate-950 transition-transform group-hover:translate-x-0.5" />
+              JOGAR
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* ================================================================= */}
+      {/* BOTTOM BAR: Compact Secondary Buttons + Discreet v1.0 Tag         */}
+      {/* ================================================================= */}
+      <footer className="relative z-20 flex flex-col sm:flex-row items-center justify-between gap-4 px-6 pb-6 pt-4">
+        <span className="font-mono text-[11px] font-semibold text-slate-400/70 select-none sm:w-32">
+          v1.0
+        </span>
+
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              sound.playClick();
+              void openLeaderboard();
+            }}
+            className="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-slate-950/68 px-4 py-2 text-xs font-bold text-slate-200 backdrop-blur-md hover:border-amber-400/55 hover:text-amber-200 hover:bg-slate-900/85 transition"
+          >
+            <Trophy className="h-3.5 w-3.5 text-amber-400" />
+            Ranking
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              sound.playClick();
+              setGuideOpen(true);
+            }}
+            className="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-slate-950/68 px-4 py-2 text-xs font-bold text-slate-200 backdrop-blur-md hover:border-emerald-400/55 hover:text-emerald-200 hover:bg-slate-900/85 transition"
+          >
+            <BookOpen className="h-3.5 w-3.5 text-emerald-400" />
+            Guia / Classes
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              sound.playClick();
+              setSettingsOpen(true);
+            }}
+            className="inline-flex items-center gap-2 rounded-xl border border-white/12 bg-slate-950/68 px-4 py-2 text-xs font-bold text-slate-200 backdrop-blur-md hover:border-sky-400/55 hover:text-sky-200 hover:bg-slate-900/85 transition"
+          >
+            <Settings className="h-3.5 w-3.5 text-sky-400" />
+            Configurações
+          </button>
+        </div>
+
+        <div className="hidden sm:block sm:w-32" />
+      </footer>
+
+      {/* ================================================================= */}
+      {/* QUICK GUIDE / CLASSES MODAL                                       */}
+      {/* ================================================================= */}
+      {guideOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 py-6 backdrop-blur-md overflow-y-auto">
+          <div className="w-full max-w-2xl my-auto overflow-hidden rounded-2xl border border-emerald-400/25 bg-slate-950/94 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/10 px-6 py-4 bg-gradient-to-r from-emerald-500/15 to-amber-500/10">
+              <div className="flex items-center gap-2.5">
+                <BookOpen className="h-5 w-5 text-emerald-300" />
+                <h2 className="font-display text-lg font-bold text-slate-100">
+                  Guia do Aventureiro & Classes
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  sound.playClick();
+                  setGuideOpen(false);
+                }}
+                className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-400 hover:text-white transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-5 p-6 max-h-[72vh] overflow-y-auto">
+              {/* Tactical Mechanics */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="rounded-xl border border-sky-400/25 bg-sky-950/25 p-3.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-sky-300 mb-1">
+                    <Sparkles className="h-3.5 w-3.5" /> Ação Foco
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Reduz em <strong>40%</strong> todo dano recebido até o
+                    próximo turno do herói e restaura <strong>+2 Mana</strong>.
+                    Essencial contra ataques carregados do Chefe!
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-amber-400/25 bg-amber-950/25 p-3.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-amber-300 mb-1">
+                    <Clock className="h-3.5 w-3.5" /> Cooldowns
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Habilidades especiais entram em recarga por 1 a 3 turnos.
+                    Ataques básicos (0 Mana) nunca têm recarga e todas as skills
+                    resetam ao iniciar um novo estágio.
+                  </p>
+                </div>
+
+                <div className="rounded-xl border border-emerald-400/25 bg-emerald-950/25 p-3.5">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-300 mb-1">
+                    <Compass className="h-3.5 w-3.5" /> Eventos & Marcos
+                  </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Escolhas pós-combate criam consequências reais até o Chefe
+                    (8/8). Suba de nível para alocar atributos e desbloquear
+                    skills épicas nos níveis 5, 10 e 15!
+                  </p>
+                </div>
+              </div>
+
+              {/* 4 Classes Summary */}
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2.5">
+                  As 4 Classes Jogáveis
+                </h3>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {HERO_CLASSES.map((cls) => (
+                    <div
+                      key={cls.name}
+                      className="rounded-xl border border-white/10 bg-slate-900/75 p-3.5"
+                    >
+                      <div className="flex items-center gap-2 mb-1.5">
+                        <span
+                          className="flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-slate-950/80"
+                          style={{ color: cls.accentColor }}
+                        >
+                          <ClassIcon name={cls.name} className="h-4 w-4" />
+                        </span>
+                        <div>
+                          <div className="text-xs font-bold text-slate-100">
+                            {cls.name}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            {cls.role}
+                          </div>
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-slate-300 leading-snug">
+                        {cls.description}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* QUICK SETTINGS MODAL                                              */}
+      {/* ================================================================= */}
+      {settingsOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-md">
+          <div className="w-full max-w-sm overflow-hidden rounded-2xl border border-white/15 bg-slate-950/94 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-white/10 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <Settings className="h-4 w-4 text-sky-400" />
+                <h2 className="font-display text-sm font-bold text-slate-100">
+                  Configurações
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  sound.playClick();
+                  setSettingsOpen(false);
+                }}
+                className="rounded-lg border border-white/10 bg-white/5 p-1 text-slate-400 hover:text-white transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 p-5">
+              <button
+                type="button"
+                onClick={handleToggleMute}
+                className={`w-full flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-xs font-bold transition ${
+                  muted
+                    ? 'border-rose-500/40 bg-rose-950/40 text-rose-200'
+                    : 'border-emerald-400/40 bg-emerald-950/35 text-emerald-200'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  {muted ? (
+                    <VolumeX className="h-4 w-4 text-rose-400" />
+                  ) : (
+                    <Volume2 className="h-4 w-4 text-emerald-400" />
+                  )}
+                  Efeitos Sonoros (Web Audio)
+                </span>
+                <span className="font-mono text-[10px] uppercase">
+                  {muted ? 'Mudo' : 'Ativo'}
+                </span>
+              </button>
+
+              {isAuthenticated && user && (
+                <div className="rounded-xl border border-white/10 bg-slate-900/75 px-3.5 py-2.5 text-xs text-slate-300 flex items-center justify-between">
+                  <span>
+                    Sessão ativa:{' '}
+                    <strong className="text-emerald-300">@{user.username}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSettingsOpen(false);
+                      handleLogout();
+                    }}
+                    className="text-[11px] font-bold text-rose-300 hover:text-rose-200"
+                  >
+                    Sair
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default TitleScreen;

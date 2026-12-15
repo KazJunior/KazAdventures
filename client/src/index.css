@@ -1,0 +1,60 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    min-height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #0b0e14;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+}
+
+/* Custom sleek scrollbar for combat log & modals */
+::-webkit-scrollbar {
+  width: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.4);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.3);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(245, 158, 11, 0.5);
+}
+
+/* Marching dashed ink trail animation for ExpeditionMap */
+@keyframes ink-march {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-ink-march {
+  animation: ink-march 1.15s linear infinite;
+}
+
+@keyframes pawn-idle {
+  0%,
+  100% {
+    transform: translate(-50%, -100%) translateY(0px);
+  }
+  50% {
+    transform: translate(-50%, -100%) translateY(-3px);
+  }
+}
+
+.animate-pawn-idle {
+  animation: pawn-idle 2.2s ease-in-out infinite;
+}
