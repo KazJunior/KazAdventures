@@ -9,17 +9,23 @@ import {
   runs,
   runEventsLog,
   playerUnlockedClasses,
+  playerDiscoveredRecipes,
   type RoomRow,
   type RoomMemberRow,
   type RunRow,
 } from '../db/schema.js';
+import { seedCraftingRecipes } from '../db/seedCraftingRecipes.js';
 import { requireAuth } from '../middleware/requireAuth.js';
 import {
   buildRoomPusherPayload,
   notifyClassUnlocked,
   notifyRoomUpdate,
 } from '../lib/pusher.js';
-import { getPlayerUnlockedClasses } from '../utils/auth.js';
+import {
+  getDiscoveredRecipesForPlayer,
+  getPlayerUnlockedClasses,
+} from '../utils/auth.js';
+import { generatePlayerShopStock } from '../../../shared/utils/shopGenerator.js';
 import {
   mapLearnedSkillsOnEvolution,
   resolveLearnedClassSkillIds,
@@ -74,6 +80,8 @@ import {
 } from '../../../shared/data/biomes.js';
 import {
   getEquipmentDef,
+  getMaterialDef,
+  getRecipeDef,
   pickRandomCraftableEquipment,
 } from '../../../shared/data/itemsAndCrafting.js';
 import {
@@ -1311,6 +1319,11 @@ const playerActionSchema = z.discriminatedUnion('action', [
     action: z.literal('shop_buy_consumable'),
     item: inventoryItemSchema,
     price: z.number().int().min(0),
+  }),
+  z.object({
+    action: z.literal('buy_shop_offer'),
+    offerId: z.string().min(1),
+    replaceExistingArtifact: z.boolean().optional(),
   }),
   z.object({
     action: z.literal('shop_buy_relic'),
@@ -3225,6 +3238,29 @@ router.post('/:code/vote', async (req, res, next) => {
               nextReady = {};
             }
           } else if (targetNode.type === 'shop') {
+            const shopAct = updatedRun.currentAct ?? 1;
+            const shopBiome = resolveBiomeId(
+              updatedRun.currentBiome ||
+                updatedRun.mapStateJson?.biomeId ||
+                updatedRun.biome,
+              shopAct
+            );
+            const stockByPlayer: Record<
+              string,
+              ReturnType<typeof generatePlayerShopStock>
+            > = {};
+            for (const m of members) {
+              const knownRecipes = await getDiscoveredRecipesForPlayer(
+                m.playerId
+              );
+              const currentArt = getActiveArtifactFromList(m.relicsJson);
+              stockByPlayer[m.playerId] = generatePlayerShopStock({
+                act: shopAct,
+                biome: shopBiome,
+                knownRecipeIds: knownRecipes,
+                currentArtifactId: currentArt?.id ?? null,
+              });
+            }
             nextSync = {
               ...nextSync,
               screenPhase: 'shop',
@@ -3232,6 +3268,10 @@ router.post('/:code/vote', async (req, res, next) => {
               activeEvent: null,
               activeNodeId: targetNode.id,
               activeNodeType: 'shop',
+              shopState: {
+                nodeId: targetNode.id,
+                stockByPlayer,
+              },
             };
             nextReady = { phase: 'shop', readyPlayerIds: [] };
           } else if (targetNode.type === 'campfire') {
@@ -3881,8 +3921,229 @@ router.post('/:code/player-action', async (req, res, next) => {
     const body = parsed.data;
     let updatedRun = run;
     let nextSync: RoomSyncState = room.syncStateJson ?? { screenPhase: 'map' };
+    let discoveredRecipeIdsResponse: string[] | undefined;
 
-    if (body.action === 'shop_buy_consumable') {
+    if (body.action === 'buy_shop_offer') {
+      const shopState = nextSync.shopState;
+      const myOffers = shopState?.stockByPlayer?.[authUser.id];
+      if (!shopState || !Array.isArray(myOffers)) {
+        res.status(409).json({
+          error: 'O estoque pessoal desta loja não está disponível.',
+        });
+        return;
+      }
+
+      const offerIdx = myOffers.findIndex((o) => o.offerId === body.offerId);
+      if (offerIdx === -1) {
+        res.status(404).json({
+          error: 'Oferta não encontrada na sua vitrine pessoal da loja.',
+        });
+        return;
+      }
+
+      const offer = myOffers[offerIdx];
+      if (offer.purchased) {
+        res.status(409).json({ error: 'Esta oferta já foi comprada.' });
+        return;
+      }
+
+      if (member.gold < offer.price) {
+        res
+          .status(400)
+          .json({ error: 'Ouro insuficiente para comprar esta oferta.' });
+        return;
+      }
+
+      // Pre-validate item definitions & 1-artifact rule before mutating DB
+      if (offer.kind === 'equipment') {
+        const eqDef = getEquipmentDef(offer.itemId);
+        if (!eqDef || !eqDef.isCraftable || eqDef.rarity === 'exclusive') {
+          res.status(400).json({ error: 'Equipamento inválido para venda na loja.' });
+          return;
+        }
+      } else if (offer.kind === 'material') {
+        if (!getMaterialDef(offer.itemId)) {
+          res.status(400).json({ error: 'Material inválido para venda na loja.' });
+          return;
+        }
+      } else if (offer.kind === 'recipe') {
+        if (!getRecipeDef(offer.itemId)) {
+          res.status(400).json({ error: 'Receita inválida para venda na loja.' });
+          return;
+        }
+        await seedCraftingRecipes();
+      } else if (offer.kind === 'artifact') {
+        const relicDef = RELICS_CATALOG.find((r) => r.id === offer.itemId);
+        if (!relicDef) {
+          res.status(404).json({ error: 'Artefato não encontrado no catálogo.' });
+          return;
+        }
+        const currentArtifact = getActiveArtifactFromList(member.relicsJson);
+        if (currentArtifact && currentArtifact.id === relicDef.id) {
+          res.status(409).json({
+            code: 'ARTIFACT_ALREADY_EQUIPPED',
+            error: 'Você já possui este artefato equipado.',
+          });
+          return;
+        }
+        if (
+          currentArtifact &&
+          (member.relicsJson?.length ?? 0) >= MAX_ARTIFACTS_PER_PLAYER &&
+          body.replaceExistingArtifact !== true
+        ) {
+          res.status(409).json({
+            code: 'ARTIFACT_REPLACEMENT_REQUIRED',
+            requiresConfirmation: true,
+            currentArtifactId: currentArtifact.id,
+            error:
+              'Você já tem um artefato equipado. Confirme a substituição para continuar.',
+          });
+          return;
+        }
+      }
+
+      // Mark offer purchased in player's personal stock
+      const nextPlayerOffers = myOffers.map((o, idx) =>
+        idx === offerIdx ? { ...o, purchased: true } : o
+      );
+      nextSync = {
+        ...nextSync,
+        shopState: {
+          ...shopState,
+          stockByPlayer: {
+            ...shopState.stockByPlayer,
+            [authUser.id]: nextPlayerOffers,
+          },
+        },
+      };
+
+      // Atomic transaction: deduct gold, deliver item/material/recipe/artifact, update run if artifact
+      await db.transaction(async (tx) => {
+        if (offer.kind === 'equipment') {
+          const nextBag: EquipmentInstance[] = [
+            ...(member.equipmentBagJson ?? []),
+            { instanceId: crypto.randomUUID(), itemId: offer.itemId },
+          ];
+          await tx
+            .update(roomMembers)
+            .set({
+              gold: member.gold - offer.price,
+              equipmentBagJson: nextBag,
+            })
+            .where(eq(roomMembers.id, member.id));
+        } else if (offer.kind === 'material') {
+          const nextMaterials = mergeMaterialStacks(
+            member.materialsJson ?? [],
+            [{ materialId: offer.itemId, quantity: Math.max(1, offer.quantity) }]
+          );
+          await tx
+            .update(roomMembers)
+            .set({
+              gold: member.gold - offer.price,
+              materialsJson: nextMaterials,
+            })
+            .where(eq(roomMembers.id, member.id));
+        } else if (offer.kind === 'recipe') {
+          await tx
+            .update(roomMembers)
+            .set({
+              gold: member.gold - offer.price,
+            })
+            .where(eq(roomMembers.id, member.id));
+          await tx
+            .insert(playerDiscoveredRecipes)
+            .values({
+              playerId: authUser.id,
+              recipeId: offer.itemId,
+            })
+            .onConflictDoNothing();
+        } else if (offer.kind === 'artifact') {
+          const relicDef = RELICS_CATALOG.find((r) => r.id === offer.itemId)!;
+          const nextRelicsList: RelicDTO[] = [relicDef];
+          const party = (run.statsJson.party ?? []).map((hero) => {
+            const isOwner = hero.ownerPlayerId
+              ? hero.ownerPlayerId === authUser.id
+              : room.hostPlayerId === authUser.id;
+            if (!isOwner) return hero;
+
+            const computed = recalculateServerHeroStats(
+              normalizeClassName(hero.className),
+              hero.level,
+              hero.allocatedStats ?? { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
+              {
+                maxHp: hero.bonusMaxHp,
+                maxMana: hero.bonusMaxMana,
+                atk: hero.bonusAtk,
+                mag: hero.bonusMag,
+                def: hero.bonusDef,
+                res: hero.bonusRes,
+                spd: hero.bonusSpd,
+                crit: hero.bonusCrit,
+              },
+              hero.evolutionId,
+              hero.equipment,
+              relicDef
+            );
+            const hpGain = Math.max(0, computed.maxHp - hero.maxHp);
+            const manaGain = Math.max(0, computed.maxMana - hero.maxMana);
+            return {
+              ...hero,
+              hp:
+                hero.hp > 0
+                  ? Math.max(1, Math.min(computed.maxHp, hero.hp + hpGain))
+                  : 0,
+              maxHp: computed.maxHp,
+              mana: Math.max(0, Math.min(computed.maxMana, hero.mana + manaGain)),
+              maxMana: computed.maxMana,
+              atk: computed.atk,
+              mag: computed.mag,
+              def: computed.def,
+              res: computed.res,
+              spd: computed.spd,
+              crit: computed.crit,
+            };
+          });
+          const leader = party[0];
+
+          await tx
+            .update(roomMembers)
+            .set({
+              gold: member.gold - offer.price,
+              relicsJson: nextRelicsList,
+            })
+            .where(eq(roomMembers.id, member.id));
+
+          const [savedRun] = await tx
+            .update(runs)
+            .set({
+              hp: leader?.hp ?? run.hp,
+              maxHp: leader?.maxHp ?? run.maxHp,
+              mana: leader?.mana ?? run.mana,
+              maxMana: leader?.maxMana ?? run.maxMana,
+              statsJson: {
+                ...run.statsJson,
+                atk: leader?.atk ?? run.statsJson.atk,
+                mag: leader?.mag ?? run.statsJson.mag,
+                def: leader?.def ?? run.statsJson.def,
+                res: leader?.res ?? run.statsJson.res,
+                spd: leader?.spd ?? run.statsJson.spd,
+                crit: leader?.crit ?? run.statsJson.crit,
+                party,
+              },
+              updatedAt: new Date(),
+            })
+            .where(eq(runs.id, run.id))
+            .returning();
+          if (savedRun) updatedRun = savedRun;
+        }
+      });
+
+      if (offer.kind === 'recipe') {
+        discoveredRecipeIdsResponse = await getDiscoveredRecipesForPlayer(
+          authUser.id
+        );
+      }
+    } else if (body.action === 'shop_buy_consumable') {
       if (member.gold < body.price) {
         res.status(400).json({ error: 'Ouro insuficiente para comprar este item.' });
         return;
@@ -4235,6 +4496,9 @@ router.post('/:code/player-action', async (req, res, next) => {
       room: toRoomDTO(updatedRoom),
       members: updatedMembers.map(toMemberDTO),
       run: toRunDTO(updatedRun),
+      ...(discoveredRecipeIdsResponse
+        ? { discoveredRecipeIds: discoveredRecipeIdsResponse }
+        : {}),
     });
   } catch (err) {
     next(err);
@@ -4706,6 +4970,7 @@ router.post('/:code/ready-check', async (req, res, next) => {
               activeEvent: null,
               lastActionEvent: null,
               campfireUsedByPlayerIds: [],
+              shopState: null,
             };
           } else {
             pendingRunUpdate = {
@@ -4882,6 +5147,7 @@ router.post('/:code/ready-check', async (req, res, next) => {
               unlockClassId: null,
               lastActionEvent: null,
               campfireUsedByPlayerIds: [],
+              shopState: null,
             };
           }
         }

@@ -1,38 +1,57 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import { and, asc, desc, eq } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from '../db/index.js';
 import {
   players,
+  playerDiscoveredRecipes,
   runs,
   runEventsLog,
   type PlayerRow,
   type RunRow,
   type RunEventLogRow,
 } from '../db/schema.js';
+import { seedCraftingRecipes } from '../db/seedCraftingRecipes.js';
 import {
   CLASS_TEMPLATES,
   buildInitialPartyStats,
   normalizeClassName,
+  recalculateServerHeroStats,
 } from '../data/classes.js';
 import { requireAuth } from '../middleware/requireAuth.js';
-import { getPlayerUnlockedClasses } from '../utils/auth.js';
+import {
+  getDiscoveredRecipesForPlayer,
+  getPlayerUnlockedClasses,
+} from '../utils/auth.js';
 import { getClassIdFromName } from '../../../shared/data/classes.js';
-import { getAreaConfig } from '../../../shared/data/areas.js';
+import {
+  RELICS_CATALOG,
+  getActiveArtifactFromList,
+  getAreaConfig,
+} from '../../../shared/data/areas.js';
 import { resolveBiomeId } from '../../../shared/data/biomes.js';
+import {
+  getEquipmentDef,
+  getMaterialDef,
+  getRecipeDef,
+} from '../../../shared/data/itemsAndCrafting.js';
+import { generatePlayerShopStock } from '../../../shared/utils/shopGenerator.js';
 import {
   MAP_TOTAL_ROWS,
   generateAreaMap,
   normalizeMapState,
 } from '../../../shared/utils/mapGenerator.js';
-import type {
-  HeroClassName,
-  MapState,
-  NextCombatModifiers,
-  PlayerDTO,
-  RelicDTO,
-  RunDTO,
-  RunEventLogDTO,
+import {
+  mergeMaterialStacks,
+  type HeroClassName,
+  type MapState,
+  type NextCombatModifiers,
+  type PlayerDTO,
+  type RelicDTO,
+  type RunDTO,
+  type RunEventLogDTO,
+  type ShopOffer,
 } from '../../../shared/types/index.js';
 
 const router = Router();
@@ -298,6 +317,20 @@ const mapNodeSchema = z.object({
   bossId: z.string().optional(),
 });
 
+const shopOfferSchema = z.object({
+  offerId: z.string().min(1),
+  kind: z.enum(['equipment', 'recipe', 'material', 'artifact']),
+  itemId: z.string().min(1),
+  quantity: z.number().int().min(1),
+  price: z.number().int().min(0),
+  purchased: z.boolean(),
+});
+
+const roomShopStateSchema = z.object({
+  nodeId: z.string().min(1),
+  stockByPlayer: z.record(z.array(shopOfferSchema)),
+});
+
 const mapStateSchema = z.object({
   act: z.number().int().min(1),
   seed: z.number().int(),
@@ -312,6 +345,12 @@ const mapStateSchema = z.object({
   currentNodeId: z.string(),
   visitedNodeIds: z.array(z.string()),
   completedNodeIds: z.array(z.string()),
+  shopState: roomShopStateSchema.nullable().optional(),
+});
+
+const buySoloShopOfferSchema = z.object({
+  offerId: z.string().min(1),
+  replaceExistingArtifact: z.boolean().optional(),
 });
 
 const nextCombatModifiersSchema = z
@@ -833,6 +872,360 @@ router.post('/:id/events', requireAuth, async (req, res, next) => {
     res.status(201).json({
       eventLog: toEventLogDTO(createdLog),
       run: toRunDTO(updatedRun, player?.username),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/runs/:id/shop-enter - gera (uma única vez por nó) e persiste as 5 ofertas da Loja Solo
+router.post('/:id/shop-enter', requireAuth, async (req, res, next) => {
+  try {
+    const idCheck = uuidSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID da run inválido' });
+      return;
+    }
+
+    const [existingRun] = await db
+      .select()
+      .from(runs)
+      .where(eq(runs.id, idCheck.data))
+      .limit(1);
+
+    if (!existingRun) {
+      res.status(404).json({ error: 'Run não encontrada' });
+      return;
+    }
+
+    if (existingRun.playerId !== req.user!.id) {
+      res.status(403).json({
+        error: 'Você não tem permissão para acessar a loja desta run.',
+      });
+      return;
+    }
+
+    const mapState = existingRun.mapStateJson
+      ? normalizeMapState(existingRun.mapStateJson)
+      : null;
+    if (!mapState) {
+      res.status(400).json({ error: 'Mapa da expedição não encontrado.' });
+      return;
+    }
+
+    const playerId = req.user!.id;
+    const nodeId = mapState.currentNodeId;
+    const existingOffers =
+      mapState.shopState?.nodeId === nodeId
+        ? mapState.shopState.stockByPlayer[playerId]
+        : undefined;
+
+    if (Array.isArray(existingOffers) && existingOffers.length === 5) {
+      const [player] = await db
+        .select()
+        .from(players)
+        .where(eq(players.id, existingRun.playerId))
+        .limit(1);
+      res.json({ run: toRunDTO(existingRun, player?.username) });
+      return;
+    }
+
+    const knownRecipeIds = await getDiscoveredRecipesForPlayer(playerId);
+    const currentArtifact = getActiveArtifactFromList(existingRun.relicsJson);
+    const biomeId = resolveBiomeId(
+      existingRun.currentBiome || mapState.biomeId || existingRun.biome,
+      existingRun.currentAct ?? 1
+    );
+    const offers = generatePlayerShopStock({
+      act: existingRun.currentAct ?? 1,
+      biome: biomeId,
+      knownRecipeIds,
+      currentArtifactId: currentArtifact?.id ?? null,
+    });
+
+    const updatedMapState: MapState = {
+      ...mapState,
+      shopState: {
+        nodeId,
+        stockByPlayer: {
+          [playerId]: offers,
+        },
+      },
+    };
+
+    const [updatedRun] = await db
+      .update(runs)
+      .set({
+        mapStateJson: updatedMapState,
+        updatedAt: new Date(),
+      })
+      .where(eq(runs.id, existingRun.id))
+      .returning();
+
+    const [player] = await db
+      .select()
+      .from(players)
+      .where(eq(players.id, updatedRun.playerId))
+      .limit(1);
+
+    res.json({ run: toRunDTO(updatedRun, player?.username) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/runs/:id/buy-shop-offer - compra uma das 5 ofertas pessoais na Loja Solo
+router.post('/:id/buy-shop-offer', requireAuth, async (req, res, next) => {
+  try {
+    const idCheck = uuidSchema.safeParse(req.params.id);
+    if (!idCheck.success) {
+      res.status(400).json({ error: 'ID da run inválido' });
+      return;
+    }
+
+    const parsed = buySoloShopOfferSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Payload inválido para compra na loja',
+        details: parsed.error.flatten(),
+      });
+      return;
+    }
+
+    const [existingRun] = await db
+      .select()
+      .from(runs)
+      .where(eq(runs.id, idCheck.data))
+      .limit(1);
+
+    if (!existingRun) {
+      res.status(404).json({ error: 'Run não encontrada' });
+      return;
+    }
+
+    if (existingRun.playerId !== req.user!.id) {
+      res.status(403).json({
+        error: 'Você não tem permissão para comprar nesta run.',
+      });
+      return;
+    }
+
+    const playerId = req.user!.id;
+    const mapState = existingRun.mapStateJson
+      ? normalizeMapState(existingRun.mapStateJson)
+      : null;
+    const shopState = mapState?.shopState;
+    const myOffers: ShopOffer[] =
+      shopState?.stockByPlayer?.[playerId] ?? [];
+    const offerIndex = myOffers.findIndex(
+      (o) => o.offerId === parsed.data.offerId
+    );
+
+    if (!mapState || !shopState || offerIndex < 0) {
+      res.status(404).json({
+        error: 'Oferta não encontrada na sua vitrine desta loja.',
+      });
+      return;
+    }
+
+    const offer = myOffers[offerIndex];
+    if (offer.purchased) {
+      res.status(409).json({ error: 'Esta oferta já foi comprada.' });
+      return;
+    }
+
+    if (existingRun.gold < offer.price) {
+      res.status(400).json({
+        error: `Ouro insuficiente (${existingRun.gold}/${offer.price}).`,
+      });
+      return;
+    }
+
+    let relicDef: RelicDTO | null = null;
+    if (offer.kind === 'equipment') {
+      const equipDef = getEquipmentDef(offer.itemId);
+      if (!equipDef || !equipDef.isCraftable || equipDef.rarity === 'exclusive') {
+        res.status(400).json({ error: 'Equipamento inválido para venda na loja.' });
+        return;
+      }
+    } else if (offer.kind === 'material') {
+      if (!getMaterialDef(offer.itemId)) {
+        res.status(400).json({ error: 'Material inválido para venda na loja.' });
+        return;
+      }
+    } else if (offer.kind === 'recipe') {
+      if (!getRecipeDef(offer.itemId)) {
+        res.status(400).json({ error: 'Receita inválida para venda na loja.' });
+        return;
+      }
+    } else if (offer.kind === 'artifact') {
+      relicDef = RELICS_CATALOG.find((r) => r.id === offer.itemId) ?? null;
+      if (!relicDef) {
+        res.status(400).json({ error: 'Artefato inválido para venda na loja.' });
+        return;
+      }
+      const currentArtifact = getActiveArtifactFromList(existingRun.relicsJson);
+      if (currentArtifact && currentArtifact.id === relicDef.id) {
+        res.status(409).json({
+          code: 'ARTIFACT_ALREADY_EQUIPPED',
+          error: 'Você já possui este artefato equipado.',
+        });
+        return;
+      }
+      if (currentArtifact && parsed.data.replaceExistingArtifact !== true) {
+        res.status(409).json({
+          code: 'ARTIFACT_REPLACEMENT_REQUIRED',
+          requiresConfirmation: true,
+          currentArtifactId: currentArtifact.id,
+          error:
+            'Você já tem um artefato. Gostaria de substituí-lo pelo novo?',
+        });
+        return;
+      }
+    }
+
+    if (offer.kind === 'recipe') {
+      await seedCraftingRecipes();
+    }
+
+    const nextOffers = myOffers.map((o, idx) =>
+      idx === offerIndex ? { ...o, purchased: true } : o
+    );
+    const nextMapState: MapState = {
+      ...mapState,
+      shopState: {
+        ...shopState,
+        stockByPlayer: {
+          ...shopState.stockByPlayer,
+          [playerId]: nextOffers,
+        },
+      },
+    };
+
+    const nextGold = Math.max(0, existingRun.gold - offer.price);
+    const nextBag = [...(existingRun.equipmentBagJson ?? [])];
+    let nextMaterials = [...(existingRun.materialsJson ?? [])];
+    let nextRelics: RelicDTO[] = [...(existingRun.relicsJson ?? [])];
+    let nextStats = existingRun.statsJson;
+    let nextHp = existingRun.hp;
+    let nextMaxHp = existingRun.maxHp;
+    let nextMana = existingRun.mana;
+    let nextMaxMana = existingRun.maxMana;
+    let discoveredRecipeIds: string[] | undefined;
+
+    if (offer.kind === 'equipment') {
+      nextBag.push({
+        instanceId: crypto.randomUUID(),
+        itemId: offer.itemId,
+      });
+    } else if (offer.kind === 'material') {
+      nextMaterials = mergeMaterialStacks(nextMaterials, [
+        { materialId: offer.itemId, quantity: offer.quantity },
+      ]);
+    } else if (offer.kind === 'artifact' && relicDef) {
+      nextRelics = [relicDef];
+      if (existingRun.statsJson?.party && existingRun.statsJson.party.length > 0) {
+        const updatedParty = existingRun.statsJson.party.map((hero) => {
+          const calc = recalculateServerHeroStats(
+            normalizeClassName(hero.className),
+            hero.level ?? 1,
+            hero.allocatedStats,
+            {
+              maxHp: hero.bonusMaxHp,
+              maxMana: hero.bonusMaxMana,
+              atk: hero.bonusAtk,
+              mag: hero.bonusMag,
+              def: hero.bonusDef,
+              res: hero.bonusRes,
+              spd: hero.bonusSpd,
+              crit: hero.bonusCrit,
+            },
+            hero.evolutionId ?? null,
+            hero.equipment,
+            relicDef
+          );
+          const hpDelta = Math.max(0, calc.maxHp - (hero.maxHp ?? calc.maxHp));
+          const manaDelta = Math.max(
+            0,
+            calc.maxMana - (hero.maxMana ?? calc.maxMana)
+          );
+          const adjustedHp =
+            hero.hp > 0 ? Math.min(calc.maxHp, hero.hp + hpDelta) : 0;
+          const adjustedMana = Math.min(calc.maxMana, hero.mana + manaDelta);
+          return {
+            ...hero,
+            maxHp: calc.maxHp,
+            hp: adjustedHp,
+            maxMana: calc.maxMana,
+            mana: adjustedMana,
+            atk: calc.atk,
+            mag: calc.mag,
+            def: calc.def,
+            res: calc.res,
+            spd: calc.spd,
+            crit: calc.crit,
+          };
+        });
+        nextStats = {
+          ...existingRun.statsJson,
+          party: updatedParty,
+        };
+        if (updatedParty[0]) {
+          nextHp = updatedParty[0].hp;
+          nextMaxHp = updatedParty[0].maxHp;
+          nextMana = updatedParty[0].mana;
+          nextMaxMana = updatedParty[0].maxMana;
+        }
+      }
+    }
+
+    const updatedRun = await db.transaction(async (tx) => {
+      if (offer.kind === 'recipe') {
+        await tx
+          .insert(playerDiscoveredRecipes)
+          .values({
+            playerId,
+            recipeId: offer.itemId,
+          })
+          .onConflictDoNothing();
+
+        const rows = await tx
+          .select({ recipeId: playerDiscoveredRecipes.recipeId })
+          .from(playerDiscoveredRecipes)
+          .where(eq(playerDiscoveredRecipes.playerId, playerId));
+        discoveredRecipeIds = rows.map((r) => r.recipeId);
+      }
+
+      const [saved] = await tx
+        .update(runs)
+        .set({
+          gold: nextGold,
+          equipmentBagJson: nextBag,
+          materialsJson: nextMaterials,
+          relicsJson: nextRelics,
+          statsJson: nextStats,
+          hp: nextHp,
+          maxHp: nextMaxHp,
+          mana: nextMana,
+          maxMana: nextMaxMana,
+          mapStateJson: nextMapState,
+          updatedAt: new Date(),
+        })
+        .where(eq(runs.id, existingRun.id))
+        .returning();
+
+      return saved;
+    });
+
+    const [player] = await db
+      .select()
+      .from(players)
+      .where(eq(players.id, updatedRun.playerId))
+      .limit(1);
+
+    res.json({
+      run: toRunDTO(updatedRun, player?.username),
+      ...(discoveredRecipeIds ? { discoveredRecipeIds } : {}),
     });
   } catch (err) {
     next(err);

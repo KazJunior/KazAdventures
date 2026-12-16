@@ -2114,6 +2114,15 @@ export interface BattleStoreState {
 
   // Map / Shop / Campfire / Area Transition actions
   selectMapNode: (nodeId: string) => Promise<void>;
+  buyShopOffer: (
+    offerId: string,
+    replaceExistingArtifact?: boolean
+  ) => Promise<{
+    ok: boolean;
+    requiresConfirmation?: boolean;
+    currentArtifactId?: string;
+    error?: string;
+  }>;
   buyShopConsumable: (item: InventoryItem, price: number) => Promise<void>;
   buyShopRelic: (
     relic: RelicDTO,
@@ -9210,10 +9219,18 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             lastEventResolution: null,
           });
         } else if (currentNode.type === 'shop') {
+          let shopRun = hydratedRun;
+          try {
+            const entered = await api.enterSoloShop(hydratedRun.id);
+            shopRun = entered.run;
+          } catch {
+            // Keep hydratedRun if shop-enter temporarily fails
+          }
           set({
+            run: shopRun,
             screen: 'shop',
             screenPhase: 'shop',
-            shopStock: buildShopStockForRun(hydratedRun),
+            shopStock: buildShopStockForRun(shopRun),
           });
         } else if (currentNode.type === 'campfire') {
           set({ screen: 'campfire', screenPhase: 'campfire' });
@@ -9443,11 +9460,19 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
       if (targetNode.type === 'shop') {
         sound.playEventOpen();
+        let shopRun = saved;
+        try {
+          const entered = await api.enterSoloShop(saved.id);
+          shopRun = entered.run;
+        } catch {
+          // Keep saved run if shop-enter temporarily fails
+        }
         set({
+          run: shopRun,
           screen: 'shop',
           screenPhase: 'shop',
           activeNodeType: 'shop',
-          shopStock: buildShopStockForRun(saved),
+          shopStock: buildShopStockForRun(shopRun),
           isBusy: false,
         });
         return;
@@ -9468,6 +9493,82 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
 
       set({ screen: 'map', screenPhase: 'map', isBusy: false });
+    },
+
+    buyShopOffer: async (
+      offerId: string,
+      replaceExistingArtifact = false
+    ) => {
+      const { run, allies, isBusy } = get();
+      if (!run || isBusy) {
+        return { ok: false, error: 'Loja indisponível no momento.' };
+      }
+
+      set({ isBusy: true, errorMessage: null });
+      try {
+        const res = await api.buySoloShopOffer(run.id, {
+          offerId,
+          replaceExistingArtifact,
+        });
+        if (Array.isArray(res.discoveredRecipeIds)) {
+          useAuthStore.getState().setDiscoveredRecipes(res.discoveredRecipeIds);
+        }
+
+        // Sync live ally stats if artifact or stats changed on server
+        const nextParty = res.run.statsJson?.party;
+        const nextAllies =
+          Array.isArray(nextParty) && nextParty.length > 0
+            ? allies.map((hero, idx) => {
+                const updated = nextParty[idx];
+                if (!updated) return hero;
+                return {
+                  ...hero,
+                  hp: updated.hp,
+                  maxHp: updated.maxHp,
+                  mana: updated.mana,
+                  maxMana: updated.maxMana,
+                  atk: updated.atk,
+                  mag: updated.mag,
+                  def: updated.def,
+                  res: updated.res,
+                  spd: updated.spd,
+                  crit: updated.crit,
+                };
+              })
+            : allies;
+
+        sound.playLevelUp();
+        set({
+          run: res.run,
+          allies: nextAllies,
+          saveToastMessage: 'Compra concluída e salva no NeonDB!',
+          isBusy: false,
+        });
+        return { ok: true };
+      } catch (err) {
+        set({ isBusy: false });
+        if (err instanceof ApiError && err.status === 409) {
+          const payload = err.payload as
+            | {
+                requiresConfirmation?: boolean;
+                currentArtifactId?: string;
+                error?: string;
+              }
+            | undefined;
+          if (payload?.requiresConfirmation) {
+            return {
+              ok: false,
+              requiresConfirmation: true,
+              currentArtifactId: payload.currentArtifactId,
+              error: payload.error ?? err.message,
+            };
+          }
+        }
+        const msg =
+          err instanceof Error ? err.message : 'Erro ao comprar oferta.';
+        set({ errorMessage: msg });
+        return { ok: false, error: msg };
+      }
     },
 
     buyShopConsumable: async (item: InventoryItem, price: number) => {
@@ -9664,9 +9765,12 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       sound.playClick();
       set({ isBusy: true });
 
+      const completedMap = markNodeCompletedInMap(run.mapStateJson);
       const updatedRun: RunDTO = {
         ...run,
-        mapStateJson: markNodeCompletedInMap(run.mapStateJson),
+        mapStateJson: completedMap
+          ? { ...completedMap, shopState: null }
+          : null,
       };
       await persistRun(updatedRun, 'Progresso salvo');
       set({

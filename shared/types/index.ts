@@ -93,6 +93,22 @@ export interface MapNode {
   bossId?: string;
 }
 
+export type ShopOfferKind = 'equipment' | 'recipe' | 'material' | 'artifact';
+
+export interface ShopOffer {
+  offerId: string;
+  kind: ShopOfferKind;
+  itemId: string;
+  quantity: number;
+  price: number;
+  purchased: boolean;
+}
+
+export interface RoomShopState {
+  nodeId: string;
+  stockByPlayer: Record<string, ShopOffer[]>;
+}
+
 export interface MapState {
   act: number;
   seed: number;
@@ -105,6 +121,7 @@ export interface MapState {
   currentNodeId: string;
   visitedNodeIds: string[];
   completedNodeIds: string[];
+  shopState?: RoomShopState | null;
 }
 
 export interface NextCombatModifiers {
@@ -569,6 +586,7 @@ export interface RoomSyncState {
   activeNodeId?: string | null;
   activeNodeType?: MapNodeType | null;
   campfireUsedByPlayerIds?: string[];
+  shopState?: RoomShopState | null;
 }
 
 export interface RoomMemberDTO {

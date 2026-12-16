@@ -949,6 +949,9 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
       set({ isBusy: true, errorMessage: null });
       try {
         const res = await api.sendRoomPlayerAction(code, payload);
+        if (Array.isArray(res.discoveredRecipeIds)) {
+          useAuthStore.getState().setDiscoveredRecipes(res.discoveredRecipeIds);
+        }
         applySyncedPayload(res.room, res.members, res.run);
         set({ isBusy: false });
         return true;

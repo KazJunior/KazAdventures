@@ -47,6 +47,7 @@ export class ApiError extends Error {
   public readonly code?: string;
   public readonly lockedUntil?: string;
   public readonly remainingAttempts?: number;
+  public readonly payload?: Record<string, unknown>;
 
   constructor(
     message: string,
@@ -55,6 +56,7 @@ export class ApiError extends Error {
       code?: string;
       lockedUntil?: string;
       remainingAttempts?: number;
+      payload?: Record<string, unknown>;
     }
   ) {
     super(message);
@@ -63,6 +65,7 @@ export class ApiError extends Error {
     this.code = extra?.code;
     this.lockedUntil = extra?.lockedUntil;
     this.remainingAttempts = extra?.remainingAttempts;
+    this.payload = extra?.payload;
   }
 }
 
@@ -111,14 +114,16 @@ async function parseErrorResponse(response: Response): Promise<ApiError> {
   let code: string | undefined;
   let lockedUntil: string | undefined;
   let remainingAttempts: number | undefined;
+  let payload: Record<string, unknown> | undefined;
 
   try {
-    const data = (await response.json()) as {
+    const data = (await response.json()) as Record<string, unknown> & {
       error?: string;
       code?: string;
       lockedUntil?: string;
       remainingAttempts?: number;
     };
+    payload = data;
     if (data.error) message = data.error;
     code = data.code;
     lockedUntil = data.lockedUntil;
@@ -131,6 +136,7 @@ async function parseErrorResponse(response: Response): Promise<ApiError> {
     code,
     lockedUntil,
     remainingAttempts,
+    payload,
   });
 }
 
@@ -243,6 +249,25 @@ export const api = {
   ): Promise<{ eventLog: RunEventLogDTO; run: RunDTO }> {
     return request<{ eventLog: RunEventLogDTO; run: RunDTO }>(
       `/api/runs/${runId}/events`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  enterSoloShop(runId: string): Promise<{ run: RunDTO }> {
+    return request<{ run: RunDTO }>(`/api/runs/${runId}/shop-enter`, {
+      method: 'POST',
+    });
+  },
+
+  buySoloShopOffer(
+    runId: string,
+    payload: { offerId: string; replaceExistingArtifact?: boolean }
+  ): Promise<{ run: RunDTO; discoveredRecipeIds?: string[] }> {
+    return request<{ run: RunDTO; discoveredRecipeIds?: string[] }>(
+      `/api/runs/${runId}/buy-shop-offer`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
@@ -389,6 +414,11 @@ export const api = {
   sendRoomPlayerAction(
     code: string,
     payload:
+      | {
+          action: 'buy_shop_offer';
+          offerId: string;
+          replaceExistingArtifact?: boolean;
+        }
       | { action: 'shop_buy_consumable'; item: InventoryItem; price: number }
       | {
           action: 'shop_buy_relic';
@@ -401,8 +431,18 @@ export const api = {
       | { action: 'campfire_rest' }
       | { action: 'campfire_sharpen' }
       | { action: 'campfire_stories' }
-  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
-    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+  ): Promise<{
+    room: RoomDTO;
+    members: RoomMemberDTO[];
+    run: RunDTO;
+    discoveredRecipeIds?: string[];
+  }> {
+    return request<{
+      room: RoomDTO;
+      members: RoomMemberDTO[];
+      run: RunDTO;
+      discoveredRecipeIds?: string[];
+    }>(
       `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/player-action`,
       {
         method: 'POST',
