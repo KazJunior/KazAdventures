@@ -27,8 +27,12 @@ import type {
 } from '@shared/types';
 import {
   getUnlockableSkillsForClass,
-  type UnlockableMilestoneSkill,
+  type SharedCombatSkill,
 } from '@shared/data/unlockableSkills';
+import {
+  getFullCoreSkillKit,
+  resolveLearnedClassSkillIds,
+} from '@shared/utils/heroSkills';
 import {
   DEFAULT_ALLOCATED_STATS,
   normalizeClassName,
@@ -104,6 +108,7 @@ const STAT_META: Array<{
 function createEmptyDraft(): HeroProgressionDraft {
   return {
     statDeltas: { ...DEFAULT_ALLOCATED_STATS },
+    selectedClassSkillIds: [],
     selectedMilestoneSkillIds: [],
   };
 }
@@ -112,7 +117,9 @@ function getSpentPoints(deltas: AllocatedStats): number {
   return deltas.vit + deltas.str + deltas.int + deltas.fort + deltas.agi;
 }
 
-function getSkillTypeBadges(skill: UnlockableMilestoneSkill): Array<{
+function getSkillTypeBadges(
+  skill: Pick<SharedCombatSkill, 'damageType' | 'targetType'>
+): Array<{
   label: string;
   className: string;
 }> {
@@ -227,6 +234,9 @@ export function LevelUpModal() {
     );
     const searchPool = editableAllies.length > 0 ? editableAllies : allies;
 
+    const withClassSkill = searchPool.find(
+      (a) => (a.pendingClassSkillPicks ?? 0) > 0
+    );
     const withMilestone = searchPool.find(
       (a) => a.pendingSkillMilestones.length > 0
     );
@@ -234,7 +244,11 @@ export function LevelUpModal() {
     const activeAlly = searchPool.find((a) => a.id === activeCombatantId);
 
     setSelectedHeroId(
-      withMilestone?.id ?? withPoints?.id ?? activeAlly?.id ?? searchPool[0].id
+      withClassSkill?.id ??
+        withMilestone?.id ??
+        withPoints?.id ??
+        activeAlly?.id ??
+        searchPool[0].id
     );
   }, [progressionModalOpen, allies.length, isCoop, myPlayerId, mpIsHost]);
 
@@ -261,7 +275,8 @@ export function LevelUpModal() {
       hero.level,
       nextAllocated,
       hero.eventBonuses,
-      hero.evolutionId
+      hero.evolutionId,
+      hero.equipment
     );
     const vitAdded = heroDraft.statDeltas.vit;
     const strAdded = heroDraft.statDeltas.str;
@@ -291,6 +306,23 @@ export function LevelUpModal() {
     Math.min(100, (hero.xp / Math.max(1, hero.xpToNext)) * 100)
   );
 
+  // Class / Evolution skill learning (Levels 2, 3, 4)
+  const fullCoreKit = getFullCoreSkillKit(heroClass, hero.evolutionId);
+  const learnedCoreIds = resolveLearnedClassSkillIds(
+    heroClass,
+    hero.evolutionId,
+    hero.learnedClassSkillIds
+  );
+  const learnedCoreSet = new Set(learnedCoreIds);
+  const unlearnedCoreSkills = fullCoreKit.filter(
+    (sk) => !learnedCoreSet.has(sk.id)
+  );
+  const requiredClassSkillCount = Math.min(
+    Math.max(0, hero.pendingClassSkillPicks ?? 0),
+    unlearnedCoreSkills.length
+  );
+  const stagedClassSkillIds = heroDraft.selectedClassSkillIds ?? [];
+
   // Milestone skill options for this hero
   const allClassMilestones = getUnlockableSkillsForClass(heroClass);
   const unownedMilestones = allClassMilestones.filter(
@@ -308,8 +340,25 @@ export function LevelUpModal() {
       )
     ] ?? null;
 
-  // Check across editable heroes (all in solo, only own heroes in co-op!) whether milestones are selected
+  // Check across editable heroes (all in solo, only own heroes in co-op!) whether class skills or milestones are selected
   const editableAlliesList = allies.filter((a) => isHeroEditable(a));
+  const heroesMissingClassSkill = editableAlliesList.filter((a) => {
+    const kit = getFullCoreSkillKit(normalizeClassName(a.className), a.evolutionId);
+    const learned = new Set(
+      resolveLearnedClassSkillIds(
+        normalizeClassName(a.className),
+        a.evolutionId,
+        a.learnedClassSkillIds
+      )
+    );
+    const avail = kit.filter((sk) => !learned.has(sk.id)).length;
+    const req = Math.min(Math.max(0, a.pendingClassSkillPicks ?? 0), avail);
+    if (req === 0) return false;
+    const d = drafts[a.id];
+    const picked = d?.selectedClassSkillIds?.length ?? 0;
+    return picked < req;
+  });
+
   const heroesMissingMilestone = editableAlliesList.filter((a) => {
     const req = a.pendingSkillMilestones.length;
     if (req === 0) return false;
@@ -322,13 +371,19 @@ export function LevelUpModal() {
     const d = drafts[a.id];
     if (!d) return sum;
     return (
-      sum + getSpentPoints(d.statDeltas) + d.selectedMilestoneSkillIds.length
+      sum +
+      getSpentPoints(d.statDeltas) +
+      (d.selectedClassSkillIds?.length ?? 0) +
+      d.selectedMilestoneSkillIds.length
     );
   }, 0);
 
+  const hasMissingRequiredSkills =
+    heroesMissingClassSkill.length > 0 || heroesMissingMilestone.length > 0;
+
   const canConfirm =
     !submitting &&
-    heroesMissingMilestone.length === 0 &&
+    !hasMissingRequiredSkills &&
     (isCoop ? totalStagedChanges > 0 : pendingEventAfterLevelUp || totalStagedChanges > 0);
 
   const adjustStat = (statKey: AllocatableStatKey, delta: 1 | -1) => {
@@ -358,6 +413,45 @@ export function LevelUpModal() {
       ...prev,
       [hero.id]: createEmptyDraft(),
     }));
+  };
+
+  const toggleClassSkill = (skillId: string) => {
+    if (!canEditHero || requiredClassSkillCount <= 0) return;
+    if (learnedCoreSet.has(skillId)) return;
+
+    sound.playClick();
+    setDrafts((prev) => {
+      const curr = prev[hero.id] ?? createEmptyDraft();
+      const existing = [...(curr.selectedClassSkillIds ?? [])];
+      const idx = existing.indexOf(skillId);
+
+      if (requiredClassSkillCount === 1) {
+        const nextSelection = idx >= 0 ? [] : [skillId];
+        return {
+          ...prev,
+          [hero.id]: {
+            ...curr,
+            selectedClassSkillIds: nextSelection,
+          },
+        };
+      }
+
+      if (idx >= 0) {
+        existing.splice(idx, 1);
+      } else if (existing.length < requiredClassSkillCount) {
+        existing.push(skillId);
+      } else {
+        existing[existing.length - 1] = skillId;
+      }
+
+      return {
+        ...prev,
+        [hero.id]: {
+          ...curr,
+          selectedClassSkillIds: existing,
+        },
+      };
+    });
   };
 
   const toggleMilestoneSkill = (skillId: string) => {
@@ -414,17 +508,33 @@ export function LevelUpModal() {
       if (!d) continue;
 
       const spent = getSpentPoints(d.statDeltas);
+      const classSkillsToPick = [...(d.selectedClassSkillIds ?? [])];
       const skillsToPick = [...d.selectedMilestoneSkillIds];
-      if (spent === 0 && skillsToPick.length === 0) continue;
+      if (
+        spent === 0 &&
+        classSkillsToPick.length === 0 &&
+        skillsToPick.length === 0
+      ) {
+        continue;
+      }
 
       const heroSlot = typeof ally.slot === 'number' ? ally.slot : idx;
+      const firstClassSkill = classSkillsToPick.shift();
       const firstSkill = skillsToPick.shift();
       await api.sendRoomHeroProgression(mpRoomCode, {
         heroSlot,
         statDeltas: spent > 0 ? d.statDeltas : undefined,
+        classSkillId: firstClassSkill,
         milestoneSkillId: firstSkill,
       });
       savedAny = true;
+
+      for (const extraClassSkillId of classSkillsToPick) {
+        await api.sendRoomHeroProgression(mpRoomCode, {
+          heroSlot,
+          classSkillId: extraClassSkillId,
+        });
+      }
 
       for (const extraSkillId of skillsToPick) {
         await api.sendRoomHeroProgression(mpRoomCode, {
@@ -462,7 +572,7 @@ export function LevelUpModal() {
   };
 
   const handleCoopReadyForMap = async () => {
-    if (submitting || heroesMissingMilestone.length > 0) return;
+    if (submitting || hasMissingRequiredSkills) return;
     setSubmitting(true);
     try {
       if (totalStagedChanges > 0) {
@@ -618,13 +728,19 @@ export function LevelUpModal() {
               0,
               member.unspentStatPoints - getSpentPoints(d.statDeltas)
             );
-            const missingSkill =
+            const missingClassSkill =
               memberEditable &&
-              member.pendingSkillMilestones.length >
-                d.selectedMilestoneSkillIds.length;
+              (member.pendingClassSkillPicks ?? 0) >
+                (d.selectedClassSkillIds?.length ?? 0);
+            const missingSkill =
+              missingClassSkill ||
+              (memberEditable &&
+                member.pendingSkillMilestones.length >
+                  d.selectedMilestoneSkillIds.length);
             const skillChosen =
               memberEditable &&
-              member.pendingSkillMilestones.length > 0 &&
+              ((member.pendingClassSkillPicks ?? 0) > 0 ||
+                member.pendingSkillMilestones.length > 0) &&
               !missingSkill;
 
             return (
@@ -779,6 +895,88 @@ export function LevelUpModal() {
                 </strong>{' '}
                 pode distribuir pontos ou escolher habilidades para este herói.
               </span>
+            </div>
+          )}
+
+          {/* Class Skill Learning Section (Levels 2, 3, 4 — only editable for own heroes!) */}
+          {canEditHero && requiredClassSkillCount > 0 && (
+            <div className="rounded-2xl border border-emerald-400/60 bg-gradient-to-br from-emerald-950/55 via-slate-900/92 to-amber-950/30 p-4 shadow-xl shadow-emerald-950/40">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-emerald-300 animate-pulse" />
+                  <h3 className="font-display text-sm md:text-base font-bold text-emerald-100">
+                    ✨ Aprender Nova Habilidade da Classe (escolha{' '}
+                    {requiredClassSkillCount})
+                  </h3>
+                </div>
+                <span className="rounded-full border border-emerald-400/45 bg-emerald-500/20 px-2.5 py-0.5 font-mono text-[10px] font-bold text-emerald-200">
+                  Selecionadas: {stagedClassSkillIds.length}/
+                  {requiredClassSkillCount}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {unlearnedCoreSkills.map((skill) => {
+                  const isSelectedCard = stagedClassSkillIds.includes(skill.id);
+                  const badges = getSkillTypeBadges(skill);
+                  return (
+                    <button
+                      key={skill.id}
+                      type="button"
+                      onClick={() => toggleClassSkill(skill.id)}
+                      className={`relative flex flex-col justify-between text-left rounded-xl border p-3.5 transition-all ${
+                        isSelectedCard
+                          ? 'border-emerald-300 bg-emerald-500/18 shadow-lg shadow-emerald-500/20 ring-1 ring-emerald-300/60'
+                          : 'border-white/15 bg-slate-950/80 hover:border-emerald-400/60 hover:bg-slate-900'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-start justify-between gap-2 mb-2">
+                          <span className="text-xs font-bold text-slate-100 leading-snug">
+                            {skill.name}
+                          </span>
+                          <span className="shrink-0 rounded-md border border-sky-400/40 bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-200">
+                            {skill.manaCost} MP
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 mb-2">
+                          {badges.map((b) => (
+                            <span
+                              key={b.label}
+                              className={`rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${b.className}`}
+                            >
+                              {b.label}
+                            </span>
+                          ))}
+                          {skill.cooldown > 0 && (
+                            <span className="rounded border border-amber-400/35 bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200">
+                              Recarga: {skill.cooldown}t
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="text-[11px] text-slate-300 leading-relaxed">
+                          {skill.description}
+                        </p>
+                      </div>
+
+                      <div className="mt-3 pt-2 border-t border-white/10">
+                        {isSelectedCard ? (
+                          <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 px-2.5 py-1 text-[11px] font-black text-slate-950 w-full justify-center">
+                            <Check className="h-3.5 w-3.5" />
+                            Selecionada
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-slate-200 w-full">
+                            Aprender Habilidade
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -1050,7 +1248,15 @@ export function LevelUpModal() {
         {/* Footer Confirm Bar */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-slate-900/80 px-6 py-4">
           <div className="text-xs">
-            {heroesMissingMilestone.length > 0 ? (
+            {heroesMissingClassSkill.length > 0 ? (
+              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+                <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                Escolha a nova habilidade de classe para:{' '}
+                <strong className="text-amber-200">
+                  {heroesMissingClassSkill.map((h) => h.name).join(', ')}
+                </strong>
+              </span>
+            ) : heroesMissingMilestone.length > 0 ? (
               <span className="inline-flex items-center gap-1.5 font-semibold text-fuchsia-300">
                 <Star className="h-3.5 w-3.5 fill-fuchsia-300 shrink-0" />
                 Selecione a habilidade de marco para:{' '}
@@ -1101,7 +1307,7 @@ export function LevelUpModal() {
                 )}
                 <button
                   type="button"
-                  disabled={submitting || heroesMissingMilestone.length > 0}
+                  disabled={submitting || hasMissingRequiredSkills}
                   onClick={() => void handleCoopReadyForMap()}
                   className={`inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-black shadow-lg transition disabled:opacity-35 disabled:cursor-not-allowed ${
                     amIReadyForMap

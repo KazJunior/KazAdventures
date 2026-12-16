@@ -7,8 +7,11 @@ import authRouter from './routes/auth.js';
 import playersRouter from './routes/players.js';
 import runsRouter from './routes/runs.js';
 import roomsRouter from './routes/rooms.js';
+import inventoryRouter from './routes/inventory.js';
+import forgeRouter from './routes/forge.js';
 import leaderboardRouter from './routes/leaderboard.js';
 import { getJwtSecret } from './utils/auth.js';
+import { seedCraftingRecipes } from './db/seedCraftingRecipes.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -75,6 +78,8 @@ app.use('/api/auth', authRouter);
 app.use('/api/players', playersRouter);
 app.use('/api/runs', runsRouter);
 app.use('/api/rooms', roomsRouter);
+app.use('/api/inventory', inventoryRouter);
+app.use('/api/forge', forgeRouter);
 app.use('/api/leaderboard', leaderboardRouter);
 
 // Error handler
@@ -87,6 +92,9 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
 
 // Validate JWT_SECRET configuration on startup (warns in dev if missing)
 getJwtSecret();
+
+// Idempotent seed of all 18 crafting recipes on startup / cold start
+void seedCraftingRecipes();
 
 if (process.env.VERCEL !== '1') {
   app.listen(PORT, () => {

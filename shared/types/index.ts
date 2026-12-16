@@ -1,3 +1,6 @@
+export * from './events.js';
+export * from './crafting.js';
+
 export type RunStatus = 'active' | 'victory' | 'defeat';
 
 export const STARTER_CLASS_IDS = [
@@ -103,6 +106,15 @@ export interface NextCombatModifiers {
   partyStartShieldPct?: number; // e.g., 0.25 from Campfire Meditate
   enemiesWeakenedPct?: number; // e.g., 0.15
   sourceNote?: string;
+  customModifier?: {
+    id: string;
+    label: string;
+    enemyAtkMult?: number;
+    enemyHpMult?: number;
+    playerAtkMult?: number;
+    playerDefMult?: number;
+    rewardMult?: number;
+  } | null;
 }
 
 export interface RelicDTO {
@@ -152,6 +164,8 @@ export interface PartyMemberState {
   evolutionName?: string | null;
   evolutionPassiveId?: string | null;
   evolutionPassiveDesc?: string | null;
+  learnedClassSkillIds?: string[]; // Starts with [classDef.skills[0].id]; undefined on legacy runs = all 4 skills
+  pendingClassSkillPicks?: number; // +1 at levels 2, 3, 4 while unlearned skills remain
   masterySkillIds?: string[];
   level: number;
   xp: number;
@@ -179,6 +193,7 @@ export interface PartyMemberState {
   bonusMaxHp?: number;
   bonusMaxMana?: number;
   bonusCrit?: number;
+  equipment?: import('./crafting.js').HeroEquipmentSlots;
 }
 
 export type Hero = PartyMemberState;
@@ -229,6 +244,7 @@ export interface AuthUserDTO {
   id: string;
   username: string;
   email: string | null;
+  unlockedClasses?: HeroClassId[];
 }
 
 export interface ActiveRunSummaryDTO {
@@ -257,6 +273,7 @@ export interface AuthRegisterResponse {
   recoveryKey: string;
   legacyClaimed?: boolean;
   unlockedClasses: HeroClassId[];
+  discoveredRecipes?: string[];
 }
 
 export interface AuthLoginRequest {
@@ -269,12 +286,14 @@ export interface AuthLoginResponse {
   user: AuthUserDTO;
   activeRunSummary: ActiveRunSummaryDTO | null;
   unlockedClasses: HeroClassId[];
+  discoveredRecipes?: string[];
 }
 
 export interface AuthMeResponse {
   user: AuthUserDTO;
   activeRunSummary: ActiveRunSummaryDTO | null;
   unlockedClasses: HeroClassId[];
+  discoveredRecipes?: string[];
 }
 
 export interface RecoveryLookupResponse {
@@ -321,6 +340,8 @@ export interface RunDTO {
   mapStateJson: MapState | null;
   nextCombatModifiersJson: NextCombatModifiers;
   relicsJson: RelicDTO[];
+  materialsJson?: import('./crafting.js').MaterialStack[];
+  equipmentBagJson?: import('./crafting.js').EquipmentInstance[];
   updatedAt: string;
 }
 
@@ -375,6 +396,8 @@ export interface UpdateRunRequest {
   mapStateJson?: MapState | null;
   nextCombatModifiersJson?: NextCombatModifiers;
   relicsJson?: RelicDTO[];
+  materialsJson?: import('./crafting.js').MaterialStack[];
+  equipmentBagJson?: import('./crafting.js').EquipmentInstance[];
 }
 
 export interface LogRunEventRequest {
@@ -477,11 +500,13 @@ export interface RoomSyncState {
   combatState?: Record<string, unknown> | null;
   activeEvent?: {
     eventId: string;
-    eventKind?: 'regular' | 'unlock' | 'evolution';
+    eventKind?: 'regular' | 'branching' | 'unlock' | 'evolution';
     choiceId?: string;
     outcomeText?: string;
     summaryTags?: string[];
   } | null;
+  activeEventState?: import('./events.js').ActiveBranchingEventState | null;
+  pendingSpecialCombat?: import('./events.js').EventSpecialCombatSpec | null;
   activeUnlockEventId?: string | null;
   unlockClassId?: UnlockableClassId | null;
   evolutionEventState?: RoomEvolutionEventState | null;
@@ -501,6 +526,8 @@ export interface RoomMemberDTO {
   gold: number;
   inventoryJson: InventoryItem[];
   relicsJson: RelicDTO[];
+  materialsJson?: import('./crafting.js').MaterialStack[];
+  equipmentBagJson?: import('./crafting.js').EquipmentInstance[];
   joinedAt: string;
 }
 
@@ -514,6 +541,7 @@ export interface RoomDTO {
   voteStateJson: RoomVoteState | null;
   readyChecksJson: RoomReadyChecksState;
   syncStateJson: RoomSyncState | null;
+  publicInventoryJson?: import('./crafting.js').PublicInventoryState;
   createdAt: string;
   updatedAt: string;
 }

@@ -148,6 +148,13 @@ class SoundEngine {
     this.playTone(783.99, 783.99, 0.36, 'sine', 0.08, 0.18);
   }
 
+  public playDialoguePage() {
+    // Soft parchment page-turn rustle + warm subtle dialogue chime
+    this.playNoiseBurst(0.085, 0.045, 1150, 0);
+    this.playTone(440, 523.25, 0.12, 'sine', 0.055, 0.025);
+    this.playTone(659.25, 659.25, 0.14, 'triangle', 0.04, 0.06);
+  }
+
   public playVictory() {
     const notes = [523.25, 659.25, 783.99, 1046.5];
     notes.forEach((n, idx) => {
@@ -259,6 +266,41 @@ class SoundEngine {
     this.playNoiseBurst(0.16, 0.045, 650, 0.04);
     this.playTone(165, 92, 0.085, 'sine', 0.18, 0.41);
     this.playNoiseBurst(0.055, 0.12, 900, 0.41);
+  }
+
+  public playForgeHammer() {
+    // Metallic anvil clang (3 rhythmic hammer strikes)
+    const strikes = [0, 0.17, 0.34];
+    strikes.forEach((delaySec, idx) => {
+      this.playNoiseBurst(0.055, 0.14, 2400 + idx * 250, delaySec);
+      this.playTone(980 + idx * 90, 520 + idx * 40, 0.18, 'triangle', 0.14, delaySec);
+      this.playTone(1740 + idx * 120, 1420, 0.14, 'sine', 0.075, delaySec + 0.008);
+    });
+  }
+
+  public playForgeSuccess(isNewDiscovery = false) {
+    // Warm resonant quench hiss + bright golden triumph chord
+    this.playNoiseBurst(0.16, 0.08, 3200, 0);
+    const notes = isNewDiscovery
+      ? [523.25, 659.25, 783.99, 1046.5, 1318.5]
+      : [440, 554.37, 659.25, 880];
+    notes.forEach((n, idx) => {
+      this.playTone(
+        n,
+        n,
+        idx === notes.length - 1 ? 0.5 : 0.18,
+        idx === notes.length - 1 ? 'sine' : 'triangle',
+        0.11,
+        0.08 + idx * 0.08
+      );
+    });
+  }
+
+  public playForgeFail() {
+    // Dull fizzle + descending hollow clunk
+    this.playNoiseBurst(0.22, 0.11, 680, 0);
+    this.playTone(260, 140, 0.22, 'sawtooth', 0.07, 0.04);
+    this.playTone(190, 110, 0.26, 'triangle', 0.08, 0.16);
   }
 }
 

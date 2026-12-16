@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Backpack,
   BookOpen,
   Coins,
   Compass,
@@ -8,6 +9,7 @@ import {
   Dices,
   Flame,
   Gem,
+  Hammer,
   HelpCircle,
   Home,
   Lock,
@@ -23,10 +25,15 @@ import {
 import type { MapNode, MapNodeDifficulty } from '@shared/types';
 import { getAreaConfig } from '@shared/data/areas';
 import {
+  CRAFTING_RECIPES,
+  STARTER_RECIPE_IDS,
+} from '@shared/data/itemsAndCrafting';
+import {
   getReachableNodeIds,
   inferNodeDifficulty,
   normalizeMapState,
 } from '@shared/utils/mapGenerator';
+import { useAuthStore } from '../store/authStore';
 import { useBattleStore } from '../store/battleStore';
 import { useMultiplayerStore } from '../store/multiplayerStore';
 import { getMapMaxRow } from '../utils/parchmentTexture';
@@ -164,7 +171,12 @@ export function ExpeditionMap() {
   const isBusy = useBattleStore((s) => s.isBusy);
   const selectMapNode = useBattleStore((s) => s.selectMapNode);
   const openProgressionModal = useBattleStore((s) => s.openProgressionModal);
+  const openInventoryModal = useBattleStore((s) => s.openInventoryModal);
+  const openForgeModal = useBattleStore((s) => s.openForgeModal);
+  const closeMapModal = useBattleStore((s) => s.closeMapModal);
+  const unseenLootCount = useBattleStore((s) => s.unseenLootCount);
   const returnToMenu = useBattleStore((s) => s.returnToMenu);
+  const discoveredRecipes = useAuthStore((s) => s.discoveredRecipes);
 
   // Multiplayer co-op state
   const mpMode = useMultiplayerStore((s) => s.mode);
@@ -231,6 +243,9 @@ export function ExpeditionMap() {
       return;
     }
 
+    // Auto-close Inventory/Forge as soon as a map transition starts
+    closeMapModal();
+
     const actNum = run.currentAct ?? map.act ?? 1;
     const areaCfg = getAreaConfig(actNum);
     const winningNode = map.nodes.find(
@@ -258,6 +273,44 @@ export function ExpeditionMap() {
     };
   }, [isMultiplayer, pendingMapTransition, map, run]);
 
+  const myMemberMaterials = useMemo(
+    () =>
+      isMultiplayer
+        ? myMember?.materialsJson ?? []
+        : run?.materialsJson ?? [],
+    [isMultiplayer, myMember?.materialsJson, run?.materialsJson]
+  );
+
+  const publicChestCount = isMultiplayer
+    ? (mpRoom?.publicInventoryJson?.materials.length ?? 0) +
+      (mpRoom?.publicInventoryJson?.equipment.length ?? 0)
+    : 0;
+
+  const inventoryBadgeCount = unseenLootCount + publicChestCount;
+
+  const craftableKnownCount = useMemo(() => {
+    const matMap = new Map<string, number>();
+    for (const m of myMemberMaterials) {
+      matMap.set(m.materialId, m.quantity);
+    }
+    const knownSet = new Set<string>([
+      ...STARTER_RECIPE_IDS,
+      ...discoveredRecipes,
+    ]);
+    let count = 0;
+    for (const rec of CRAFTING_RECIPES) {
+      if (!knownSet.has(rec.id)) continue;
+      if (
+        rec.ingredients.every(
+          (ing) => (matMap.get(ing.materialId) ?? 0) >= ing.quantity
+        )
+      ) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [myMemberMaterials, discoveredRecipes]);
+
   const handleJumpCamera = useCallback((target: 'party' | 'boss') => {
     sound.playClick();
     setCameraCommand((prev) => ({ target, seq: (prev?.seq ?? 0) + 1 }));
@@ -283,12 +336,13 @@ export function ExpeditionMap() {
 
   const handleSelectNodeCommit = useCallback(
     (nodeId: string) => {
+      closeMapModal();
       setTransitioning(true);
       void selectMapNode(nodeId).finally(() => {
         setTransitioning(false);
       });
     },
-    [selectMapNode]
+    [closeMapModal, selectMapNode]
   );
 
   if (!run || !map || !currentNode) return null;
@@ -311,7 +365,8 @@ export function ExpeditionMap() {
     : allies;
   const totalPendingPts = myHeroes.reduce((s, a) => s + a.unspentStatPoints, 0);
   const totalPendingSkills = myHeroes.reduce(
-    (s, a) => s + a.pendingSkillMilestones.length,
+    (s, a) =>
+      s + a.pendingSkillMilestones.length + (a.pendingClassSkillPicks ?? 0),
     0
   );
   const pendingBadge = totalPendingPts + totalPendingSkills;
@@ -528,7 +583,7 @@ export function ExpeditionMap() {
           </div>
         )}
 
-        {/* Top-Right: Gold, Heróis/Status & Menu */}
+        {/* Top-Right: Gold, Inventário, Forja, Heróis/Status & Menu */}
         <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
           <span
             title={isMultiplayer ? 'Seu Ouro individual' : 'Ouro da expedição'}
@@ -537,6 +592,48 @@ export function ExpeditionMap() {
             <Coins className="h-3.5 w-3.5 text-amber-400" />
             {displayGold}
           </span>
+
+          {!transitioning && !pendingMapTransition && (
+            <>
+              <button
+                type="button"
+                onClick={() => openInventoryModal('private')}
+                title="Abrir Inventário e Equipamentos (disponível apenas no Mapa)"
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold backdrop-blur-md shadow-lg transition ${
+                  inventoryBadgeCount > 0
+                    ? 'border-emerald-400/75 bg-emerald-950/85 text-emerald-100 hover:bg-emerald-900/90'
+                    : 'border-emerald-400/35 bg-slate-950/78 text-emerald-100 hover:border-emerald-400/65 hover:bg-emerald-950/75'
+                }`}
+              >
+                <Backpack className="h-3.5 w-3.5 text-emerald-300" />
+                <span className="hidden sm:inline">Inventário</span>
+                {inventoryBadgeCount > 0 && (
+                  <span className="rounded-full bg-emerald-400 px-1.5 py-0.5 font-mono text-[10px] font-black text-slate-950">
+                    {inventoryBadgeCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={openForgeModal}
+                title="Abrir Forja de Criação (disponível apenas no Mapa)"
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-bold backdrop-blur-md shadow-lg transition ${
+                  craftableKnownCount > 0
+                    ? 'border-amber-400/80 bg-orange-950/85 text-amber-100 shadow-[0_0_16px_rgba(245,158,11,0.28)] hover:bg-orange-900/85'
+                    : 'border-amber-500/35 bg-slate-950/78 text-amber-100 hover:border-amber-400/65 hover:bg-orange-950/70'
+                }`}
+              >
+                <Hammer className="h-3.5 w-3.5 text-amber-300" />
+                <span className="hidden sm:inline">Forja</span>
+                {craftableKnownCount > 0 && (
+                  <span className="rounded-full bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-black text-slate-950">
+                    {craftableKnownCount}
+                  </span>
+                )}
+              </button>
+            </>
+          )}
 
           <button
             type="button"

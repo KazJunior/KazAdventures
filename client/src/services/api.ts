@@ -9,10 +9,19 @@ import type {
   AuthRegisterResponse,
   CreateRunRequest,
   CreateRunResponse,
+  CraftingRecipeDefinition,
+  EquipmentInstance,
+  EquipmentItemDefinition,
+  EquipmentSlot,
   HeroClassName,
+  HeroEquipmentSlots,
   InventoryItem,
   LeaderboardEntryDTO,
   LogRunEventRequest,
+  MaterialStack,
+  PartyMemberState,
+  PublicInventoryState,
+  RecipeIngredient,
   RecoveryLookupResponse,
   RecoveryResetRequest,
   RecoveryResetResponse,
@@ -318,6 +327,14 @@ export const api = {
       lastActionEvent?: RoomActionEvent | null;
       consumedItemId?: string;
       goldDeltaByPlayer?: Record<string, number>;
+      lootDropsByPlayer?: Record<
+        string,
+        {
+          materials?: Array<{ materialId: string; quantity: number }>;
+          recipeIds?: string[];
+          exclusiveItemIds?: string[];
+        }
+      >;
       screenPhase?: string;
       runPatch?: Record<string, unknown>;
     }
@@ -338,6 +355,7 @@ export const api = {
       heroId?: string;
       statKey?: AllocatableStatKey;
       statDeltas?: Partial<AllocatedStats>;
+      classSkillId?: string;
       milestoneSkillId?: string;
     }
   ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
@@ -425,6 +443,162 @@ export const api = {
     }>('/api/players/unlock-class', {
       method: 'POST',
       body: JSON.stringify({ classId }),
+    });
+  },
+
+  discoverPlayerRecipe(recipeId?: string): Promise<{
+    discovered: boolean;
+    recipeId: string | null;
+    resultItemId?: string;
+    resultItemName: string | null;
+    discoveredRecipes: string[];
+  }> {
+    return request<{
+      discovered: boolean;
+      recipeId: string | null;
+      resultItemId?: string;
+      resultItemName: string | null;
+      discoveredRecipes: string[];
+    }>('/api/players/discover-recipe', {
+      method: 'POST',
+      body: JSON.stringify(recipeId ? { recipeId } : {}),
+    });
+  },
+
+  getInventoryState(params?: { roomCode?: string; runId?: string }): Promise<{
+    mode: 'solo' | 'multiplayer';
+    screenPhase: string;
+    roomVersion?: number;
+    materials: MaterialStack[];
+    equipmentBag: EquipmentInstance[];
+    publicInventory: PublicInventoryState | null;
+    discoveredRecipeIds: string[];
+    heroes: Array<{
+      heroId: string;
+      slot: number;
+      name: string;
+      className: string;
+      evolutionName: string | null;
+      ownerPlayerId: string | null;
+      ownerUsername: string | null;
+      level: number;
+      hp: number;
+      maxHp: number;
+      mana: number;
+      maxMana: number;
+      atk: number;
+      mag: number;
+      def: number;
+      res: number;
+      spd: number;
+      crit: number;
+      equipment: HeroEquipmentSlots;
+    }>;
+  }> {
+    const qs = new URLSearchParams();
+    if (params?.roomCode) qs.set('roomCode', params.roomCode);
+    if (params?.runId) qs.set('runId', params.runId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request(`/api/inventory/state${suffix}`);
+  },
+
+  transferInventoryItem(payload: {
+    roomCode: string;
+    direction: 'to_public' | 'to_private';
+    kind: 'material' | 'equipment';
+    itemIdOrInstanceId: string;
+    quantity?: number;
+  }): Promise<{
+    transferred: boolean;
+    direction: 'to_public' | 'to_private';
+    kind: 'material' | 'equipment';
+    publicInventory: PublicInventoryState;
+    materials: MaterialStack[];
+    equipmentBag: EquipmentInstance[];
+    room: RoomDTO;
+    members: RoomMemberDTO[];
+  }> {
+    return request('/api/inventory/transfer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  equipHeroItem(payload: {
+    roomCode?: string;
+    runId?: string;
+    heroId: string | number;
+    slot: EquipmentSlot;
+    instanceId: string | null;
+  }): Promise<{
+    equipped: boolean;
+    hero: PartyMemberState;
+    equipmentBag: EquipmentInstance[];
+    room?: RoomDTO;
+    members?: RoomMemberDTO[];
+    run: RunDTO;
+  }> {
+    return request('/api/inventory/equip', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  craftKnownRecipe(payload: {
+    roomCode?: string;
+    runId?: string;
+    recipeId: string;
+  }): Promise<{
+    success: true;
+    recipe: CraftingRecipeDefinition;
+    createdItem: EquipmentInstance;
+    itemDef: EquipmentItemDefinition | null;
+    materials: MaterialStack[];
+    equipmentBag: EquipmentInstance[];
+    discoveredRecipeIds: string[];
+    room?: RoomDTO;
+    members?: RoomMemberDTO[];
+    run?: RunDTO;
+  }> {
+    return request('/api/forge/craft-known', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  experimentForge(payload: {
+    roomCode?: string;
+    runId?: string;
+    ingredients: RecipeIngredient[];
+  }): Promise<
+    | {
+        success: true;
+        discoveredNewRecipe: boolean;
+        recipe: CraftingRecipeDefinition;
+        createdItem: EquipmentInstance;
+        itemDef: EquipmentItemDefinition | null;
+        discoveredRecipeIds: string[];
+        materials: MaterialStack[];
+        equipmentBag: EquipmentInstance[];
+        room?: RoomDTO;
+        members?: RoomMemberDTO[];
+        run?: RunDTO;
+      }
+    | {
+        success: false;
+        consumedMaterialId: string;
+        byproductId: string;
+        hint: string;
+        materials: MaterialStack[];
+        equipmentBag: EquipmentInstance[];
+        room?: RoomDTO;
+        members?: RoomMemberDTO[];
+        run?: RunDTO;
+      }
+  > {
+    return request('/api/forge/experiment', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     });
   },
 };

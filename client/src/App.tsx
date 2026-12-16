@@ -7,6 +7,8 @@ import { CampfireModal } from './components/CampfireModal';
 import { ClassUnlockedModal } from './components/ClassUnlockedModal';
 import { EventModal } from './components/EventModal';
 import { ExpeditionMap } from './components/ExpeditionMap';
+import { ForgeModal } from './components/ForgeModal';
+import { InventoryModal } from './components/InventoryModal';
 import { LevelUpModal } from './components/LevelUpModal';
 import { MultiplayerLobby } from './components/MultiplayerLobby';
 import { PartySetupScreen } from './components/PartySetupScreen';
@@ -56,6 +58,10 @@ export function App() {
 
       {/* 3D Inscryption-style War Table Campaign Map */}
       {screenPhase === 'map' && <ExpeditionMap />}
+
+      {/* Map-Exclusive Inventory (6-Slot Equipment + Private/Public Chest) & Forge */}
+      {screenPhase === 'map' && <InventoryModal />}
+      {screenPhase === 'map' && <ForgeModal />}
 
       {/* Minimalist translucent turn-based Battle HUD */}
       {screenPhase === 'battle' && <BattleHUD />}

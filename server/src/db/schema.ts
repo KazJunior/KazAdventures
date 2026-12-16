@@ -12,10 +12,14 @@ import {
 import { relations } from 'drizzle-orm';
 import type {
   CharacterStats,
+  EquipmentInstance,
   HeroClassName,
   InventoryItem,
   MapState,
+  MaterialStack,
   NextCombatModifiers,
+  PublicInventoryState,
+  RecipeIngredient,
   RelicDTO,
   RoomReadyChecksState,
   RoomStatus,
@@ -86,6 +90,14 @@ export const runs = pgTable('runs', {
     .$type<RelicDTO[]>()
     .notNull()
     .default([]),
+  materialsJson: jsonb('materials_json')
+    .$type<MaterialStack[]>()
+    .notNull()
+    .default([]),
+  equipmentBagJson: jsonb('equipment_bag_json')
+    .$type<EquipmentInstance[]>()
+    .notNull()
+    .default([]),
   updatedAt: timestamp('updated_at', { withTimezone: true })
     .defaultNow()
     .notNull(),
@@ -120,6 +132,10 @@ export const rooms = pgTable('rooms', {
     .notNull()
     .default({}),
   syncStateJson: jsonb('sync_state_json').$type<RoomSyncState | null>(),
+  publicInventoryJson: jsonb('public_inventory_json')
+    .$type<PublicInventoryState>()
+    .notNull()
+    .default({ materials: [], equipment: [] }),
   createdAt: timestamp('created_at', { withTimezone: true })
     .defaultNow()
     .notNull(),
@@ -153,6 +169,14 @@ export const roomMembers = pgTable(
       .$type<RelicDTO[]>()
       .notNull()
       .default([]),
+    materialsJson: jsonb('materials_json')
+      .$type<MaterialStack[]>()
+      .notNull()
+      .default([]),
+    equipmentBagJson: jsonb('equipment_bag_json')
+      .$type<EquipmentInstance[]>()
+      .notNull()
+      .default([]),
     joinedAt: timestamp('joined_at', { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -184,12 +208,59 @@ export const playerUnlockedClasses = pgTable(
   })
 );
 
+export const craftingRecipes = pgTable('crafting_recipes', {
+  id: text('id').primaryKey(),
+  resultItemId: text('result_item_id').notNull().unique(),
+  ingredientsJson: jsonb('ingredients_json')
+    .$type<RecipeIngredient[]>()
+    .notNull(),
+  signature: text('signature').notNull().unique(),
+  tier: integer('tier').notNull().default(1),
+  hint: text('hint').notNull(),
+});
+
+export const playerDiscoveredRecipes = pgTable(
+  'player_discovered_recipes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    playerId: uuid('player_id')
+      .notNull()
+      .references(() => players.id, { onDelete: 'cascade' }),
+    recipeId: text('recipe_id')
+      .notNull()
+      .references(() => craftingRecipes.id, { onDelete: 'cascade' }),
+    discoveredAt: timestamp('discovered_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => ({
+    playerRecipeUnique: uniqueIndex(
+      'player_discovered_recipes_player_recipe_idx'
+    ).on(table.playerId, table.recipeId),
+  })
+);
+
 export const playersRelations = relations(players, ({ many }) => ({
   runs: many(runs),
   hostedRooms: many(rooms),
   roomMemberships: many(roomMembers),
   unlockedClasses: many(playerUnlockedClasses),
+  discoveredRecipes: many(playerDiscoveredRecipes),
 }));
+
+export const playerDiscoveredRecipesRelations = relations(
+  playerDiscoveredRecipes,
+  ({ one }) => ({
+    player: one(players, {
+      fields: [playerDiscoveredRecipes.playerId],
+      references: [players.id],
+    }),
+    recipe: one(craftingRecipes, {
+      fields: [playerDiscoveredRecipes.recipeId],
+      references: [craftingRecipes.id],
+    }),
+  })
+);
 
 export const playerUnlockedClassesRelations = relations(
   playerUnlockedClasses,
@@ -245,3 +316,6 @@ export type RunEventLogRow = typeof runEventsLog.$inferSelect;
 export type RoomRow = typeof rooms.$inferSelect;
 export type RoomMemberRow = typeof roomMembers.$inferSelect;
 export type PlayerUnlockedClassRow = typeof playerUnlockedClasses.$inferSelect;
+export type CraftingRecipeRow = typeof craftingRecipes.$inferSelect;
+export type PlayerDiscoveredRecipeRow =
+  typeof playerDiscoveredRecipes.$inferSelect;

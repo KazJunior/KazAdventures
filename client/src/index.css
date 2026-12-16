@@ -58,3 +58,18 @@
 .animate-pawn-idle {
   animation: pawn-idle 2.2s ease-in-out infinite;
 }
+
+@keyframes dialogue-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0px);
+  }
+}
+
+.animate-dialogue-reveal {
+  animation: dialogue-reveal 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}

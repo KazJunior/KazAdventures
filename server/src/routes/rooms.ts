@@ -15,7 +15,14 @@ import {
 } from '../db/schema.js';
 import { requireAuth } from '../middleware/requireAuth.js';
 import { notifyClassUnlocked, notifyRoomUpdate } from '../lib/pusher.js';
-import { getUnlockedClassesForPlayer } from '../utils/auth.js';
+import { getPlayerUnlockedClasses } from '../utils/auth.js';
+import {
+  computeClassSkillPicksGain,
+  getFullCoreSkillKit,
+  mapLearnedSkillsOnEvolution,
+  resolveLearnedClassSkillIds,
+} from '../../../shared/utils/heroSkills.js';
+import { unlockRecipeForPlayer } from '../utils/recipes.js';
 import {
   CLASS_TEMPLATES,
   buildCoopPartyStats,
@@ -29,13 +36,16 @@ import {
   getClassNameFromId,
 } from '../../../shared/data/classes.js';
 import { findEvolutionById } from '../../../shared/data/evolutions.js';
+import { findBranchingEventById } from '../../../shared/data/branchingEvents.js';
 import { findClassUnlockEventById } from '../../../shared/data/classUnlockEvents.js';
 import { findEvolutionEventById } from '../../../shared/data/evolutionEvents.js';
 import { pickNextEvent } from '../../../shared/utils/eventDirector.js';
 import {
   RELICS_CATALOG,
   getAreaConfig,
+  pickRandomRelic,
 } from '../../../shared/data/areas.js';
+import { getEquipmentDef } from '../../../shared/data/itemsAndCrafting.js';
 import {
   MAP_TOTAL_ROWS,
   generateAreaMap,
@@ -50,12 +60,23 @@ import {
 } from '../../../shared/data/unlockableSkills.js';
 import {
   UNLOCKABLE_CLASS_IDS,
+  createEmptyPublicInventory,
+  evaluateEventCondition,
+  mergeMaterialStacks,
+  pickWeightedRandomOutcome,
+  resolveEventItemById,
+  summarizeEventEffect,
+  type ActiveBranchingEventState,
   type AllocatableStatKey,
   type AllocatedStats,
+  type EquipmentInstance,
+  type EventEffect,
   type HeroClassId,
   type HeroClassName,
   type InventoryItem,
   type MapState,
+  type MaterialStack,
+  type NextCombatModifiers,
   type PartyMemberState,
   type RelicDTO,
   type RoomDTO,
@@ -65,6 +86,7 @@ import {
   type RoomSyncState,
   type RoomVoteState,
   type RunDTO,
+  type StoryFlags,
   type UnlockableClassId,
 } from '../../../shared/types/index.js';
 
@@ -97,6 +119,229 @@ function getMaxClassesPerPlayer(memberCount: number): number {
   return 1; // 3 or 4 players: max 1 class per player
 }
 
+/**
+ * Applies a Branching EventEffect across individual room_members (gold, items, relics)
+ * and run party heroes (XP with level-ups, % HP, % Mana, stat points, story flags, combat modifiers).
+ */
+async function applyBranchingEventEffectToRoom(
+  effect: EventEffect | undefined,
+  run: RunRow,
+  members: RoomMemberRow[]
+): Promise<{
+  nextParty: PartyMemberState[];
+  nextFlags: StoryFlags;
+  nextMods: NextCombatModifiers;
+  summaryTags: string[];
+}> {
+  const baseParty = [...(run.statsJson.party ?? [])];
+  const nextFlags: StoryFlags = { ...(run.storyFlagsJson ?? {}) };
+  const nextMods: NextCombatModifiers = {
+    ...(run.nextCombatModifiersJson ?? {}),
+  };
+
+  if (!effect) {
+    return { nextParty: baseParty, nextFlags, nextMods, summaryTags: [] };
+  }
+
+  let sampleGrantedRelicName: string | null = null;
+  let sampleGrantedRecipeName: string | null = null;
+  let grantedExclusiveItemName: string | null = null;
+
+  // 1. Individual per-player rewards/costs on room_members (gold, items, relics, recipes, exclusive equipment)
+  if (
+    (effect.goldDelta && effect.goldDelta !== 0) ||
+    effect.grantItemId ||
+    effect.grantRandomRelic ||
+    effect.grantRecipeId ||
+    effect.grantExclusiveItemId
+  ) {
+    const grantedItem = effect.grantItemId
+      ? resolveEventItemById(effect.grantItemId)
+      : null;
+    const exclusiveDef = effect.grantExclusiveItemId
+      ? getEquipmentDef(effect.grantExclusiveItemId)
+      : undefined;
+    if (exclusiveDef) {
+      grantedExclusiveItemName = exclusiveDef.name;
+    }
+
+    for (const m of members) {
+      const nextGold = Math.max(0, m.gold + (effect.goldDelta ?? 0));
+      const nextInv: InventoryItem[] = [...(m.inventoryJson ?? [])];
+      const nextRelics: RelicDTO[] = [...(m.relicsJson ?? [])];
+      const nextBag: EquipmentInstance[] = [...(m.equipmentBagJson ?? [])];
+
+      if (grantedItem) {
+        const idx = nextInv.findIndex((i) => i.id === grantedItem.id);
+        if (idx >= 0) {
+          nextInv[idx] = {
+            ...nextInv[idx],
+            quantity: nextInv[idx].quantity + grantedItem.quantity,
+          };
+        } else {
+          nextInv.push({ ...grantedItem });
+        }
+      }
+
+      if (effect.grantRandomRelic) {
+        const picked = pickRandomRelic(nextRelics.map((r) => r.id), false);
+        if (picked) {
+          nextRelics.push(picked);
+          if (!sampleGrantedRelicName) sampleGrantedRelicName = picked.name;
+        }
+      }
+
+      if (exclusiveDef) {
+        nextBag.push({
+          instanceId: crypto.randomUUID(),
+          itemId: exclusiveDef.id,
+        });
+      }
+
+      if (effect.grantRecipeId) {
+        const unlocked = await unlockRecipeForPlayer(
+          m.playerId,
+          effect.grantRecipeId
+        );
+        if (unlocked.resultItemName && !sampleGrantedRecipeName) {
+          sampleGrantedRecipeName = unlocked.resultItemName;
+        }
+      }
+
+      await db
+        .update(roomMembers)
+        .set({
+          gold: nextGold,
+          inventoryJson: nextInv,
+          relicsJson: nextRelics,
+          equipmentBagJson: nextBag,
+        })
+        .where(eq(roomMembers.id, m.id));
+    }
+  }
+
+  // 2. Hero-level updates (HP %, Mana %, XP with level-up loop, Stat Points)
+  const nextParty = baseParty.map((h) => {
+    let hp = h.hp;
+    let mana = h.mana;
+    const prevLevel = h.level;
+    let level = h.level;
+    let xp = h.xp;
+    let xpToNext = h.xpToNext || getServerXpToNext(level);
+    let unspentStatPoints = h.unspentStatPoints + (effect.grantStatPoint ?? 0);
+    const pendingSkillMilestones = [...(h.pendingSkillMilestones ?? [])];
+    let pendingClassSkillPicks = Math.max(0, h.pendingClassSkillPicks ?? 0);
+
+    if (effect.hpPercentDelta && hp > 0) {
+      const delta = Math.round(h.maxHp * effect.hpPercentDelta);
+      hp = Math.max(1, Math.min(h.maxHp, hp + delta));
+    }
+
+    if (effect.manaPercentDelta) {
+      const delta = Math.round(h.maxMana * effect.manaPercentDelta);
+      mana = Math.max(0, Math.min(h.maxMana, mana + delta));
+    }
+
+    let maxHp = h.maxHp;
+    let maxMana = h.maxMana;
+    let atk = h.atk;
+    let mag = h.mag;
+    let def = h.def;
+    let res = h.res;
+    let spd = h.spd;
+    let crit = h.crit;
+
+    if (effect.xpDelta && effect.xpDelta > 0) {
+      xp += effect.xpDelta;
+      while (xp >= xpToNext) {
+        xp -= xpToNext;
+        level += 1;
+        xpToNext = getServerXpToNext(level);
+        unspentStatPoints += 3;
+        if (level % 5 === 0) {
+          pendingSkillMilestones.push(level);
+        }
+        const computed = recalculateServerHeroStats(
+          normalizeClassName(h.className),
+          level,
+          h.allocatedStats ?? { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
+          {
+            maxHp: h.bonusMaxHp,
+            maxMana: h.bonusMaxMana,
+            atk: h.bonusAtk,
+            mag: h.bonusMag,
+            def: h.bonusDef,
+            res: h.bonusRes,
+            spd: h.bonusSpd,
+            crit: h.bonusCrit,
+          },
+          h.evolutionId,
+          h.equipment
+        );
+        maxHp = computed.maxHp;
+        maxMana = computed.maxMana;
+        atk = computed.atk;
+        mag = computed.mag;
+        def = computed.def;
+        res = computed.res;
+        spd = computed.spd;
+        crit = computed.crit;
+        if (hp > 0) {
+          hp = Math.min(maxHp, hp + Math.max(1, Math.round(maxHp * 0.15)));
+        }
+      }
+      if (level > prevLevel) {
+        const learnedCount = resolveLearnedClassSkillIds(
+          normalizeClassName(h.className),
+          h.evolutionId,
+          h.learnedClassSkillIds
+        ).length;
+        pendingClassSkillPicks += computeClassSkillPicksGain(
+          prevLevel,
+          level,
+          learnedCount,
+          pendingClassSkillPicks
+        );
+      }
+    }
+
+    return {
+      ...h,
+      level,
+      xp,
+      xpToNext,
+      unspentStatPoints,
+      pendingClassSkillPicks,
+      pendingSkillMilestones,
+      hp,
+      maxHp,
+      mana,
+      maxMana,
+      atk,
+      mag,
+      def,
+      res,
+      spd,
+      crit,
+    };
+  });
+
+  if (effect.setStoryFlag) {
+    nextFlags[effect.setStoryFlag.key] = effect.setStoryFlag.value;
+  }
+
+  if (effect.nextCombatModifier) {
+    nextMods.customModifier = effect.nextCombatModifier;
+    nextMods.sourceNote = effect.nextCombatModifier.label;
+  }
+
+  const summaryTags = summarizeEventEffect(effect, sampleGrantedRelicName, {
+    recipeName: sampleGrantedRecipeName,
+    exclusiveItemName: grantedExclusiveItemName,
+  });
+  return { nextParty, nextFlags, nextMods, summaryTags };
+}
+
 function toRoomDTO(row: RoomRow): RoomDTO {
   return {
     id: row.id,
@@ -108,6 +353,7 @@ function toRoomDTO(row: RoomRow): RoomDTO {
     voteStateJson: row.voteStateJson ?? null,
     readyChecksJson: row.readyChecksJson ?? {},
     syncStateJson: row.syncStateJson ?? null,
+    publicInventoryJson: row.publicInventoryJson ?? createEmptyPublicInventory(),
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -124,6 +370,8 @@ function toMemberDTO(row: RoomMemberRow): RoomMemberDTO {
     gold: row.gold,
     inventoryJson: row.inventoryJson ?? [],
     relicsJson: row.relicsJson ?? [],
+    materialsJson: row.materialsJson ?? [],
+    equipmentBagJson: row.equipmentBagJson ?? [],
     joinedAt: row.joinedAt.toISOString(),
   };
 }
@@ -154,6 +402,8 @@ function toRunDTO(row: RunRow): RunDTO {
     mapStateJson: row.mapStateJson ? normalizeMapState(row.mapStateJson) : null,
     nextCombatModifiersJson: row.nextCombatModifiersJson ?? {},
     relicsJson: row.relicsJson ?? [],
+    materialsJson: row.materialsJson ?? [],
+    equipmentBagJson: row.equipmentBagJson ?? [],
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -238,6 +488,7 @@ function buildNextAreaTransition(
 
 function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState {
   if (xpGain <= 0) return hero;
+  const prevLevel = hero.level;
   let level = hero.level;
   let xp = hero.xp + xpGain;
   let xpToNext = hero.xpToNext || getServerXpToNext(level);
@@ -257,6 +508,19 @@ function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState
   }
 
   const className = normalizeClassName(hero.className);
+  const learnedCount = resolveLearnedClassSkillIds(
+    className,
+    hero.evolutionId,
+    hero.learnedClassSkillIds
+  ).length;
+  const nextPendingClassSkillPicks =
+    Math.max(0, hero.pendingClassSkillPicks ?? 0) +
+    computeClassSkillPicksGain(
+      prevLevel,
+      level,
+      learnedCount,
+      hero.pendingClassSkillPicks ?? 0
+    );
   const computed = recalculateServerHeroStats(
     className,
     level,
@@ -271,7 +535,8 @@ function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState
       spd: hero.bonusSpd,
       crit: hero.bonusCrit,
     },
-    hero.evolutionId
+    hero.evolutionId,
+    hero.equipment
   );
 
   const levelHeal =
@@ -287,6 +552,7 @@ function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState
     xp,
     xpToNext,
     unspentStatPoints,
+    pendingClassSkillPicks: nextPendingClassSkillPicks,
     pendingSkillMilestones,
     hp: nextHp,
     maxHp: computed.maxHp,
@@ -356,6 +622,22 @@ const combatActionSchema = z.object({
     .optional(),
   consumedItemId: z.string().min(1).optional(),
   goldDeltaByPlayer: z.record(z.number().int()).optional(),
+  lootDropsByPlayer: z
+    .record(
+      z.object({
+        materials: z
+          .array(
+            z.object({
+              materialId: z.string().min(1),
+              quantity: z.number().int().min(1),
+            })
+          )
+          .optional(),
+        recipeIds: z.array(z.string().min(1)).optional(),
+        exclusiveItemIds: z.array(z.string().min(1)).optional(),
+      })
+    )
+    .optional(),
   screenPhase: z
     .enum([
       'lobby',
@@ -401,6 +683,7 @@ const heroProgressionSchema = z.object({
       agi: z.number().int().min(0).default(0),
     })
     .optional(),
+  classSkillId: z.string().min(1).optional(),
   milestoneSkillId: z.string().min(1).optional(),
 });
 
@@ -481,7 +764,7 @@ async function getLockedClassesAcrossMembers(
 ): Promise<UnlockableClassId[]> {
   const locked = new Set<UnlockableClassId>();
   const unlockedPerMember = await Promise.all(
-    members.map((m) => getUnlockedClassesForPlayer(m.playerId))
+    members.map((m) => getPlayerUnlockedClasses(m.playerId))
   );
   for (const list of unlockedPerMember) {
     const owned = new Set<string>(list);
@@ -825,8 +1108,8 @@ router.patch('/:code/selection', async (req, res, next) => {
       return;
     }
 
-    // Security check: verify every chosen class is unlocked on this player's account
-    const unlockedForMe = await getUnlockedClassesForPlayer(authUser.id);
+    // Security check: verify every chosen class is unlocked on THIS player's account
+    const unlockedForMe = await getPlayerUnlockedClasses(authUser.id);
     const unlockedSet = new Set<string>(unlockedForMe);
     for (const cls of normalizedClasses) {
       const clsId = getClassIdFromName(cls);
@@ -834,7 +1117,7 @@ router.patch('/:code/selection', async (req, res, next) => {
         res.status(403).json({
           code: 'CLASS_LOCKED',
           lockedClassId: clsId,
-          error: `A classe ${cls} ainda está bloqueada na sua conta.`,
+          error: `Você ainda não desbloqueou a classe ${cls} na sua conta.`,
         });
         return;
       }
@@ -938,6 +1221,22 @@ router.post('/:code/start', async (req, res, next) => {
           error: `${m.username} ainda não marcou Pronto.`,
         });
         return;
+      }
+
+      // Strict per-account ownership check: validate EACH member's picks against THAT member's own unlocked classes!
+      const memberUnlocked = await getPlayerUnlockedClasses(m.playerId);
+      const memberUnlockedSet = new Set<string>(memberUnlocked);
+      for (const rawCls of picks) {
+        const normalizedCls = normalizeClassName(rawCls);
+        const clsId = getClassIdFromName(normalizedCls);
+        if (!memberUnlockedSet.has(clsId)) {
+          res.status(403).json({
+            code: 'MEMBER_CLASS_LOCKED',
+            lockedClassId: clsId,
+            error: `O jogador @${m.username} não possui a classe ${normalizedCls} desbloqueada na própria conta.`,
+          });
+          return;
+        }
       }
     }
 
@@ -1121,6 +1420,7 @@ router.post('/:code/combat-action', async (req, res, next) => {
       lastActionEvent,
       consumedItemId,
       goldDeltaByPlayer,
+      lootDropsByPlayer,
       screenPhase,
       runPatch,
     } = parsed.data;
@@ -1213,7 +1513,11 @@ router.post('/:code/combat-action', async (req, res, next) => {
       combatState: nextCombatState,
       lastActionEvent: lastActionEvent ?? null,
       ...(combatVictory
-        ? { unlockClassId: null, activeUnlockEventId: null }
+        ? {
+            unlockClassId: null,
+            activeUnlockEventId: null,
+            pendingSpecialCombat: null,
+          }
         : {}),
     };
 
@@ -1264,16 +1568,38 @@ router.post('/:code/combat-action', async (req, res, next) => {
       }
     }
 
-    // 5. Credit individual goldDeltaByPlayer to each member's gold
-    if (goldDeltaByPlayer) {
+    // 5. Credit individual goldDeltaByPlayer & Killing-Blow lootDropsByPlayer (materials, exclusives, discovered recipes)
+    if (goldDeltaByPlayer || lootDropsByPlayer) {
       for (const m of members) {
-        const delta = goldDeltaByPlayer[m.playerId];
-        if (typeof delta === 'number' && delta !== 0) {
-          await db
-            .update(roomMembers)
-            .set({ gold: Math.max(0, m.gold + delta) })
-            .where(eq(roomMembers.id, m.id));
+        const goldDelta = goldDeltaByPlayer?.[m.playerId] ?? 0;
+        const loot = lootDropsByPlayer?.[m.playerId];
+        if (!goldDelta && !loot) continue;
+
+        const nextMaterials: MaterialStack[] = loot?.materials?.length
+          ? mergeMaterialStacks(m.materialsJson ?? [], loot.materials)
+          : m.materialsJson ?? [];
+        const nextBag: EquipmentInstance[] = [...(m.equipmentBagJson ?? [])];
+        if (loot?.exclusiveItemIds?.length) {
+          for (const itemId of loot.exclusiveItemIds) {
+            if (getEquipmentDef(itemId)) {
+              nextBag.push({ instanceId: crypto.randomUUID(), itemId });
+            }
+          }
         }
+        if (loot?.recipeIds?.length) {
+          for (const rId of loot.recipeIds) {
+            await unlockRecipeForPlayer(m.playerId, rId);
+          }
+        }
+
+        await db
+          .update(roomMembers)
+          .set({
+            gold: Math.max(0, m.gold + goldDelta),
+            materialsJson: nextMaterials,
+            equipmentBagJson: nextBag,
+          })
+          .where(eq(roomMembers.id, m.id));
       }
     }
 
@@ -1327,11 +1653,32 @@ router.post('/:code/combat-action', async (req, res, next) => {
       if (savedRun) updatedRun = savedRun;
     }
 
-    // 6. Permanent Class Unlock for ALL room members who didn't have this class yet!
+    // 6. Grant Special Combat Victory Relic to every member if pendingSpecialCombat had grantRelicOnVictory
+    let finalMembers = updatedMembers;
+    if (combatVictory && prevSync.pendingSpecialCombat?.grantRelicOnVictory) {
+      for (const m of updatedMembers) {
+        const nextRelics: RelicDTO[] = [...(m.relicsJson ?? [])];
+        const picked = pickRandomRelic(nextRelics.map((r) => r.id), false);
+        if (picked) {
+          nextRelics.push(picked);
+          await db
+            .update(roomMembers)
+            .set({ relicsJson: nextRelics })
+            .where(eq(roomMembers.id, m.id));
+        }
+      }
+      finalMembers = await db
+        .select()
+        .from(roomMembers)
+        .where(eq(roomMembers.roomId, room.id))
+        .orderBy(asc(roomMembers.joinedAt));
+    }
+
+    // 7. Permanent Class Unlock for ALL room members who didn't have this class yet!
     if (pendingUnlockClassId) {
       const unlockedForUsernames: string[] = [];
       for (const m of members) {
-        const currentOwned = await getUnlockedClassesForPlayer(m.playerId);
+        const currentOwned = await getPlayerUnlockedClasses(m.playerId);
         if (!currentOwned.includes(pendingUnlockClassId)) {
           await db
             .insert(playerUnlockedClasses)
@@ -1360,7 +1707,7 @@ router.post('/:code/combat-action', async (req, res, next) => {
 
     res.json({
       room: toRoomDTO(updatedRoom),
-      members: updatedMembers.map(toMemberDTO),
+      members: finalMembers.map(toMemberDTO),
       run: toRunDTO(updatedRun),
     });
   } catch (err) {
@@ -1463,9 +1810,44 @@ router.post('/:code/hero-progression', async (req, res, next) => {
     };
 
     const className = normalizeClassName(hero.className);
+    const learnedClassSkillIds = resolveLearnedClassSkillIds(
+      className,
+      hero.evolutionId,
+      hero.learnedClassSkillIds
+    );
+    let pendingClassSkillPicks = Math.max(0, hero.pendingClassSkillPicks ?? 0);
     const unlockedSkillIds = [...(hero.unlockedSkillIds ?? [])];
     const upgradedSkillIds = [...(hero.upgradedSkillIds ?? [])];
     const pendingSkillMilestones = [...(hero.pendingSkillMilestones ?? [])];
+
+    if (parsed.data.classSkillId) {
+      if (pendingClassSkillPicks <= 0) {
+        res.status(400).json({
+          error: 'Este herói não possui aprendizado de habilidade de classe pendente.',
+        });
+        return;
+      }
+
+      const fullKit = getFullCoreSkillKit(className, hero.evolutionId);
+      const targetCoreSkill = fullKit.find(
+        (s) => s.id === parsed.data.classSkillId
+      );
+      if (!targetCoreSkill) {
+        res.status(400).json({
+          error: `A habilidade '${parsed.data.classSkillId}' não pertence ao kit atual de ${hero.evolutionName ?? className}.`,
+        });
+        return;
+      }
+      if (learnedClassSkillIds.includes(targetCoreSkill.id)) {
+        res.status(400).json({
+          error: `O herói ${hero.name} já aprendeu a habilidade ${targetCoreSkill.name}.`,
+        });
+        return;
+      }
+
+      learnedClassSkillIds.push(targetCoreSkill.id);
+      pendingClassSkillPicks -= 1;
+    }
 
     if (parsed.data.milestoneSkillId) {
       if (pendingSkillMilestones.length === 0) {
@@ -1492,24 +1874,40 @@ router.post('/:code/hero-progression', async (req, res, next) => {
       pendingSkillMilestones.shift();
     }
 
-    const prevComputed = recalculateServerHeroStats(className, hero.level, prevAlloc, {
-      maxHp: hero.bonusMaxHp,
-      maxMana: hero.bonusMaxMana,
-      atk: hero.bonusAtk,
-      mag: hero.bonusMag,
-      def: hero.bonusDef,
-      res: hero.bonusRes,
-      spd: hero.bonusSpd,
-    });
-    const nextComputed = recalculateServerHeroStats(className, hero.level, nextAlloc, {
-      maxHp: hero.bonusMaxHp,
-      maxMana: hero.bonusMaxMana,
-      atk: hero.bonusAtk,
-      mag: hero.bonusMag,
-      def: hero.bonusDef,
-      res: hero.bonusRes,
-      spd: hero.bonusSpd,
-    });
+    const prevComputed = recalculateServerHeroStats(
+      className,
+      hero.level,
+      prevAlloc,
+      {
+        maxHp: hero.bonusMaxHp,
+        maxMana: hero.bonusMaxMana,
+        atk: hero.bonusAtk,
+        mag: hero.bonusMag,
+        def: hero.bonusDef,
+        res: hero.bonusRes,
+        spd: hero.bonusSpd,
+        crit: hero.bonusCrit,
+      },
+      hero.evolutionId,
+      hero.equipment
+    );
+    const nextComputed = recalculateServerHeroStats(
+      className,
+      hero.level,
+      nextAlloc,
+      {
+        maxHp: hero.bonusMaxHp,
+        maxMana: hero.bonusMaxMana,
+        atk: hero.bonusAtk,
+        mag: hero.bonusMag,
+        def: hero.bonusDef,
+        res: hero.bonusRes,
+        spd: hero.bonusSpd,
+        crit: hero.bonusCrit,
+      },
+      hero.evolutionId,
+      hero.equipment
+    );
 
     const hpGain = Math.max(0, nextComputed.maxHp - prevComputed.maxHp);
     const manaGain = Math.max(0, nextComputed.maxMana - prevComputed.maxMana);
@@ -1518,6 +1916,8 @@ router.post('/:code/hero-progression', async (req, res, next) => {
       ...hero,
       unspentStatPoints: hero.unspentStatPoints - totalSpent,
       allocatedStats: nextAlloc,
+      learnedClassSkillIds,
+      pendingClassSkillPicks,
       unlockedSkillIds,
       masterySkillIds: Array.from(
         new Set([...(hero.masterySkillIds ?? []), ...unlockedSkillIds])
@@ -1631,6 +2031,7 @@ router.post('/:code/vote', async (req, res, next) => {
             contextId,
             votes: {},
           };
+    let clearedVoteForNextStep = false;
 
     if (voteState.resolvedOptionId) {
       res.status(409).json({
@@ -1641,6 +2042,46 @@ router.post('/:code/vote', async (req, res, next) => {
         error: 'Esta votação já foi concluída.',
       });
       return;
+    }
+
+    // Validate branching event choice conditions before accepting vote
+    if (topic === 'event_choice' && room.syncStateJson?.activeEventState) {
+      const evState = room.syncStateJson.activeEventState;
+      const branchingEv = findBranchingEventById(evState.eventId);
+      if (branchingEv && !evState.isFinished) {
+        const expectedCtx = `${evState.eventId}::${evState.currentNodeId}`;
+        if (contextId !== expectedCtx) {
+          res.status(409).json({
+            code: 'STALE_EVENT_NODE',
+            room: toRoomDTO(room),
+            members: members.map(toMemberDTO),
+            run: toRunDTO(run),
+            error: 'Esta etapa do diálogo já avançou.',
+          });
+          return;
+        }
+        const node = branchingEv.nodes[evState.currentNodeId];
+        const choice = node?.choices.find((c) => c.id === optionId);
+        if (!choice) {
+          res.status(400).json({ error: 'Escolha de diálogo inválida.' });
+          return;
+        }
+        const votingMember = members.find((m) => m.playerId === authUser.id);
+        const avgGold = Math.round(
+          members.reduce((sum, m) => sum + m.gold, 0) / Math.max(1, members.length)
+        );
+        const condCheck = evaluateEventCondition(choice.condition, {
+          party: run.statsJson.party ?? [],
+          gold: Math.max(votingMember?.gold ?? 0, avgGold),
+          storyFlags: run.storyFlagsJson ?? {},
+        });
+        if (!condCheck.allowed) {
+          res.status(400).json({
+            error: condCheck.reason ?? 'Condição não atendida para esta opção.',
+          });
+          return;
+        }
+      }
     }
 
     // Register or update the player's vote
@@ -1814,6 +2255,45 @@ router.post('/:code/vote', async (req, res, next) => {
                 activeNodeType: 'event',
               };
               nextReady = {};
+            } else if (directed.kind === 'branching') {
+              const nextFlags = {
+                ...(updatedRun.storyFlagsJson ?? {}),
+                events_since_last_evolution: eventsSinceLastEvo + 1,
+              };
+              const [flagSaved] = await db
+                .update(runs)
+                .set({ storyFlagsJson: nextFlags, updatedAt: new Date() })
+                .where(eq(runs.id, run.id))
+                .returning();
+              if (flagSaved) updatedRun = flagSaved;
+
+              const initialBranchState: ActiveBranchingEventState = {
+                eventId: directed.event.id,
+                currentNodeId: directed.event.startNodeId,
+                stepIndex: 1,
+                dialogueHistory: [],
+                accumulatedEffectsSummary: [],
+                isFinished: false,
+                pendingSpecialCombat: null,
+              };
+
+              nextSync = {
+                ...nextSync,
+                screenPhase: 'event',
+                combatState: null,
+                activeEvent: {
+                  eventId: directed.event.id,
+                  eventKind: 'branching',
+                },
+                activeEventState: initialBranchState,
+                pendingSpecialCombat: null,
+                activeUnlockEventId: null,
+                unlockClassId: null,
+                evolutionEventState: null,
+                activeNodeId: targetNode.id,
+                activeNodeType: 'event',
+              };
+              nextReady = {};
             } else {
               const nextFlags = {
                 ...(updatedRun.storyFlagsJson ?? {}),
@@ -1834,6 +2314,8 @@ router.post('/:code/vote', async (req, res, next) => {
                   eventId: directed.event.id,
                   eventKind: 'regular',
                 },
+                activeEventState: null,
+                pendingSpecialCombat: null,
                 activeUnlockEventId: null,
                 unlockClassId: null,
                 evolutionEventState: null,
@@ -1866,14 +2348,211 @@ router.post('/:code/vote', async (req, res, next) => {
           }
         }
       } else if (topic === 'event_choice') {
-        const activeEventId = nextSync.activeEvent?.eventId ?? contextId;
-        const unlockEv = findClassUnlockEventById(activeEventId);
-        const eventDef = unlockEv
+        const activeEventId =
+          nextSync.activeEventState?.eventId ??
+          nextSync.activeEvent?.eventId ??
+          contextId.split('::')[0];
+        const branchingEv = findBranchingEventById(activeEventId);
+        const unlockEv = branchingEv
           ? undefined
-          : EVENTS_CATALOG.find((e) => e.id === activeEventId);
+          : findClassUnlockEventById(activeEventId);
+        const eventDef =
+          branchingEv || unlockEv
+            ? undefined
+            : EVENTS_CATALOG.find((e) => e.id === activeEventId);
         const choiceDef = eventDef?.choices.find((c) => c.id === resolvedOptionId);
 
-        if (unlockEv) {
+        if (branchingEv) {
+          const prevState: ActiveBranchingEventState =
+            nextSync.activeEventState ?? {
+              eventId: branchingEv.id,
+              currentNodeId: branchingEv.startNodeId,
+              stepIndex: 1,
+              dialogueHistory: [],
+              accumulatedEffectsSummary: [],
+              isFinished: false,
+              pendingSpecialCombat: null,
+            };
+          const currentNode = branchingEv.nodes[prevState.currentNodeId];
+          const chosen = currentNode?.choices.find(
+            (c) => c.id === resolvedOptionId
+          );
+
+          if (currentNode && chosen) {
+            // 1. Apply immediate effects (if any)
+            let workRun = updatedRun;
+            let stepTags: string[] = [];
+
+            if (chosen.immediateEffects) {
+              const freshMembers = await db
+                .select()
+                .from(roomMembers)
+                .where(eq(roomMembers.roomId, room.id))
+                .orderBy(asc(roomMembers.joinedAt));
+              const imm = await applyBranchingEventEffectToRoom(
+                chosen.immediateEffects,
+                workRun,
+                freshMembers
+              );
+              stepTags = [...stepTags, ...imm.summaryTags];
+              const leader = imm.nextParty[0];
+              const [savedImm] = await db
+                .update(runs)
+                .set({
+                  level: leader?.level ?? workRun.level,
+                  xp: leader?.xp ?? workRun.xp,
+                  xpToNext: leader?.xpToNext ?? workRun.xpToNext,
+                  hp: leader?.hp ?? workRun.hp,
+                  maxHp: leader?.maxHp ?? workRun.maxHp,
+                  mana: leader?.mana ?? workRun.mana,
+                  maxMana: leader?.maxMana ?? workRun.maxMana,
+                  statsJson: { ...workRun.statsJson, party: imm.nextParty },
+                  storyFlagsJson: imm.nextFlags,
+                  nextCombatModifiersJson: imm.nextMods,
+                  updatedAt: new Date(),
+                })
+                .where(eq(runs.id, run.id))
+                .returning();
+              if (savedImm) {
+                workRun = savedImm;
+                updatedRun = savedImm;
+              }
+            }
+
+            const nextHistory = [
+              ...prevState.dialogueHistory,
+              {
+                nodeId: currentNode.id,
+                speaker: currentNode.speaker,
+                text: currentNode.text,
+                chosenLabel: chosen.label,
+                choiceId: chosen.id,
+                effectsSummary: stepTags.length > 0 ? stepTags : undefined,
+              },
+            ];
+
+            // 2. Branch to next node OR conclude the dialogue tree!
+            if (chosen.nextNodeId && branchingEv.nodes[chosen.nextNodeId]) {
+              const nextState: ActiveBranchingEventState = {
+                ...prevState,
+                currentNodeId: chosen.nextNodeId,
+                stepIndex: prevState.stepIndex + 1,
+                dialogueHistory: nextHistory,
+                accumulatedEffectsSummary: [
+                  ...prevState.accumulatedEffectsSummary,
+                  ...stepTags,
+                ],
+                isFinished: false,
+                wasLastStepTie: wasTie,
+                lastResolvedChoiceId: chosen.id,
+              };
+
+              nextSync = {
+                ...nextSync,
+                screenPhase: 'event',
+                activeEvent: {
+                  eventId: branchingEv.id,
+                  eventKind: 'branching',
+                },
+                activeEventState: nextState,
+              };
+              // Clear voteState so the next dialogue step starts a fresh vote!
+              clearedVoteForNextStep = true;
+              nextReady = {};
+            } else {
+              // Terminal choice: resolve deterministic finalEffects OR server-side randomOutcomes!
+              let finalOutcomeText = chosen.outcomeText ?? '';
+              let finalEffect: EventEffect | undefined = chosen.finalEffects;
+
+              if (chosen.randomOutcomes && chosen.randomOutcomes.length > 0) {
+                const rolled = pickWeightedRandomOutcome(chosen.randomOutcomes);
+                finalOutcomeText = rolled.outcomeText;
+                finalEffect = rolled.effects;
+              }
+
+              let finalTags: string[] = [];
+              const freshMembers = await db
+                .select()
+                .from(roomMembers)
+                .where(eq(roomMembers.roomId, room.id))
+                .orderBy(asc(roomMembers.joinedAt));
+
+              const applied = await applyBranchingEventEffectToRoom(
+                finalEffect,
+                workRun,
+                freshMembers
+              );
+              finalTags = applied.summaryTags;
+
+              const visitedEvents = Array.from(
+                new Set([...(workRun.visitedEventsJson ?? []), branchingEv.id])
+              );
+              const leader = applied.nextParty[0];
+
+              const [savedFinal] = await db
+                .update(runs)
+                .set({
+                  level: leader?.level ?? workRun.level,
+                  xp: leader?.xp ?? workRun.xp,
+                  xpToNext: leader?.xpToNext ?? workRun.xpToNext,
+                  hp: leader?.hp ?? workRun.hp,
+                  maxHp: leader?.maxHp ?? workRun.maxHp,
+                  mana: leader?.mana ?? workRun.mana,
+                  maxMana: leader?.maxMana ?? workRun.maxMana,
+                  statsJson: { ...workRun.statsJson, party: applied.nextParty },
+                  storyFlagsJson: applied.nextFlags,
+                  nextCombatModifiersJson: applied.nextMods,
+                  visitedEventsJson: visitedEvents,
+                  updatedAt: new Date(),
+                })
+                .where(eq(runs.id, run.id))
+                .returning();
+              if (savedFinal) updatedRun = savedFinal;
+
+              const pathTrail = nextHistory.map((h) => h.choiceId).join(' -> ');
+              await db.insert(runEventsLog).values({
+                runId: run.id,
+                stageNumber: run.currentStage,
+                eventId: branchingEv.id,
+                choiceId: pathTrail,
+                outcomeText: finalOutcomeText,
+              });
+
+              const allSummary = [
+                ...prevState.accumulatedEffectsSummary,
+                ...stepTags,
+                ...finalTags,
+              ];
+              const pendingCombat = finalEffect?.triggerSpecialCombat ?? null;
+
+              const finishedState: ActiveBranchingEventState = {
+                ...prevState,
+                dialogueHistory: nextHistory,
+                accumulatedEffectsSummary: allSummary,
+                isFinished: true,
+                finalOutcomeText,
+                pendingSpecialCombat: pendingCombat,
+                wasLastStepTie: wasTie,
+                lastResolvedChoiceId: chosen.id,
+              };
+
+              nextSync = {
+                ...nextSync,
+                screenPhase: 'event_result',
+                activeEvent: {
+                  eventId: branchingEv.id,
+                  eventKind: 'branching',
+                  choiceId: chosen.id,
+                  outcomeText: finalOutcomeText,
+                  summaryTags: allSummary,
+                },
+                activeEventState: finishedState,
+                pendingSpecialCombat: pendingCombat,
+              };
+              nextReady = { phase: 'event_result', readyPlayerIds: [] };
+            }
+          }
+        } else if (unlockEv) {
           const visitedEvents = Array.from(
             new Set([...(run.visitedEventsJson ?? []), unlockEv.id])
           );
@@ -2146,7 +2825,7 @@ router.post('/:code/vote', async (req, res, next) => {
       .update(rooms)
       .set({
         version: nextVersion,
-        voteStateJson: voteState,
+        voteStateJson: clearedVoteForNextStep ? null : voteState,
         readyChecksJson: nextReady,
         syncStateJson: nextSync,
         updatedAt: new Date(),
@@ -2519,11 +3198,21 @@ router.post('/:code/evolve-hero', async (req, res, next) => {
         spd: hero.bonusSpd,
         crit: hero.bonusCrit,
       },
-      evo.id
+      evo.id,
+      hero.equipment
     );
 
     const hpGain = Math.max(0, computed.maxHp - hero.maxHp);
     const manaGain = Math.max(0, computed.maxMana - hero.maxMana);
+    const nextLearnedClassSkills = mapLearnedSkillsOnEvolution(
+      evo.id,
+      hero.learnedClassSkillIds,
+      hero.level
+    );
+    const nextPendingClassPicks = Math.min(
+      Math.max(0, hero.pendingClassSkillPicks ?? 0),
+      Math.max(0, evo.skills.length - nextLearnedClassSkills.length)
+    );
 
     party[heroIdx] = {
       ...hero,
@@ -2532,6 +3221,8 @@ router.post('/:code/evolve-hero', async (req, res, next) => {
       evolutionName: evo.name,
       evolutionPassiveId: evo.passiveId,
       evolutionPassiveDesc: evo.passiveDescription,
+      learnedClassSkillIds: nextLearnedClassSkills,
+      pendingClassSkillPicks: nextPendingClassPicks,
       masterySkillIds: preservedMastery,
       unlockedSkillIds: preservedMastery,
       hp: hero.hp > 0 ? Math.min(computed.maxHp, hero.hp + hpGain) : hero.hp,
@@ -2815,6 +3506,26 @@ router.post('/:code/ready-check', async (req, res, next) => {
           activeNodeType: 'start',
           campfireUsedByPlayerIds: [],
         };
+      } else if (
+        phase === 'event_result' &&
+        (nextSync.pendingSpecialCombat ||
+          nextSync.activeEventState?.pendingSpecialCombat)
+      ) {
+        const spec =
+          nextSync.pendingSpecialCombat ??
+          nextSync.activeEventState?.pendingSpecialCombat ??
+          null;
+        nextSync = {
+          ...nextSync,
+          screenPhase: 'battle',
+          combatState: null,
+          activeEvent: null,
+          activeEventState: null,
+          pendingSpecialCombat: spec,
+          lastActionEvent: null,
+          activeNodeType: spec?.difficulty === 'elite' ? 'elite' : 'combat',
+          campfireUsedByPlayerIds: [],
+        };
       } else {
         // shop, campfire, event_result, levelup -> complete node & advance to 'map' (or 'area_cleared' after Boss levelup)
         const wasBossNode = nextSync.activeNodeType === 'boss';
@@ -2836,6 +3547,8 @@ router.post('/:code/ready-check', async (req, res, next) => {
             screenPhase: 'area_cleared',
             combatState: null,
             activeEvent: null,
+            activeEventState: null,
+            pendingSpecialCombat: null,
             campfireUsedByPlayerIds: [],
           };
           nextReady = { phase: 'area_cleared', readyPlayerIds: [] };
@@ -2845,6 +3558,8 @@ router.post('/:code/ready-check', async (req, res, next) => {
             screenPhase: 'map',
             combatState: null,
             activeEvent: null,
+            activeEventState: null,
+            pendingSpecialCombat: null,
             evolutionEventState: null,
             activeUnlockEventId: null,
             unlockClassId: null,

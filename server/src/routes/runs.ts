@@ -16,7 +16,7 @@ import {
   normalizeClassName,
 } from '../data/classes.js';
 import { requireAuth } from '../middleware/requireAuth.js';
-import { getUnlockedClassesForPlayer } from '../utils/auth.js';
+import { getPlayerUnlockedClasses } from '../utils/auth.js';
 import { getClassIdFromName } from '../../../shared/data/classes.js';
 import { getAreaConfig } from '../../../shared/data/areas.js';
 import {
@@ -72,6 +72,8 @@ function toRunDTO(row: RunRow, username?: string): RunDTO {
     mapStateJson: row.mapStateJson ? normalizeMapState(row.mapStateJson) : null,
     nextCombatModifiersJson: row.nextCombatModifiersJson ?? {},
     relicsJson: row.relicsJson ?? [],
+    materialsJson: row.materialsJson ?? [],
+    equipmentBagJson: row.equipmentBagJson ?? [],
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -124,6 +126,34 @@ const createRunSchema = z.object({
   biome: z.string().trim().min(1).max(48).optional(),
 });
 
+const equippedItemSchema = z
+  .object({
+    instanceId: z.string().min(1),
+    itemId: z.string().min(1),
+  })
+  .nullable();
+
+const heroEquipmentSchema = z
+  .object({
+    capacete: equippedItemSchema.default(null),
+    arma: equippedItemSchema.default(null),
+    peitoral: equippedItemSchema.default(null),
+    calca: equippedItemSchema.default(null),
+    bota: equippedItemSchema.default(null),
+    acessorio: equippedItemSchema.default(null),
+  })
+  .optional();
+
+const materialStackSchema = z.object({
+  materialId: z.string().min(1),
+  quantity: z.number().int().min(0),
+});
+
+const equipmentInstanceSchema = z.object({
+  instanceId: z.string().min(1),
+  itemId: z.string().min(1),
+});
+
 const allocatedStatsSchema = z.object({
   vit: z.number().int().min(0),
   str: z.number().int().min(0),
@@ -154,6 +184,8 @@ const partyMemberSchema = z.object({
   evolutionName: z.string().nullable().optional(),
   evolutionPassiveId: z.string().nullable().optional(),
   evolutionPassiveDesc: z.string().nullable().optional(),
+  learnedClassSkillIds: z.array(z.string()).optional(),
+  pendingClassSkillPicks: z.number().int().min(0).optional(),
   masterySkillIds: z.array(z.string()).optional(),
   level: z.number().int().min(1).default(1),
   xp: z.number().int().min(0).default(0),
@@ -187,6 +219,7 @@ const partyMemberSchema = z.object({
   bonusMaxHp: z.number().optional(),
   bonusMaxMana: z.number().optional(),
   bonusCrit: z.number().optional(),
+  equipment: heroEquipmentSchema,
 });
 
 const statsSchema = z
@@ -316,6 +349,8 @@ const updateRunSchema = z.object({
   mapStateJson: mapStateSchema.nullable().optional(),
   nextCombatModifiersJson: nextCombatModifiersSchema.optional(),
   relicsJson: z.array(relicSchema).optional(),
+  materialsJson: z.array(materialStackSchema).optional(),
+  equipmentBagJson: z.array(equipmentInstanceSchema).optional(),
 });
 
 const logEventSchema = z.object({
@@ -372,7 +407,7 @@ router.post('/', requireAuth, async (req, res, next) => {
     }
 
     // Security check: enforce that every selected class is unlocked on this account!
-    const unlockedClasses = await getUnlockedClassesForPlayer(authUser.id);
+    const unlockedClasses = await getPlayerUnlockedClasses(authUser.id);
     const unlockedSet = new Set<string>(unlockedClasses);
     for (const cls of resolvedParty) {
       const clsId = getClassIdFromName(cls);
@@ -380,7 +415,7 @@ router.post('/', requireAuth, async (req, res, next) => {
         res.status(403).json({
           code: 'CLASS_LOCKED',
           lockedClassId: clsId,
-          error: `A classe ${cls} ainda está bloqueada na sua conta. Vença seu evento especial em uma expedição para desbloqueá-la!`,
+          error: `Você ainda não desbloqueou a classe ${cls} na sua conta.`,
         });
         return;
       }
@@ -616,6 +651,12 @@ router.patch('/:id', requireAuth, async (req, res, next) => {
     }
     if (data.relicsJson !== undefined) {
       updatePayload.relicsJson = data.relicsJson as RelicDTO[];
+    }
+    if (data.materialsJson !== undefined) {
+      updatePayload.materialsJson = data.materialsJson;
+    }
+    if (data.equipmentBagJson !== undefined) {
+      updatePayload.equipmentBagJson = data.equipmentBagJson;
     }
 
     const [updatedRun] = await db

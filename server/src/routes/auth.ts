@@ -8,6 +8,7 @@ import {
   compareSecret,
   generateRecoveryKey,
   getActiveRunSummaryForPlayer,
+  getDiscoveredRecipesForPlayer,
   getUnlockedClassesForPlayer,
   hashSecret,
   normalizeRecoveryKey,
@@ -172,7 +173,10 @@ router.post('/register', async (req, res, next) => {
       playerRow = created;
     }
 
-    const unlockedClasses = await getUnlockedClassesForPlayer(playerRow.id);
+    const [unlockedClasses, discoveredRecipes] = await Promise.all([
+      getUnlockedClassesForPlayer(playerRow.id),
+      getDiscoveredRecipesForPlayer(playerRow.id),
+    ]);
     const token = signAuthToken({
       id: playerRow.id,
       username: playerRow.username,
@@ -188,6 +192,7 @@ router.post('/register', async (req, res, next) => {
       recoveryKey,
       legacyClaimed,
       unlockedClasses,
+      discoveredRecipes,
     });
   } catch (err) {
     next(err);
@@ -244,10 +249,12 @@ router.post('/login', async (req, res, next) => {
       .set({ lastLoginAt: new Date() })
       .where(eq(players.id, player.id));
 
-    const [activeRunSummary, unlockedClasses] = await Promise.all([
-      getActiveRunSummaryForPlayer(player.id),
-      getUnlockedClassesForPlayer(player.id),
-    ]);
+    const [activeRunSummary, unlockedClasses, discoveredRecipes] =
+      await Promise.all([
+        getActiveRunSummaryForPlayer(player.id),
+        getUnlockedClassesForPlayer(player.id),
+        getDiscoveredRecipesForPlayer(player.id),
+      ]);
     const token = signAuthToken({
       id: player.id,
       username: player.username,
@@ -262,6 +269,7 @@ router.post('/login', async (req, res, next) => {
       },
       activeRunSummary,
       unlockedClasses,
+      discoveredRecipes,
     });
   } catch (err) {
     next(err);
@@ -287,10 +295,12 @@ router.get('/me', requireAuth, async (req, res, next) => {
       return;
     }
 
-    const [activeRunSummary, unlockedClasses] = await Promise.all([
-      getActiveRunSummaryForPlayer(player.id),
-      getUnlockedClassesForPlayer(player.id),
-    ]);
+    const [activeRunSummary, unlockedClasses, discoveredRecipes] =
+      await Promise.all([
+        getActiveRunSummaryForPlayer(player.id),
+        getUnlockedClassesForPlayer(player.id),
+        getDiscoveredRecipesForPlayer(player.id),
+      ]);
 
     res.json({
       user: {
@@ -300,6 +310,7 @@ router.get('/me', requireAuth, async (req, res, next) => {
       },
       activeRunSummary,
       unlockedClasses,
+      discoveredRecipes,
     });
   } catch (err) {
     next(err);

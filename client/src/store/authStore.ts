@@ -10,6 +10,7 @@ import {
   type HeroClassName,
   type UnlockableClassId,
 } from '@shared/types';
+import { STARTER_RECIPE_IDS } from '@shared/data/itemsAndCrafting';
 import {
   AUTH_TOKEN_STORAGE_KEY,
   ApiError,
@@ -58,6 +59,7 @@ interface AuthStoreState {
   user: AuthUserDTO | null;
   activeRunSummary: ActiveRunSummaryDTO | null;
   unlockedClasses: HeroClassId[];
+  discoveredRecipes: string[];
   classUnlockedCelebration: ClassUnlockedCelebration | null;
   isAuthenticated: boolean;
   restoringSession: boolean;
@@ -76,6 +78,8 @@ interface AuthStoreState {
   setAuthModalView: (view: AuthModalView) => void;
   setActiveRunSummary: (summary: ActiveRunSummaryDTO | null) => void;
   setUnlockedClasses: (classes: HeroClassId[]) => void;
+  setDiscoveredRecipes: (recipes: string[]) => void;
+  addDiscoveredRecipe: (recipeId: string) => void;
   triggerClassUnlockedCelebration: (celebration: ClassUnlockedCelebration) => void;
   dismissClassUnlockedCelebration: () => void;
   clearPostAuthIntent: () => void;
@@ -99,6 +103,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
   user: null,
   activeRunSummary: null,
   unlockedClasses: [...STARTER_CLASS_IDS],
+  discoveredRecipes: [...STARTER_RECIPE_IDS],
   classUnlockedCelebration: null,
   isAuthenticated: false,
   restoringSession: Boolean(initialToken),
@@ -127,23 +132,49 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
   setActiveRunSummary: (summary) => set({ activeRunSummary: summary }),
 
   setUnlockedClasses: (classes) =>
-    set({
-      unlockedClasses: Array.from(
+    set((state) => {
+      const merged = Array.from(
         new Set<HeroClassId>([...STARTER_CLASS_IDS, ...classes])
+      );
+      return {
+        unlockedClasses: merged,
+        user: state.user ? { ...state.user, unlockedClasses: merged } : null,
+      };
+    }),
+
+  setDiscoveredRecipes: (recipes) =>
+    set({
+      discoveredRecipes: Array.from(
+        new Set<string>([...STARTER_RECIPE_IDS, ...recipes])
       ),
     }),
 
-  triggerClassUnlockedCelebration: (celebration) =>
+  addDiscoveredRecipe: (recipeId) =>
     set((state) => ({
-      unlockedClasses: Array.from(
+      discoveredRecipes: Array.from(
+        new Set<string>([
+          ...STARTER_RECIPE_IDS,
+          ...state.discoveredRecipes,
+          recipeId,
+        ])
+      ),
+    })),
+
+  triggerClassUnlockedCelebration: (celebration) =>
+    set((state) => {
+      const merged = Array.from(
         new Set<HeroClassId>([
           ...STARTER_CLASS_IDS,
           ...state.unlockedClasses,
           celebration.classId,
         ])
-      ),
-      classUnlockedCelebration: celebration,
-    })),
+      );
+      return {
+        unlockedClasses: merged,
+        user: state.user ? { ...state.user, unlockedClasses: merged } : null,
+        classUnlockedCelebration: celebration,
+      };
+    }),
 
   dismissClassUnlockedCelebration: () =>
     set({ classUnlockedCelebration: null }),
@@ -168,14 +199,19 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     set({ restoringSession: true });
     try {
       const me = await api.authMe();
+      const resolvedUnlocked =
+        me.unlockedClasses && me.unlockedClasses.length > 0
+          ? me.unlockedClasses
+          : [...STARTER_CLASS_IDS];
       set({
         token,
-        user: me.user,
+        user: { ...me.user, unlockedClasses: resolvedUnlocked },
         activeRunSummary: me.activeRunSummary,
-        unlockedClasses:
-          me.unlockedClasses && me.unlockedClasses.length > 0
-            ? me.unlockedClasses
-            : [...STARTER_CLASS_IDS],
+        unlockedClasses: resolvedUnlocked,
+        discoveredRecipes:
+          me.discoveredRecipes && me.discoveredRecipes.length > 0
+            ? me.discoveredRecipes
+            : [...STARTER_RECIPE_IDS],
         isAuthenticated: true,
         restoringSession: false,
       });
@@ -200,13 +236,18 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     if (!token) return null;
     try {
       const me = await api.authMe();
+      const resolvedUnlocked =
+        me.unlockedClasses && me.unlockedClasses.length > 0
+          ? me.unlockedClasses
+          : [...STARTER_CLASS_IDS];
       set({
-        user: me.user,
+        user: { ...me.user, unlockedClasses: resolvedUnlocked },
         activeRunSummary: me.activeRunSummary,
-        unlockedClasses:
-          me.unlockedClasses && me.unlockedClasses.length > 0
-            ? me.unlockedClasses
-            : [...STARTER_CLASS_IDS],
+        unlockedClasses: resolvedUnlocked,
+        discoveredRecipes:
+          me.discoveredRecipes && me.discoveredRecipes.length > 0
+            ? me.discoveredRecipes
+            : [...STARTER_RECIPE_IDS],
         isAuthenticated: true,
       });
       return me.activeRunSummary;
@@ -218,18 +259,24 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
   login: async (payload: AuthLoginRequest) => {
     const res = await api.authLogin(payload);
     writeStoredToken(res.token);
+    const resolvedUnlocked =
+      res.unlockedClasses && res.unlockedClasses.length > 0
+        ? res.unlockedClasses
+        : [...STARTER_CLASS_IDS];
+    const userWithClasses = { ...res.user, unlockedClasses: resolvedUnlocked };
     set({
       token: res.token,
-      user: res.user,
+      user: userWithClasses,
       activeRunSummary: res.activeRunSummary,
-      unlockedClasses:
-        res.unlockedClasses && res.unlockedClasses.length > 0
-          ? res.unlockedClasses
-          : [...STARTER_CLASS_IDS],
+      unlockedClasses: resolvedUnlocked,
+      discoveredRecipes:
+        res.discoveredRecipes && res.discoveredRecipes.length > 0
+          ? res.discoveredRecipes
+          : [...STARTER_RECIPE_IDS],
       isAuthenticated: true,
       restoringSession: false,
     });
-    return { user: res.user, activeRunSummary: res.activeRunSummary };
+    return { user: userWithClasses, activeRunSummary: res.activeRunSummary };
   },
 
   register: async (payload: AuthRegisterRequest) => {
@@ -252,7 +299,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     }
     set({
       token: res.token,
-      user: res.user,
+      user: { ...res.user, unlockedClasses: unlocked },
       activeRunSummary: summary,
       unlockedClasses: unlocked,
       isAuthenticated: true,
@@ -268,6 +315,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       user: null,
       activeRunSummary: null,
       unlockedClasses: [...STARTER_CLASS_IDS],
+      discoveredRecipes: [...STARTER_RECIPE_IDS],
       isAuthenticated: false,
       restoringSession: false,
       authModalOpen: false,

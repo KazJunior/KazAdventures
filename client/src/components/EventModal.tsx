@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   ArrowUpCircle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Coins,
   Crosshair,
   Crown,
@@ -16,16 +18,26 @@ import {
   Hammer,
   Heart,
   Loader2,
+  Lock,
+  MessageSquare,
   Moon,
   Package,
   RefreshCw,
+  ScrollText,
   Skull,
   Sparkles,
+  Star,
   Store,
   Swords,
+  Users,
   Vote,
   Zap,
 } from 'lucide-react';
+import {
+  evaluateEventCondition,
+  formatRequiredClassesLabel,
+  type EventDialogueChoice,
+} from '@shared/types';
 import {
   COMBAT_MODIFIER_LABELS,
   type EventChoice,
@@ -95,16 +107,44 @@ function getRiskPillStyle(tone: EventChoice['riskTone']) {
   }
 }
 
+function getConsequencePillStyle(tag: string): string {
+  const lower = tag.toLowerCase();
+  if (lower.startsWith('-')) {
+    return 'border-rose-500/50 bg-rose-950/60 text-rose-200';
+  }
+  if (lower.includes('combate especial')) {
+    return 'border-rose-400/65 bg-rose-950/75 text-rose-100';
+  }
+  if (lower.includes('relíquia') || lower.includes('pt status')) {
+    return 'border-fuchsia-400/55 bg-fuchsia-950/55 text-fuchsia-200';
+  }
+  if (lower.includes('próx. combate')) {
+    return 'border-sky-400/50 bg-sky-950/55 text-sky-200';
+  }
+  if (lower.includes('ouro') || lower.includes('xp')) {
+    return 'border-amber-400/50 bg-amber-950/50 text-amber-200';
+  }
+  return 'border-emerald-400/50 bg-emerald-950/50 text-emerald-200';
+}
+
 export function EventModal() {
   const run = useBattleStore((s) => s.run);
   const allies = useBattleStore((s) => s.allies);
   const currentEvent = useBattleStore((s) => s.currentEvent);
+  const currentBranchingEvent = useBattleStore((s) => s.currentBranchingEvent);
+  const activeEventState = useBattleStore((s) => s.activeEventState);
   const currentUnlockEvent = useBattleStore((s) => s.currentUnlockEvent);
   const currentEvolutionEvent = useBattleStore((s) => s.currentEvolutionEvent);
   const lastEventResolution = useBattleStore((s) => s.lastEventResolution);
   const isBusy = useBattleStore((s) => s.isBusy);
   const errorMessage = useBattleStore((s) => s.errorMessage);
   const chooseEventOption = useBattleStore((s) => s.chooseEventOption);
+  const chooseBranchingEventOption = useBattleStore(
+    (s) => s.chooseBranchingEventOption
+  );
+  const launchSpecialCombatFromEvent = useBattleStore(
+    (s) => s.launchSpecialCombatFromEvent
+  );
   const acceptUnlockEventChallenge = useBattleStore(
     (s) => s.acceptUnlockEventChallenge
   );
@@ -135,9 +175,18 @@ export function EventModal() {
     [isMultiplayer, mpMembers, myPlayerId]
   );
 
-  // Track whether we already played the dice-roll SFX for a tiebreaker on this event
+  // Track whether we already played the dice-roll SFX for a tiebreaker on this event/step
   const lastTiePlayedRef = useRef<string | null>(null);
-  const activeVotableEventId = currentEvent?.id ?? currentUnlockEvent?.id ?? null;
+  const lastDialogueNodeRef = useRef<string | null>(null);
+  const [historyExpanded, setHistoryExpanded] = useState(false);
+  const [tieInterstitial, setTieInterstitial] = useState<{
+    choiceLabel: string;
+  } | null>(null);
+
+  const activeVotableEventId =
+    currentBranchingEvent && activeEventState
+      ? `${currentBranchingEvent.id}::${activeEventState.currentNodeId}`
+      : currentEvent?.id ?? currentUnlockEvent?.id ?? null;
   const activeEventVote =
     isMultiplayer &&
     activeVotableEventId &&
@@ -147,15 +196,60 @@ export function EventModal() {
       : null;
 
   const eventWasTie = Boolean(
-    lastEventResolution && activeEventVote?.wasTie
+    (lastEventResolution && activeEventVote?.wasTie) ||
+      activeEventState?.wasLastStepTie
   );
+  const tieKey =
+    currentBranchingEvent && activeEventState
+      ? `${currentBranchingEvent.id}::step-${activeEventState.stepIndex}::${activeEventState.isFinished}`
+      : activeVotableEventId;
 
+  // Collapse history when switching to a brand-new branching event
   useEffect(() => {
-    if (!eventWasTie || !activeVotableEventId) return;
-    if (lastTiePlayedRef.current === activeVotableEventId) return;
-    lastTiePlayedRef.current = activeVotableEventId;
+    setHistoryExpanded(false);
+    setTieInterstitial(null);
+    lastDialogueNodeRef.current = null;
+  }, [currentBranchingEvent?.id]);
+
+  // Soft page-turn SFX whenever branching dialogue advances to a new step or finishes
+  useEffect(() => {
+    if (!currentBranchingEvent || !activeEventState) return;
+    const nodeSig = `${currentBranchingEvent.id}::${activeEventState.currentNodeId}::${activeEventState.isFinished}`;
+    if (lastDialogueNodeRef.current === null) {
+      lastDialogueNodeRef.current = nodeSig;
+      return;
+    }
+    if (lastDialogueNodeRef.current !== nodeSig) {
+      lastDialogueNodeRef.current = nodeSig;
+      sound.playDialoguePage();
+    }
+  }, [
+    currentBranchingEvent,
+    activeEventState?.currentNodeId,
+    activeEventState?.isFinished,
+  ]);
+
+  // Play dice roll & show 1.4s tiebreaker banner ("🎲 Empate! O destino escolheu: [Escolha]")
+  useEffect(() => {
+    if (!eventWasTie || !tieKey) return;
+    if (lastTiePlayedRef.current === tieKey) return;
+    lastTiePlayedRef.current = tieKey;
     sound.playDiceRoll();
-  }, [eventWasTie, activeVotableEventId]);
+
+    if (currentBranchingEvent && activeEventState?.wasLastStepTie) {
+      const lastEntry =
+        activeEventState.dialogueHistory[
+          activeEventState.dialogueHistory.length - 1
+        ];
+      if (lastEntry?.chosenLabel) {
+        setTieInterstitial({ choiceLabel: lastEntry.chosenLabel });
+        const timer = window.setTimeout(() => {
+          setTieInterstitial(null);
+        }, 1450);
+        return () => window.clearTimeout(timer);
+      }
+    }
+  }, [eventWasTie, tieKey, currentBranchingEvent, activeEventState]);
 
   const { votersByChoiceId, totalVotesCast, myVotedChoiceId } = useMemo(() => {
     const byChoice = new Map<string, string[]>();
@@ -195,6 +289,638 @@ export function EventModal() {
   // =========================================================================
   if (currentEvolutionEvent) {
     return <EvolutionModal />;
+  }
+
+  // =========================================================================
+  // BRANCH A2: MULTI-STEP BRANCHING DIALOGUE EVENT (Polished Tactical RPG UI)
+  // =========================================================================
+  if (currentBranchingEvent && activeEventState) {
+    const currentNode =
+      currentBranchingEvent.nodes[activeEventState.currentNodeId] ??
+      currentBranchingEvent.nodes[currentBranchingEvent.startNodeId];
+    const avgRoomGold = isMultiplayer
+      ? Math.round(
+          mpMembers.reduce((sum, m) => sum + m.gold, 0) /
+            Math.max(1, mpMembers.length)
+        )
+      : run.gold;
+    const effectiveGold = isMultiplayer
+      ? Math.max(myMember?.gold ?? 0, avgRoomGold)
+      : run.gold;
+    const displayedGold = isMultiplayer ? myMember?.gold ?? 0 : run.gold;
+    const branchReady =
+      isMultiplayer && mpRoom?.readyChecksJson?.phase === 'event_result'
+        ? mpRoom.readyChecksJson.readyPlayerIds ?? []
+        : [];
+    const amIReadyBranch = Boolean(
+      myPlayerId && branchReady.includes(myPlayerId)
+    );
+    const pendingStatPts = allies.reduce(
+      (sum, a) => sum + a.unspentStatPoints + a.pendingSkillMilestones.length,
+      0
+    );
+
+    const aliveCount = allies.filter((a) => a.hp > 0).length;
+    const totalPartyHp = allies.reduce((sum, a) => sum + Math.max(0, a.hp), 0);
+    const totalPartyMaxHp = Math.max(
+      1,
+      allies.reduce((sum, a) => sum + a.maxHp, 0)
+    );
+    const partyHpPct = Math.round((totalPartyHp / totalPartyMaxHp) * 100);
+
+    const lastHistoryEntry =
+      activeEventState.dialogueHistory.length > 0
+        ? activeEventState.dialogueHistory[
+            activeEventState.dialogueHistory.length - 1
+          ]
+        : null;
+    const totalDots = Math.max(3, activeEventState.stepIndex + (activeEventState.isFinished ? 0 : 1));
+    const spec = activeEventState.pendingSpecialCombat;
+
+    const getToneCardStyle = (tone: EventDialogueChoice['tone']) => {
+      switch (tone) {
+        case 'class':
+          return 'border-fuchsia-400/55 bg-gradient-to-r from-fuchsia-950/50 via-slate-900/90 to-amber-950/35 hover:border-amber-300/85 hover:shadow-[0_0_20px_rgba(217,70,239,0.2)]';
+        case 'combat':
+          return 'border-rose-500/50 bg-gradient-to-r from-rose-950/45 via-slate-900/90 to-slate-950/90 hover:border-rose-400 hover:shadow-[0_0_18px_rgba(244,63,94,0.22)]';
+        case 'reward':
+          return 'border-emerald-400/40 bg-emerald-950/25 hover:border-emerald-300/80 hover:bg-emerald-950/45';
+        case 'risk':
+          return 'border-amber-400/45 bg-amber-950/25 hover:border-amber-300/80 hover:bg-amber-950/40';
+        default:
+          return 'border-emerald-400/18 bg-slate-900/82 hover:border-emerald-300/60 hover:bg-slate-900';
+      }
+    };
+
+    const renderToneBadge = (choice: EventDialogueChoice) => {
+      if (choice.tone === 'class') {
+        const classLabel =
+          choice.condition?.requiredClasses &&
+          choice.condition.requiredClasses.length > 0
+            ? `[${formatRequiredClassesLabel(choice.condition.requiredClasses)}]`
+            : 'Especial de Classe';
+        return (
+          <span className="inline-flex items-center gap-1 rounded-full border border-fuchsia-400/60 bg-gradient-to-r from-fuchsia-500/25 to-amber-500/20 px-2.5 py-0.5 text-[10px] font-extrabold text-amber-200">
+            <Star className="h-2.5 w-2.5 fill-amber-300 text-amber-300" />
+            {classLabel}
+          </span>
+        );
+      }
+      if (choice.tone === 'combat') {
+        return (
+          <span className="inline-flex items-center gap-1 rounded-full border border-rose-500/60 bg-rose-500/20 px-2.5 py-0.5 text-[10px] font-extrabold text-rose-200">
+            <Swords className="h-2.5 w-2.5 text-rose-300" />
+            Combate
+          </span>
+        );
+      }
+      if (choice.tone === 'risk') {
+        return (
+          <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/55 bg-amber-500/20 px-2.5 py-0.5 text-[10px] font-extrabold text-amber-200">
+            <AlertTriangle className="h-2.5 w-2.5 text-amber-300" />
+            Risco
+          </span>
+        );
+      }
+      if (choice.tone === 'reward') {
+        return (
+          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/55 bg-emerald-500/20 px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-200">
+            <Sparkles className="h-2.5 w-2.5 text-emerald-300" />
+            Recompensa
+          </span>
+        );
+      }
+      return null;
+    };
+
+    return (
+      <div className="fixed inset-0 z-30 flex items-center justify-center p-4 py-7 bg-slate-950/78 backdrop-blur-md overflow-y-auto">
+        <div className="relative w-full max-w-3xl my-auto overflow-hidden rounded-3xl border border-emerald-400/30 bg-slate-950/95 shadow-[0_24px_80px_rgba(0,0,0,0.92)]">
+          {/* =========================================================== */}
+          {/* 1. HEADER: Icon, Title, Chapter Progress + Party/Gold Strip */}
+          {/* =========================================================== */}
+          <div className="bg-gradient-to-r from-emerald-950/85 via-slate-950/95 to-slate-900/95 border-b border-emerald-400/20 px-6 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {/* Left: Event Icon + Title + Chapter Dots */}
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div
+                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border bg-slate-950/85 shadow-lg"
+                  style={{
+                    borderColor: `${currentBranchingEvent.accentColor ?? '#34d399'}60`,
+                    boxShadow: `0 0 22px ${currentBranchingEvent.accentColor ?? '#34d399'}26`,
+                  }}
+                >
+                  <EventIcon
+                    type={currentBranchingEvent.icon as EventIconType}
+                    color={currentBranchingEvent.accentColor ?? '#34d399'}
+                  />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2 mb-0.5">
+                    <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-300/90 truncate">
+                      {currentBranchingEvent.subtitle}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[10px] font-bold text-emerald-200">
+                      <span>
+                        {activeEventState.isFinished
+                          ? 'Epílogo'
+                          : `Capítulo ${activeEventState.stepIndex}`}
+                      </span>
+                      <span className="inline-flex items-center gap-1">
+                        {Array.from({ length: totalDots }).map((_, dIdx) => {
+                          const stepNum = dIdx + 1;
+                          const isCompleted =
+                            activeEventState.isFinished ||
+                            stepNum < activeEventState.stepIndex;
+                          const isCurrent =
+                            !activeEventState.isFinished &&
+                            stepNum === activeEventState.stepIndex;
+                          return (
+                            <span
+                              key={dIdx}
+                              className={`h-1.5 w-1.5 rounded-full transition-all ${
+                                isCurrent
+                                  ? 'bg-amber-300 scale-125 shadow-[0_0_6px_rgba(252,211,77,0.9)]'
+                                  : isCompleted
+                                  ? 'bg-emerald-400'
+                                  : 'bg-slate-600'
+                              }`}
+                            />
+                          );
+                        })}
+                      </span>
+                    </span>
+                  </div>
+                  <h2 className="font-display text-xl sm:text-2xl font-black text-slate-100 leading-tight truncate">
+                    {currentBranchingEvent.title}
+                  </h2>
+                </div>
+              </div>
+
+              {/* Right: Compact Party HP + Individual Gold Summary */}
+              <div className="flex items-center gap-2 shrink-0">
+                <div
+                  title={`Grupo vivo: ${aliveCount}/${allies.length} • HP médio ${partyHpPct}%`}
+                  className="hidden sm:flex items-center gap-2 rounded-xl border border-white/10 bg-slate-950/75 px-3 py-1.5"
+                >
+                  <Users className="h-3.5 w-3.5 text-emerald-400" />
+                  <div className="flex flex-col gap-0.5">
+                    <div className="flex items-center justify-between gap-2 text-[9.5px] font-mono font-bold text-slate-300 leading-none">
+                      <span>
+                        {aliveCount}/{allies.length}
+                      </span>
+                      <span className="text-rose-300">{partyHpPct}% HP</span>
+                    </div>
+                    <div className="h-1 w-16 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-rose-500 to-emerald-400 transition-all duration-300"
+                        style={{ width: `${partyHpPct}%` }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <span
+                  title={isMultiplayer ? 'Seu Ouro individual' : 'Ouro da expedição'}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-slate-950/80 px-3 py-1.5 font-mono text-xs font-bold text-amber-300"
+                >
+                  <Coins className="h-3.5 w-3.5 text-amber-400" />
+                  {displayedGold}
+                </span>
+
+                {isMultiplayer && !pusherConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => void manualSync()}
+                    title="Sincronizar diálogo"
+                    className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs font-bold text-slate-200 hover:bg-white/20"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="p-5 sm:p-6 space-y-4">
+            {displayedError && (
+              <div className="flex items-center gap-2 rounded-xl border border-rose-500/45 bg-rose-950/75 px-3.5 py-2 text-xs text-rose-100">
+                <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0" />
+                {displayedError}
+              </div>
+            )}
+
+            {/* =========================================================== */}
+            {/* 2. COLLAPSIBLE HISTORY RECAP + INTERMEDIATE EFFECT TAGS     */}
+            {/* =========================================================== */}
+            {lastHistoryEntry && (
+              <div className="space-y-2">
+                <div className="rounded-2xl border border-emerald-400/20 bg-slate-900/60 px-3.5 py-2.5 backdrop-blur-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0 text-xs text-slate-300">
+                      <ScrollText className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                      <span className="truncate">
+                        Você escolheu:{' '}
+                        <strong className="text-emerald-200">
+                          "{lastHistoryEntry.chosenLabel}"
+                        </strong>
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.playClick();
+                        setHistoryExpanded((v) => !v);
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/5 px-2.5 py-1 text-[10.5px] font-bold text-slate-300 hover:border-emerald-400/50 hover:text-emerald-200 transition"
+                    >
+                      📜 {historyExpanded ? 'Ocultar' : 'Ver histórico'} (
+                      {activeEventState.dialogueHistory.length})
+                      {historyExpanded ? (
+                        <ChevronUp className="h-3 w-3" />
+                      ) : (
+                        <ChevronDown className="h-3 w-3" />
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Expanded Full Conversation Log */}
+                  {historyExpanded && (
+                    <div className="mt-3 pt-3 border-t border-white/10 space-y-2.5 max-h-48 overflow-y-auto pr-1">
+                      {activeEventState.dialogueHistory.map((entry, idx) => (
+                        <div
+                          key={`${entry.nodeId}-${idx}`}
+                          className="border-l-2 border-emerald-400/35 pl-3 space-y-1"
+                        >
+                          <div className="flex items-center gap-2 text-[10px] font-bold">
+                            <span className="font-mono text-emerald-400/90">
+                              Cap. {idx + 1}
+                            </span>
+                            {entry.speaker && (
+                              <span className="text-amber-200/90">
+                                • {entry.speaker}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-slate-400 leading-snug">
+                            {entry.text}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1 rounded bg-emerald-500/12 border border-emerald-400/25 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                              ↳ {entry.chosenLabel}
+                            </span>
+                            {entry.effectsSummary?.map((tag, tIdx) => (
+                              <span
+                                key={tIdx}
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-bold ${getConsequencePillStyle(
+                                  tag
+                                )}`}
+                              >
+                                {tag}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Floating Intermediate Effects Tags (during ongoing multi-step dialogue) */}
+                {!activeEventState.isFinished &&
+                  activeEventState.accumulatedEffectsSummary.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 px-1">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mr-1">
+                        Efeitos aplicados:
+                      </span>
+                      {activeEventState.accumulatedEffectsSummary.map(
+                        (tag, idx) => (
+                          <span
+                            key={idx}
+                            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold shadow-sm ${getConsequencePillStyle(
+                              tag
+                            )}`}
+                          >
+                            {tag}
+                          </span>
+                        )
+                      )}
+                    </div>
+                  )}
+              </div>
+            )}
+
+            {/* =========================================================== */}
+            {/* MULTIPLAYER 1.4s TIEBREAKER INTERSTITIAL BANNER             */}
+            {/* =========================================================== */}
+            {tieInterstitial ? (
+              <div className="animate-dialogue-reveal rounded-2xl border-2 border-amber-400/75 bg-gradient-to-r from-amber-950/85 via-slate-950/95 to-amber-950/85 px-6 py-8 text-center shadow-[0_0_40px_rgba(245,158,11,0.3)] space-y-2.5">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-300/60 bg-amber-500/20 text-amber-300 animate-bounce">
+                  <Dices className="h-6 w-6" />
+                </div>
+                <div className="text-xs font-black uppercase tracking-[0.22em] text-amber-300">
+                  🎲 Empate na Votação!
+                </div>
+                <p className="font-display text-lg font-extrabold text-amber-100">
+                  O destino escolheu:{' '}
+                  <span className="text-emerald-300">
+                    "{tieInterstitial.choiceLabel}"
+                  </span>
+                </p>
+              </div>
+            ) : !activeEventState.isFinished && currentNode ? (
+              /* ========================================================= */
+              /* 3. ACTIVE DIALOGUE NODE + ENRICHED CONDITIONAL CHOICES    */
+              /* ========================================================= */
+              <div
+                key={currentNode.id}
+                className="animate-dialogue-reveal space-y-4"
+              >
+                {/* Main Speech Box with Speaker & Role Tag */}
+                <div className="relative rounded-2xl border border-emerald-400/25 bg-gradient-to-b from-slate-900/92 to-slate-950/92 p-4 sm:p-5 shadow-inner">
+                  {currentNode.speaker && (
+                    <div className="flex flex-wrap items-center gap-2 mb-2.5 pb-2 border-b border-white/8">
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/12 px-2.5 py-0.5 font-display text-xs sm:text-sm font-black text-emerald-200">
+                        <MessageSquare className="h-3.5 w-3.5 text-emerald-400" />
+                        {currentNode.speaker}
+                      </span>
+                      {currentNode.speakerRole && (
+                        <span className="text-xs italic text-slate-400">
+                          • {currentNode.speakerRole}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                  <p className="text-sm sm:text-[15px] leading-relaxed text-slate-100">
+                    {currentNode.text}
+                  </p>
+                </div>
+
+                {/* Multiplayer Per-Step Vote Progress Strip */}
+                {isMultiplayer && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-400/30 bg-sky-950/35 px-3.5 py-2 text-xs text-sky-100">
+                    <span className="inline-flex items-center gap-2 font-semibold">
+                      <Vote className="h-4 w-4 text-sky-300" />
+                      Votação da etapa:
+                    </span>
+                    <span className="font-mono font-extrabold text-amber-200">
+                      {totalVotesCast}/{totalMembers} jogadores votaram
+                    </span>
+                  </div>
+                )}
+
+                {/* Choice Buttons */}
+                <div className="space-y-2.5">
+                  {currentNode.choices.map((choice) => {
+                    const cond = evaluateEventCondition(choice.condition, {
+                      party: allies,
+                      gold: effectiveGold,
+                      storyFlags: run.storyFlagsJson ?? {},
+                    });
+                    const voters = votersByChoiceId.get(choice.id) ?? [];
+                    const isMyVote = myVotedChoiceId === choice.id;
+                    const disabled = effectiveBusy || !cond.allowed;
+                    const isBranchContinuation = Boolean(choice.nextNodeId);
+
+                    return (
+                      <button
+                        key={choice.id}
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => {
+                          sound.playClick();
+                          if (isMultiplayer) {
+                            const ctxId = `${currentBranchingEvent.id}::${activeEventState.currentNodeId}`;
+                            void castVote('event_choice', ctxId, choice.id);
+                          } else {
+                            void chooseBranchingEventOption(choice.id);
+                          }
+                        }}
+                        className={`group w-full text-left rounded-2xl border p-3.5 transition-all ${
+                          !cond.allowed
+                            ? 'border-white/8 bg-slate-950/75 opacity-55 cursor-not-allowed'
+                            : isMyVote
+                            ? 'border-amber-300 bg-amber-950/45 ring-2 ring-amber-400/45 shadow-lg'
+                            : getToneCardStyle(choice.tone)
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              {!cond.allowed && (
+                                <Lock className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                              )}
+                              <span
+                                className={`text-sm font-bold leading-snug ${
+                                  !cond.allowed
+                                    ? 'text-slate-400'
+                                    : 'text-slate-100 group-hover:text-white'
+                                }`}
+                              >
+                                {choice.label}
+                              </span>
+                              {renderToneBadge(choice)}
+                            </div>
+
+                            {/* Sublabel or Locked Condition Reason */}
+                            <div className="flex flex-wrap items-center gap-2">
+                              {!cond.allowed && cond.reason ? (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-950/65 px-2 py-0.5 text-[10.5px] font-bold text-rose-200">
+                                  <Lock className="h-2.5 w-2.5" />
+                                  {cond.reason}
+                                </span>
+                              ) : (
+                                choice.sublabel && (
+                                  <p className="text-[11px] text-slate-400 leading-snug">
+                                    {choice.sublabel}
+                                  </p>
+                                )
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Continuation (💬 ▸) vs Terminal (✦) Marker */}
+                          <span
+                            title={
+                              isBranchContinuation
+                                ? 'Continua a conversa'
+                                : 'Encerra o evento com desfecho'
+                            }
+                            className={`shrink-0 mt-0.5 rounded-lg border px-2 py-1 font-mono text-[11px] font-bold transition ${
+                              !cond.allowed
+                                ? 'border-white/10 bg-slate-900/70 text-slate-500'
+                                : isBranchContinuation
+                                ? 'border-emerald-400/35 bg-emerald-500/12 text-emerald-300 group-hover:translate-x-0.5'
+                                : 'border-amber-400/35 bg-amber-500/12 text-amber-300'
+                            }`}
+                          >
+                            {isBranchContinuation ? '💬 ▸' : '✦'}
+                          </span>
+                        </div>
+
+                        {/* Co-op Voter Badges */}
+                        {isMultiplayer && voters.length > 0 && (
+                          <div className="mt-2 pt-2 border-t border-white/8 flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-bold text-amber-300">
+                              🗳 {voters.length}:
+                            </span>
+                            {voters.map((uname) => (
+                              <span
+                                key={uname}
+                                className="rounded-md border border-amber-400/45 bg-amber-500/18 px-2 py-0.5 text-[10px] font-bold text-amber-100"
+                              >
+                                @{uname}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              /* ========================================================= */
+              /* 4. FINAL OUTCOME SCREEN + CONSEQUENCES SUMMARY PANEL      */
+              /* ========================================================= */
+              <div className="animate-dialogue-reveal space-y-4">
+                <div className="rounded-2xl border border-emerald-400/40 bg-gradient-to-b from-emerald-950/35 via-slate-900/90 to-slate-950/95 p-5 space-y-3 shadow-inner">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[10.5px] font-black uppercase tracking-[0.2em] text-emerald-300">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Desfecho Final
+                    </span>
+                    {activeEventState.wasLastStepTie && (
+                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/45 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-bold text-amber-200">
+                        <Dices className="h-3 w-3" />
+                        Decidido por sorteio
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-sm sm:text-[15px] leading-relaxed text-slate-100">
+                    {activeEventState.finalOutcomeText ||
+                      lastEventResolution?.outcomeText}
+                  </p>
+                </div>
+
+                {/* Resumo de Consequências (All Steps Accumulated) */}
+                {activeEventState.accumulatedEffectsSummary.length > 0 && (
+                  <div className="rounded-2xl border border-white/12 bg-slate-900/80 p-4 space-y-2.5">
+                    <div className="text-[10.5px] font-black uppercase tracking-[0.18em] text-slate-300 flex items-center gap-1.5">
+                      <ScrollText className="h-3.5 w-3.5 text-amber-300" />
+                      Resumo de Consequências
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {activeEventState.accumulatedEffectsSummary.map(
+                        (tag, idx) => (
+                          <span
+                            key={idx}
+                            className={`rounded-xl border px-3 py-1 font-mono text-xs font-bold shadow-sm ${getConsequencePillStyle(
+                              tag
+                            )}`}
+                          >
+                            {tag}
+                          </span>
+                        )
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Special Combat Preview Callout */}
+                {spec && (
+                  <div className="rounded-2xl border-2 border-rose-500/65 bg-gradient-to-r from-rose-950/75 via-slate-950/92 to-amber-950/50 p-4 flex flex-wrap items-center justify-between gap-3 shadow-lg">
+                    <div>
+                      <div className="inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-wider text-rose-300">
+                        <Swords className="h-4 w-4" />
+                        Combate Especial (
+                        {spec.difficulty === 'elite' ? 'ELITE' : 'ÁRDUO'})
+                      </div>
+                      <div className="font-display text-lg font-black text-amber-100">
+                        {spec.title}
+                      </div>
+                      <div className="text-[11px] text-amber-200/90 mt-0.5">
+                        Recompensa Bônus: +{spec.bonusGold} Ouro • +{spec.bonusXp}{' '}
+                        XP
+                        {spec.grantRelicOnVictory
+                          ? ' • +1 Relíquia Aleatória!'
+                          : ''}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Dynamic Final CTA Button */}
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  {pendingStatPts > 0 && !spec ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        sound.playClick();
+                        openProgressionModal();
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/55 bg-amber-500/20 px-4 py-2.5 text-xs font-extrabold text-amber-100 hover:bg-amber-500/30 transition"
+                    >
+                      <ArrowUpCircle className="h-4 w-4 text-amber-300" />
+                      Distribuir Pontos ({pendingStatPts})
+                    </button>
+                  ) : (
+                    <div />
+                  )}
+
+                  {isMultiplayer ? (
+                    <button
+                      type="button"
+                      disabled={effectiveBusy}
+                      onClick={() => {
+                        sound.playClick();
+                        void toggleReadyCheck('event_result');
+                      }}
+                      className={`inline-flex items-center gap-2 rounded-xl px-6 py-3 font-display text-sm font-black transition ${
+                        amIReadyBranch
+                          ? 'border border-emerald-400/65 bg-emerald-500/25 text-emerald-100'
+                          : spec
+                          ? 'bg-gradient-to-r from-rose-600 via-red-500 to-amber-500 text-slate-950 shadow-[0_0_24px_rgba(244,63,94,0.4)] hover:brightness-110'
+                          : 'bg-gradient-to-r from-emerald-500 to-teal-400 text-slate-950 shadow-[0_0_24px_rgba(16,185,129,0.35)] hover:brightness-110'
+                      }`}
+                    >
+                      {spec ? (
+                        <Swords className="h-4 w-4" />
+                      ) : (
+                        <CheckCircle2 className="h-4 w-4" />
+                      )}
+                      {spec
+                        ? `⚔ Pronto para Combate (${branchReady.length}/${totalMembers})`
+                        : `Pronto para o Mapa (${branchReady.length}/${totalMembers})`}
+                    </button>
+                  ) : spec ? (
+                    <button
+                      type="button"
+                      disabled={effectiveBusy}
+                      onClick={() => void launchSpecialCombatFromEvent()}
+                      className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-rose-600 via-red-500 to-amber-500 px-6 py-3 font-display text-sm font-black text-slate-950 shadow-[0_0_28px_rgba(244,63,94,0.45)] hover:brightness-110 transition"
+                    >
+                      <Swords className="h-4 w-4" />
+                      ⚔ Preparar para Combate!
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={effectiveBusy}
+                      onClick={() => void proceedAfterEvent()}
+                      className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-400 px-6 py-3 font-display text-sm font-black text-slate-950 shadow-[0_0_24px_rgba(16,185,129,0.35)] hover:brightness-110 transition"
+                    >
+                      Voltar ao Mapa
+                      <ArrowRight className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
   }
 
   // =========================================================================

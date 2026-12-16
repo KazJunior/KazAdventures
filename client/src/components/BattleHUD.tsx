@@ -11,6 +11,7 @@ import {
   Flame,
   Home,
   Loader2,
+  Lock,
   Skull,
   Sparkles,
   Star,
@@ -28,6 +29,7 @@ import { useMultiplayerStore } from '../store/multiplayerStore';
 import { getAreaConfig } from '@shared/data/areas';
 import { COMBAT_MODIFIER_LABELS } from '@shared/data/events';
 import { findEvolutionById } from '@shared/data/evolutions';
+import { getFullCoreSkillKit } from '@shared/utils/heroSkills';
 import { StatusBadge } from './CombatantModel';
 
 export function BattleHUD() {
@@ -159,7 +161,8 @@ export function BattleHUD() {
     0
   );
   const totalPendingMilestones = allies.reduce(
-    (sum, a) => sum + a.pendingSkillMilestones.length,
+    (sum, a) =>
+      sum + a.pendingSkillMilestones.length + (a.pendingClassSkillPicks ?? 0),
     0
   );
   const totalPendingBadge = totalUnspentPoints + totalPendingMilestones;
@@ -195,6 +198,13 @@ export function BattleHUD() {
   const masterySkills = (displayedHero?.skills ?? []).filter(
     (sk) => displayedMasterySet.has(sk.id) || sk.isMilestone
   );
+  const learnedPrimaryIds = new Set(primarySkills.map((sk) => sk.id));
+  const lockedCoreSkills = displayedHero
+    ? getFullCoreSkillKit(
+        displayedHero.className,
+        displayedHero.evolutionId
+      ).filter((sk) => !learnedPrimaryIds.has(sk.id))
+    : [];
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 select-none">
@@ -320,6 +330,13 @@ export function BattleHUD() {
           <div className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/60 bg-rose-950/85 px-3 py-1 text-[11px] font-extrabold text-amber-200 backdrop-blur-md shadow-lg">
             <Skull className="h-3.5 w-3.5 text-rose-400" />
             COMBATE DE ELITE (+1 Pt Status & Relíquia)
+          </div>
+        )}
+
+        {run.nextCombatModifiersJson?.customModifier && (
+          <div className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-950/80 px-3 py-1 text-[11px] font-bold text-amber-200 backdrop-blur-md shadow-lg">
+            <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+            {run.nextCombatModifiersJson.customModifier.label}
           </div>
         )}
 
@@ -459,6 +476,7 @@ export function BattleHUD() {
                   <div className="flex items-center gap-1 shrink-0">
                     {unit.team === 'ally' &&
                       (unit.pendingSkillMilestones.length > 0 ||
+                        (unit.pendingClassSkillPicks ?? 0) > 0 ||
                         unit.unspentStatPoints > 0) && (
                         <button
                           type="button"
@@ -466,14 +484,16 @@ export function BattleHUD() {
                             e.stopPropagation();
                             openProgressionModal();
                           }}
-                          title="Este herói possui pontos de status ou habilidade de marco pendentes!"
+                          title="Este herói possui pontos de status ou nova habilidade pendente!"
                           className={`rounded px-1.5 py-0.5 font-mono text-[8px] font-black uppercase tracking-wider animate-pulse ${
-                            unit.pendingSkillMilestones.length > 0
+                            unit.pendingSkillMilestones.length > 0 ||
+                            (unit.pendingClassSkillPicks ?? 0) > 0
                               ? 'bg-fuchsia-400 text-slate-950'
                               : 'bg-amber-400 text-slate-950'
                           }`}
                         >
-                          {unit.pendingSkillMilestones.length > 0
+                          {unit.pendingSkillMilestones.length > 0 ||
+                          (unit.pendingClassSkillPicks ?? 0) > 0
                             ? '★ Skill'
                             : `+${unit.unspentStatPoints} pts`}
                         </button>
@@ -656,6 +676,34 @@ export function BattleHUD() {
                         {skill.description}
                       </p>
                     </button>
+                  );
+                })}
+
+                {/* Locked Class Skill Slots (unlocked at Levels 2, 3, 4) */}
+                {lockedCoreSkills.map((lockedSkill, idx) => {
+                  const unlockLevel = Math.min(
+                    4,
+                    primarySkills.length + idx + 1
+                  );
+                  return (
+                    <div
+                      key={`locked-${lockedSkill.id}`}
+                      title={`Libera ao subir de nível (Nv. ${unlockLevel}): ${lockedSkill.name} — ${lockedSkill.description}`}
+                      className="flex flex-col justify-between rounded-xl border border-dashed border-white/10 bg-slate-950/60 px-3 py-2 opacity-60 select-none"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 truncate">
+                          <Lock className="h-3 w-3 shrink-0 text-slate-500" />
+                          <span className="truncate">{lockedSkill.name}</span>
+                        </span>
+                        <span className="shrink-0 rounded-md border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] font-bold text-slate-400">
+                          🔒 Libera no Nv. {unlockLevel}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-slate-500 mt-0.5 line-clamp-1">
+                        Escolha esta habilidade ao subir de nível.
+                      </p>
+                    </div>
                   );
                 })}
               </div>

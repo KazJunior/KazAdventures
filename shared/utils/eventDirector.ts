@@ -4,7 +4,11 @@ import type {
   StoryFlags,
   UnlockableClassId,
 } from '../types/index.js';
+import type { BranchingEvent } from '../types/events.js';
 import { getClassIdFromName } from '../data/classes.js';
+import {
+  BRANCHING_EVENTS_CATALOG,
+} from '../data/branchingEvents.js';
 import {
   CLASS_UNLOCK_EVENTS,
   type ClassUnlockEventDefinition,
@@ -35,6 +39,7 @@ export interface EventDirectorInput {
 export type DirectedEventResult =
   | { kind: 'evolution'; event: ClassEvolutionEventDefinition }
   | { kind: 'unlock'; event: ClassUnlockEventDefinition }
+  | { kind: 'branching'; event: BranchingEvent }
   | { kind: 'regular'; event: NarrativeEvent };
 
 /**
@@ -43,7 +48,8 @@ export type DirectedEventResult =
  *   with an unvisited evolution event -> 45% chance (or 100% if eventsSinceLastEvolution >= 2).
  * - Priority 2 (Class Unlock): if evolution wasn't picked and any of the 6 unlockable classes is still
  *   locked for at least one player in the room (and its unlock event hasn't appeared in this run) -> 35% chance.
- * - Priority 3 (Regular): falls back to standard narrative events (unvisited, respecting story flags).
+ * - Priority 3 (Regular + Multi-Step Branching): 65% weight toward unvisited Branching Events
+ *   so players frequently experience the 8 multi-step dialogue trees, with 100% legacy fallback.
  */
 export function pickNextEvent(input: EventDirectorInput): DirectedEventResult {
   const {
@@ -57,23 +63,21 @@ export function pickNextEvent(input: EventDirectorInput): DirectedEventResult {
     rng = Math.random,
   } = input;
 
-  const visitedSet = new Set(visitedEventIds ?? []);
+  const visitedSet = new Set(visitedEventIds);
 
   // =========================================================================
   // PRIORITY 1: Mid-Run Class Evolution Event
   // =========================================================================
   if (act >= 2 || row >= 5) {
-    const eligibleClassIds = Array.from(
-      new Set<HeroClassId>(
-        party
-          .filter((h) => !h.evolutionId)
-          .map((h) => h.baseClassId ?? getClassIdFromName(h.className))
-      )
-    );
+    const eligibleClassIds = new Set<HeroClassId>();
+    for (const hero of party) {
+      if (hero.evolutionId) continue;
+      const baseId = hero.baseClassId ?? getClassIdFromName(hero.className);
+      eligibleClassIds.add(baseId);
+    }
 
     const eligibleEvoEvents = EVOLUTION_EVENTS.filter(
-      (ev) =>
-        eligibleClassIds.includes(ev.baseClassId) && !visitedSet.has(ev.id)
+      (ev) => eligibleClassIds.has(ev.baseClassId) && !visitedSet.has(ev.id)
     );
 
     if (eligibleEvoEvents.length > 0) {
@@ -103,14 +107,27 @@ export function pickNextEvent(input: EventDirectorInput): DirectedEventResult {
   }
 
   // =========================================================================
-  // PRIORITY 3: Regular Random Narrative Events
+  // PRIORITY 3: Multi-Step Branching Events (65% weight) + Legacy Regular Events
   // =========================================================================
+  const eligibleBranching = BRANCHING_EVENTS_CATALOG.filter(
+    (ev) => !visitedSet.has(ev.id) && (!ev.minAct || act >= ev.minAct)
+  );
+
+  const regularCandidate = selectNextEvent({
+    currentStage: Math.max(1, row),
+    storyFlagsJson: storyFlags,
+    visitedEventsJson: visitedEventIds,
+  });
+
+  if (eligibleBranching.length > 0 && (rng() < 0.65 || !regularCandidate)) {
+    const picked =
+      eligibleBranching[Math.floor(rng() * eligibleBranching.length)];
+    return { kind: 'branching', event: picked };
+  }
+
   const regular =
-    selectNextEvent({
-      currentStage: Math.max(1, row),
-      storyFlagsJson: storyFlags,
-      visitedEventsJson: visitedEventIds,
-    }) ?? EVENTS_CATALOG[Math.floor(rng() * EVENTS_CATALOG.length)];
+    regularCandidate ??
+    EVENTS_CATALOG[Math.floor(rng() * EVENTS_CATALOG.length)];
 
   return { kind: 'regular', event: regular };
 }

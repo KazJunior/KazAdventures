@@ -56,19 +56,20 @@ export function PartySetupScreen() {
     setupPartyClasses[0] ?? 'Cavaleiro'
   );
 
+  const accountUnlockedClasses = user?.unlockedClasses ?? unlockedClasses;
   const isClassUnlocked = (cls: (typeof HERO_CLASSES)[number]) =>
-    cls.isStarter || unlockedClasses.includes(cls.id);
+    cls.isStarter || accountUnlockedClasses.includes(cls.id);
 
   // Strip any locked classes from party selection if account changes / logs out
   useEffect(() => {
     const valid = setupPartyClasses.filter((clsName) => {
       const meta = getClassMeta(clsName);
-      return meta.isStarter || unlockedClasses.includes(meta.id);
+      return meta.isStarter || accountUnlockedClasses.includes(meta.id);
     });
     if (valid.length !== setupPartyClasses.length) {
       setSetupPartyClasses(valid.length > 0 ? valid : ['Cavaleiro']);
     }
-  }, [unlockedClasses, setupPartyClasses, setSetupPartyClasses]);
+  }, [accountUnlockedClasses, setupPartyClasses, setSetupPartyClasses]);
 
   const inspectedMeta = getClassMeta(inspectedClass);
   const inspectedUnlocked = isClassUnlocked(inspectedMeta);
@@ -300,7 +301,7 @@ export function PartySetupScreen() {
                         {!unlocked ? (
                           <span className="shrink-0 inline-flex items-center gap-1 rounded-full border border-purple-400/45 bg-purple-950/70 px-2 py-0.5 text-[9px] font-bold text-purple-200">
                             <Lock className="h-2.5 w-2.5" />
-                            Bloqueada
+                            Não desbloqueada
                           </span>
                         ) : (
                           isInParty && (

@@ -50,7 +50,9 @@ export function MultiplayerLobby() {
     (s) => s.getMaxClassesAllowed
   );
 
+  const authUser = useAuthStore((s) => s.user);
   const unlockedClasses = useAuthStore((s) => s.unlockedClasses);
+  const accountUnlockedClasses = authUser?.unlockedClasses ?? unlockedClasses;
 
   const [copied, setCopied] = useState(false);
   const [inspectedClass, setInspectedClass] =
@@ -65,7 +67,21 @@ export function MultiplayerLobby() {
   if (!room || !roomCode) return null;
 
   const isClassUnlocked = (cls: (typeof HERO_CLASSES)[number]) =>
-    cls.isStarter || unlockedClasses.includes(cls.id);
+    cls.isStarter || accountUnlockedClasses.includes(cls.id);
+
+  // Map classes chosen by OTHER members in the room so we can show "Escolhida por @Amigo"
+  // even when that class is locked on the logged-in user's account!
+  const pickedByTeammatesMap = new Map<HeroClassName, string[]>();
+  for (const m of members) {
+    if (m.playerId === myPlayerId) continue;
+    for (const cls of m.selectedClassesJson ?? []) {
+      const list = pickedByTeammatesMap.get(cls) ?? [];
+      if (!list.includes(m.username)) {
+        list.push(m.username);
+      }
+      pickedByTeammatesMap.set(cls, list);
+    }
+  }
 
   const myMember = members.find((m) => m.playerId === myPlayerId) ?? null;
   const myClasses: HeroClassName[] = myMember?.selectedClassesJson ?? [];
@@ -411,7 +427,7 @@ export function MultiplayerLobby() {
                 </div>
                 {!inspectedUnlocked && (
                   <span className="inline-flex items-center gap-1 rounded-full border border-purple-400/50 bg-purple-950/70 px-2 py-0.5 text-[9.5px] font-bold text-purple-200">
-                    <Lock className="h-2.5 w-2.5" /> Bloqueada
+                    <Lock className="h-2.5 w-2.5" /> Não desbloqueada
                   </span>
                 )}
               </div>
@@ -496,6 +512,7 @@ export function MultiplayerLobby() {
                   const pickedCount = myClasses.filter(
                     (c) => c === cls.name
                   ).length;
+                  const teammatePickers = pickedByTeammatesMap.get(cls.name) ?? [];
                   const canPick =
                     unlocked &&
                     (maxAllowed === 1
@@ -550,7 +567,7 @@ export function MultiplayerLobby() {
                         {!unlocked ? (
                           <span className="shrink-0 inline-flex items-center gap-1 rounded-md border border-purple-400/45 bg-purple-950/75 px-1.5 py-0.5 text-[9.5px] font-bold text-purple-200">
                             <Lock className="h-2.5 w-2.5" />
-                            Bloqueada
+                            Não desbloqueada
                           </span>
                         ) : pickedCount > 0 ? (
                           <span className="shrink-0 inline-flex items-center gap-1 rounded-md border border-emerald-400/60 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
@@ -564,6 +581,16 @@ export function MultiplayerLobby() {
                           </span>
                         )}
                       </div>
+
+                      {teammatePickers.length > 0 && (
+                        <div className="mt-1.5 flex items-center gap-1">
+                          <span className="inline-flex items-center gap-1 rounded-md border border-sky-400/45 bg-sky-950/70 px-1.5 py-0.5 text-[9.5px] font-bold text-sky-200">
+                            <Users className="h-2.5 w-2.5 text-sky-300 shrink-0" />
+                            Escolhida por{' '}
+                            {teammatePickers.map((u) => `@${u}`).join(', ')}
+                          </span>
+                        </div>
+                      )}
 
                       <div className="mt-2 grid grid-cols-4 gap-1 font-mono text-[9.5px] text-slate-300">
                         <span className="rounded bg-black/35 px-1 py-0.5 text-center">

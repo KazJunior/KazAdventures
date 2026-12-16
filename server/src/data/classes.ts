@@ -3,6 +3,7 @@ import type {
   CharacterStats,
   HeroClassId,
   HeroClassName,
+  HeroEquipmentSlots,
   InventoryItem,
   PartyMemberState,
 } from '../../../shared/types/index.js';
@@ -12,6 +13,8 @@ import {
   normalizeClassName as sharedNormalizeClassName,
 } from '../../../shared/data/classes.js';
 import { findEvolutionById } from '../../../shared/data/evolutions.js';
+import { sumHeroEquipmentStats } from '../../../shared/data/itemsAndCrafting.js';
+import { getStarterClassSkillIds } from '../../../shared/utils/heroSkills.js';
 
 export interface ClassTemplate {
   id: HeroClassId;
@@ -136,12 +139,14 @@ export function recalculateServerHeroStats(
     spd?: number;
     crit?: number;
   },
-  evolutionId?: string | null
+  evolutionId?: string | null,
+  equipment?: HeroEquipmentSlots | null
 ) {
   const tpl = CLASS_TEMPLATES[className] ?? CLASS_TEMPLATES.Cavaleiro;
   const growth = CLASS_GROWTH[className] ?? CLASS_GROWTH.Cavaleiro;
   const evo = findEvolutionById(evolutionId);
   const evoBonus = evo?.statBonuses;
+  const eq = sumHeroEquipmentStats(equipment);
   const lv = Math.max(0, Math.floor(level) - 1);
 
   const preEvoMaxHp = Math.max(
@@ -152,9 +157,10 @@ export function recalculateServerHeroStats(
       allocated.str * 2 +
       (bonuses?.maxHp ?? 0)
   );
-  const maxHp = evoBonus?.maxHpPct
-    ? Math.round(preEvoMaxHp * (1 + evoBonus.maxHpPct))
-    : preEvoMaxHp;
+  const maxHp =
+    (evoBonus?.maxHpPct
+      ? Math.round(preEvoMaxHp * (1 + evoBonus.maxHpPct))
+      : preEvoMaxHp) + eq.maxHp;
 
   const maxMana = Math.max(
     3,
@@ -162,7 +168,8 @@ export function recalculateServerHeroStats(
       Math.floor(lv * growth.mana) +
       Math.floor(allocated.int / 2) +
       (bonuses?.maxMana ?? 0) +
-      (evoBonus?.maxMana ?? 0)
+      (evoBonus?.maxMana ?? 0) +
+      eq.maxMana
   );
   const atk = Math.max(
     1,
@@ -170,7 +177,8 @@ export function recalculateServerHeroStats(
       Math.floor(lv * growth.atk) +
       allocated.str * 2 +
       (bonuses?.atk ?? 0) +
-      (evoBonus?.atk ?? 0)
+      (evoBonus?.atk ?? 0) +
+      eq.atk
   );
   const mag = Math.max(
     1,
@@ -178,7 +186,8 @@ export function recalculateServerHeroStats(
       Math.floor(lv * growth.mag) +
       allocated.int * 2 +
       (bonuses?.mag ?? 0) +
-      (evoBonus?.mag ?? 0)
+      (evoBonus?.mag ?? 0) +
+      eq.mag
   );
   const def = Math.max(
     0,
@@ -187,7 +196,8 @@ export function recalculateServerHeroStats(
       allocated.vit * 1 +
       allocated.fort * 2 +
       (bonuses?.def ?? 0) +
-      (evoBonus?.def ?? 0)
+      (evoBonus?.def ?? 0) +
+      eq.def
   );
   const res = Math.max(
     0,
@@ -196,7 +206,8 @@ export function recalculateServerHeroStats(
       allocated.int * 1 +
       allocated.fort * 2 +
       (bonuses?.res ?? 0) +
-      (evoBonus?.res ?? 0)
+      (evoBonus?.res ?? 0) +
+      eq.res
   );
   const spd = Math.max(
     1,
@@ -204,7 +215,8 @@ export function recalculateServerHeroStats(
       Math.floor(lv * growth.spd) +
       allocated.agi * 1 +
       (bonuses?.spd ?? 0) +
-      (evoBonus?.spd ?? 0)
+      (evoBonus?.spd ?? 0) +
+      eq.spd
   );
   const crit = Math.min(
     0.95,
@@ -212,7 +224,8 @@ export function recalculateServerHeroStats(
       tpl.crit +
       allocated.agi * 0.01 +
       (bonuses?.crit ?? 0) +
-      (evoBonus?.crit ?? 0)
+      (evoBonus?.crit ?? 0) +
+      eq.crit
     ).toFixed(4)
   );
 
@@ -252,6 +265,8 @@ export function buildInitialPartyStats(
       evolutionName: null,
       evolutionPassiveId: null,
       evolutionPassiveDesc: null,
+      learnedClassSkillIds: getStarterClassSkillIds(tpl.className),
+      pendingClassSkillPicks: 0,
       masterySkillIds: [],
       level: 1,
       xp: 0,
@@ -320,6 +335,8 @@ export function buildCoopPartyStats(
       evolutionName: null,
       evolutionPassiveId: null,
       evolutionPassiveDesc: null,
+      learnedClassSkillIds: getStarterClassSkillIds(tpl.className),
+      pendingClassSkillPicks: 0,
       masterySkillIds: [],
       level: 1,
       xp: 0,

@@ -123,6 +123,11 @@ export interface MultiplayerStoreState {
     payload: Parameters<typeof api.sendRoomPlayerAction>[1]
   ) => Promise<boolean>;
   evolveRoomHero: (heroSlot: number, evolutionId: string) => Promise<boolean>;
+  applyRoomUpdate: (
+    room: RoomDTO,
+    members: RoomMemberDTO[],
+    run?: RunDTO | null
+  ) => void;
   lastUnlockedClassBanner: RoomClassUnlockedPayload | null;
   clearUnlockedClassBanner: () => void;
 
@@ -617,6 +622,14 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
         });
         return false;
       }
+    },
+
+    applyRoomUpdate: (
+      room: RoomDTO,
+      members: RoomMemberDTO[],
+      run?: RunDTO | null
+    ) => {
+      applySyncedPayload(room, members, run);
     },
 
     isMyHero: (heroId: string) => {

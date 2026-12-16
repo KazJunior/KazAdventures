@@ -3,8 +3,10 @@ import type {
   BiomeName,
   HeroClassId,
   HeroClassName,
+  HeroEquipmentSlots,
   MapNodeDifficulty,
 } from '@shared/types';
+import { sumHeroEquipmentStats } from '@shared/data/itemsAndCrafting';
 import {
   BASE_CLASSES,
   getBaseClassByName,
@@ -14,6 +16,10 @@ import {
   type BaseClassGrowth,
 } from '@shared/data/classes';
 import { findEvolutionById } from '@shared/data/evolutions';
+import {
+  getFullCoreSkillKit,
+  resolveLearnedClassSkillIds,
+} from '@shared/utils/heroSkills';
 import {
   findUnlockableSkillById,
   type SharedCombatSkill,
@@ -145,7 +151,9 @@ export function resolveRenderableHeroModelPath(className: string): string {
 
 /**
  * Builds the active combat skill kit for a hero:
- * - If evolved (evolutionId set), the 4 evolution skills COMPLETELY replace the 4 base class skills.
+ * - Filters the 4 base/evolution skills to ONLY those in `learnedClassSkillIds`
+ *   (or all 4 when `learnedClassSkillIds === undefined` for legacy saved runs).
+ * - If evolved (evolutionId set), the evolution skills replace the base class skills.
  * - Mastery skills (Level 5/10+ unlockedSkillIds / masterySkillIds) are ALWAYS preserved intact!
  */
 export function buildSkillsForHero(
@@ -153,12 +161,14 @@ export function buildSkillsForHero(
   unlockedSkillIds: string[] = [],
   upgradedSkillIds: string[] = [],
   evolutionId?: string | null,
-  masterySkillIds?: string[]
+  masterySkillIds?: string[],
+  learnedClassSkillIds?: string[]
 ): CombatSkill[] {
-  const evo = findEvolutionById(evolutionId);
-  const coreSkills: CombatSkill[] = evo
-    ? evo.skills.map((s) => ({ ...s, isEvolutionSkill: true }))
-    : getClassMeta(className).skills.map((s) => ({ ...s }));
+  const fullKit = getFullCoreSkillKit(className, evolutionId);
+  const learnedSet = new Set(
+    resolveLearnedClassSkillIds(className, evolutionId, learnedClassSkillIds)
+  );
+  const coreSkills: CombatSkill[] = fullKit.filter((s) => learnedSet.has(s.id));
 
   const mergedMasteryIds = Array.from(
     new Set([...(masterySkillIds ?? []), ...(unlockedSkillIds ?? [])])
@@ -224,11 +234,13 @@ export function recalculateHeroStats(
   level: number,
   allocated: AllocatedStats = DEFAULT_ALLOCATED_STATS,
   bonuses: HeroEventBonuses = {},
-  evolutionId?: string | null
+  evolutionId?: string | null,
+  equipment?: HeroEquipmentSlots | null
 ) {
   const meta = getClassMeta(className);
   const evo = findEvolutionById(evolutionId);
   const evoBonus = evo?.statBonuses;
+  const eq = sumHeroEquipmentStats(equipment);
   const lv = Math.max(0, Math.floor(level) - 1);
 
   const preEvoMaxHp = Math.max(
@@ -239,9 +251,10 @@ export function recalculateHeroStats(
       allocated.str * 2 +
       (bonuses.maxHp ?? 0)
   );
-  const maxHp = evoBonus?.maxHpPct
-    ? Math.round(preEvoMaxHp * (1 + evoBonus.maxHpPct))
-    : preEvoMaxHp;
+  const maxHp =
+    (evoBonus?.maxHpPct
+      ? Math.round(preEvoMaxHp * (1 + evoBonus.maxHpPct))
+      : preEvoMaxHp) + eq.maxHp;
 
   const maxMana = Math.max(
     3,
@@ -249,7 +262,8 @@ export function recalculateHeroStats(
       Math.floor(lv * meta.growth.mana) +
       Math.floor(allocated.int / 2) +
       (bonuses.maxMana ?? 0) +
-      (evoBonus?.maxMana ?? 0)
+      (evoBonus?.maxMana ?? 0) +
+      eq.maxMana
   );
   const atk = Math.max(
     1,
@@ -257,7 +271,8 @@ export function recalculateHeroStats(
       Math.floor(lv * meta.growth.atk) +
       allocated.str * 2 +
       (bonuses.atk ?? 0) +
-      (evoBonus?.atk ?? 0)
+      (evoBonus?.atk ?? 0) +
+      eq.atk
   );
   const mag = Math.max(
     1,
@@ -265,7 +280,8 @@ export function recalculateHeroStats(
       Math.floor(lv * meta.growth.mag) +
       allocated.int * 2 +
       (bonuses.mag ?? 0) +
-      (evoBonus?.mag ?? 0)
+      (evoBonus?.mag ?? 0) +
+      eq.mag
   );
   const def = Math.max(
     0,
@@ -274,7 +290,8 @@ export function recalculateHeroStats(
       allocated.vit * 1 +
       allocated.fort * 2 +
       (bonuses.def ?? 0) +
-      (evoBonus?.def ?? 0)
+      (evoBonus?.def ?? 0) +
+      eq.def
   );
   const res = Math.max(
     0,
@@ -283,7 +300,8 @@ export function recalculateHeroStats(
       allocated.int * 1 +
       allocated.fort * 2 +
       (bonuses.res ?? 0) +
-      (evoBonus?.res ?? 0)
+      (evoBonus?.res ?? 0) +
+      eq.res
   );
   const spd = Math.max(
     1,
@@ -291,7 +309,8 @@ export function recalculateHeroStats(
       Math.floor(lv * meta.growth.spd) +
       allocated.agi * 1 +
       (bonuses.spd ?? 0) +
-      (evoBonus?.spd ?? 0)
+      (evoBonus?.spd ?? 0) +
+      eq.spd
   );
   const crit = Math.min(
     0.95,
@@ -299,7 +318,8 @@ export function recalculateHeroStats(
       meta.base.crit +
       allocated.agi * 0.01 +
       (bonuses.crit ?? 0) +
-      (evoBonus?.crit ?? 0)
+      (evoBonus?.crit ?? 0) +
+      eq.crit
     ).toFixed(4)
   );
 

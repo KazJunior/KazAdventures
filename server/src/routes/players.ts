@@ -4,6 +4,7 @@ import { db } from '../db/index.js';
 import { playerUnlockedClasses } from '../db/schema.js';
 import { requireAuth } from '../middleware/requireAuth.js';
 import { getUnlockedClassesForPlayer } from '../utils/auth.js';
+import { unlockRecipeForPlayer } from '../utils/recipes.js';
 import { UNLOCKABLE_CLASS_IDS, type UnlockableClassId } from '../../../shared/types/index.js';
 import { getClassNameFromId } from '../../../shared/data/classes.js';
 
@@ -43,6 +44,37 @@ router.post('/unlock-class', requireAuth, async (req, res, next) => {
       classId,
       className: getClassNameFromId(classId),
       unlockedClasses,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+const discoverRecipeSchema = z.object({
+  recipeId: z.string().min(1).optional(),
+});
+
+// POST /api/players/discover-recipe (Permanent recipe discovery in NeonDB)
+router.post('/discover-recipe', requireAuth, async (req, res, next) => {
+  try {
+    const parsed = discoverRecipeSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Dados inválidos para descobrir receita.' });
+      return;
+    }
+
+    const authUser = req.user!;
+    const result = await unlockRecipeForPlayer(
+      authUser.id,
+      parsed.data.recipeId ?? 'random_unknown'
+    );
+
+    res.json({
+      discovered: result.discovered,
+      recipeId: result.recipe?.id ?? null,
+      resultItemId: result.resultItemId ?? undefined,
+      resultItemName: result.resultItemName,
+      discoveredRecipes: result.discoveredRecipeIds,
     });
   } catch (err) {
     next(err);

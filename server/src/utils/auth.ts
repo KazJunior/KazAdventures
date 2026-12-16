@@ -3,12 +3,17 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { and, desc, eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
-import { playerUnlockedClasses, runs } from '../db/schema.js';
+import {
+  playerDiscoveredRecipes,
+  playerUnlockedClasses,
+  runs,
+} from '../db/schema.js';
 import {
   STARTER_CLASS_IDS,
   type ActiveRunSummaryDTO,
   type HeroClassId,
 } from '../../../shared/types/index.js';
+import { STARTER_RECIPE_IDS } from '../../../shared/data/itemsAndCrafting.js';
 
 const BCRYPT_SALT_ROUNDS = 10;
 const DEV_FALLBACK_JWT_SECRET = 'kaz-adventures-dev-only-jwt-secret-change-me';
@@ -144,6 +149,29 @@ export async function getUnlockedClassesForPlayer(
   for (const row of rows) {
     if (row.classId) {
       set.add(row.classId);
+    }
+  }
+  return Array.from(set);
+}
+
+export const getPlayerUnlockedClasses = getUnlockedClassesForPlayer;
+
+/**
+ * Returns the 3 starter crafting recipes (always known) merged with all
+ * recipes discovered by the player in `player_discovered_recipes`.
+ */
+export async function getDiscoveredRecipesForPlayer(
+  playerId: string
+): Promise<string[]> {
+  const rows = await db
+    .select({ recipeId: playerDiscoveredRecipes.recipeId })
+    .from(playerDiscoveredRecipes)
+    .where(eq(playerDiscoveredRecipes.playerId, playerId));
+
+  const set = new Set<string>(STARTER_RECIPE_IDS);
+  for (const row of rows) {
+    if (row.recipeId) {
+      set.add(row.recipeId);
     }
   }
   return Array.from(set);

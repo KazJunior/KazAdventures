@@ -602,6 +602,8 @@ const PREVIEW_PROGRESSION = {
   xpToNext: 30,
   unspentStatPoints: 0,
   allocatedStats: { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
+  learnedClassSkillIds: [] as string[],
+  pendingClassSkillPicks: 0,
   unlockedSkillIds: [] as string[],
   masterySkillIds: [] as string[],
   upgradedSkillIds: [] as string[],
