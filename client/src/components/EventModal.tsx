@@ -37,6 +37,7 @@ import {
 import {
   evaluateEventCondition,
   formatRequiredClassesLabel,
+  getHeroControllerId,
   type EventDialogueChoice,
 } from '@shared/types';
 import {
@@ -499,7 +500,10 @@ export function EventModal() {
 
   const effectiveBusy = isBusy || (isMultiplayer && mpBusy);
   const displayedError = errorMessage || (isMultiplayer ? mpError : null);
-  const totalMembers = Math.max(1, mpMembers.length);
+  const totalMembers = Math.max(
+    1,
+    mpMembers.filter((m) => m.isPresent ?? true).length
+  );
 
   // =========================================================================
   // BRANCH A: MID-RUN EVOLUTION EVENT (Dedicated EvolutionModal)
@@ -1331,7 +1335,10 @@ export function EventModal() {
   if (!currentEvent) return null;
 
   const myHeroes = isMultiplayer
-    ? allies.filter((a) => !a.ownerPlayerId || a.ownerPlayerId === myPlayerId)
+    ? allies.filter((a) => {
+        const ctrlId = getHeroControllerId(a);
+        return !ctrlId || ctrlId === myPlayerId;
+      })
     : allies;
   const totalUnspentPoints = myHeroes.reduce(
     (sum, a) => sum + a.unspentStatPoints,

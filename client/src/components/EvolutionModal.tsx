@@ -75,7 +75,10 @@ export function EvolutionModal() {
   const isMultiplayer = mpMode === 'multiplayer' && Boolean(mpRoom);
   const effectiveBusy = isBusy || (isMultiplayer && mpBusy) || Boolean(confirmingEvoId);
   const displayedError = errorMessage || (isMultiplayer ? mpError : null);
-  const totalMembers = Math.max(1, mpMembers.length);
+  const totalMembers = Math.max(
+    1,
+    mpMembers.filter((m) => m.isPresent ?? true).length
+  );
 
   const evoA = findEvolutionById(currentEvolutionEvent.pathAEvolutionId);
   const evoB = findEvolutionById(currentEvolutionEvent.pathBEvolutionId);

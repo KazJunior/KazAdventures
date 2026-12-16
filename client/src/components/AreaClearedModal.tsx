@@ -142,7 +142,10 @@ export function AreaClearedModal() {
       : null;
   const readyPlayerIds = readyCheck?.readyPlayerIds ?? [];
   const amIReady = Boolean(myPlayerId && readyPlayerIds.includes(myPlayerId));
-  const totalMembers = Math.max(1, mpMembers.length);
+  const totalMembers = Math.max(
+    1,
+    mpMembers.filter((m) => m.isPresent ?? true).length
+  );
 
   const branchVoteContextId = 'act1_to_act2';
   const activeBranchVote =

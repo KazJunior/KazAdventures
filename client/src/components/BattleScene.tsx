@@ -864,7 +864,7 @@ function CampfireDiorama({
       {allies.slice(0, 4).map((hero, idx) => {
         const sIdx = seatIndices[idx] ?? idx;
         const heroBlessingAt =
-          !blessingOwnerId || hero.ownerPlayerId === blessingOwnerId
+          !blessingOwnerId || getHeroControllerId(hero) === blessingOwnerId
             ? blessingAt
             : 0;
         return (

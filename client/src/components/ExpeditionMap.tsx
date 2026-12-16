@@ -21,7 +21,11 @@ import {
   Vote,
   X,
 } from 'lucide-react';
-import type { MapNode, MapNodeDifficulty } from '@shared/types';
+import {
+  getHeroControllerId,
+  type MapNode,
+  type MapNodeDifficulty,
+} from '@shared/types';
 import {
   formatArtifactBonusesSummary,
   getActiveArtifactFromList,
@@ -376,7 +380,10 @@ export function ExpeditionMap() {
   );
 
   const myHeroes = isMultiplayer
-    ? allies.filter((a) => !a.ownerPlayerId || a.ownerPlayerId === myPlayerId)
+    ? allies.filter((a) => {
+        const ctrlId = getHeroControllerId(a);
+        return !ctrlId || ctrlId === myPlayerId;
+      })
     : allies;
   const totalPendingPts = myHeroes.reduce((s, a) => s + a.unspentStatPoints, 0);
   const totalPendingSkills = myHeroes.reduce(
@@ -395,7 +402,10 @@ export function ExpeditionMap() {
   const votedCount = activeMapVote
     ? Object.keys(activeMapVote.votes ?? {}).length
     : 0;
-  const totalVoters = mpMembers.length;
+  const totalVoters = Math.max(
+    1,
+    mpMembers.filter((m) => m.isPresent ?? true).length
+  );
   const myVotedNodeId =
     activeMapVote && myPlayerId ? activeMapVote.votes?.[myPlayerId] : null;
 
@@ -807,10 +817,8 @@ export function ExpeditionMap() {
               Math.min(100, (hero.mana / Math.max(1, hero.maxMana)) * 100)
             );
             const lowHp = hpPct < 45;
-            const isMine =
-              !isMultiplayer ||
-              !hero.ownerPlayerId ||
-              hero.ownerPlayerId === myPlayerId;
+            const ctrlId = getHeroControllerId(hero);
+            const isMine = !isMultiplayer || !ctrlId || ctrlId === myPlayerId;
 
             return (
               <div

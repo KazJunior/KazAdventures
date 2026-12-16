@@ -86,7 +86,10 @@ export function CampfireModal() {
       ? mpRoom.readyChecksJson
       : null;
   const readyPlayerIds = readyCheck?.readyPlayerIds ?? [];
-  const totalMembers = Math.max(1, mpMembers.length);
+  const totalMembers = Math.max(
+    1,
+    mpMembers.filter((m) => m.isPresent ?? true).length
+  );
 
   const handleCampfirePick = async (choice: 'rest' | 'sharpen' | 'stories') => {
     if (!isMultiplayer) {
