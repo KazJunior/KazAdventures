@@ -11,6 +11,7 @@ import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber'
 import { Html, Sparkles, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
 import type {
+  BiomeId,
   MapDecoration,
   MapNode,
   MapNodeDifficulty,
@@ -18,6 +19,7 @@ import type {
   RoomMemberDTO,
   RoomVoteState,
 } from '@shared/types';
+import { BIOMES, resolveBiomeId } from '@shared/data/biomes';
 import { inferNodeDifficulty } from '@shared/utils/mapGenerator';
 import {
   PARCHMENT_SURFACE_Y,
@@ -103,14 +105,19 @@ interface TabletopMapSceneProps {
 function WarTableMesh({
   map,
   reachableIds,
+  biomeId,
 }: {
   map: MapState;
   reachableIds: Set<string>;
+  biomeId: BiomeId;
 }) {
   const { scene } = useGLTF('/models/map/table_war_map.glb');
+  const biomeDef = BIOMES[biomeId];
 
   const clonedTable = useMemo(() => {
     const clone = scene.clone(true);
+    const frameTint = new THREE.Color(biomeDef.groundColor);
+    const accentColor = new THREE.Color(biomeDef.accentColor);
     clone.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
@@ -120,11 +127,25 @@ function WarTableMesh({
         } else {
           mesh.castShadow = true;
           mesh.receiveShadow = true;
+          if (
+            biomeId !== 'floresta' &&
+            mesh.material &&
+            !Array.isArray(mesh.material) &&
+            (mesh.material as THREE.MeshStandardMaterial).isMeshStandardMaterial
+          ) {
+            const mat = (mesh.material as THREE.MeshStandardMaterial).clone();
+            mat.color.lerp(frameTint, 0.34);
+            if (biomeId === 'cavernas' || biomeId === 'abismo' || biomeId === 'vulcao') {
+              mat.emissive.lerp(accentColor, 0.14);
+              mat.emissiveIntensity = Math.max(mat.emissiveIntensity, 0.18);
+            }
+            mesh.material = mat;
+          }
         }
       }
     });
     return clone;
-  }, [scene]);
+  }, [scene, biomeId, biomeDef.groundColor, biomeDef.accentColor]);
 
   const parchmentTexture = useMemo(
     () => buildParchmentCanvasTexture(map, reachableIds),
@@ -161,10 +182,10 @@ function WarTableMesh({
 // =========================================================================
 function TavernCandleLighting({
   camTargetRef,
-  act,
+  biomeId,
 }: {
   camTargetRef: MutableRefObject<CameraTargetRef>;
-  act: number;
+  biomeId: BiomeId;
 }) {
   const nwCandleRef = useRef<THREE.PointLight>(null);
   const seCandleRef = useRef<THREE.PointLight>(null);
@@ -183,8 +204,47 @@ function TavernCandleLighting({
     };
   }, [scene, dirTarget]);
 
-  const dirColor =
-    act === 2 ? '#e2f1ff' : act === 3 ? '#ffdfb8' : '#ffe8c2';
+  const biomePalette: Record<
+    BiomeId,
+    { dir: string; ambient: string; candleA: string; candleB: string; lantern: string }
+  > = {
+    floresta: {
+      dir: '#ffe8c2',
+      ambient: '#8e7d6c',
+      candleA: '#ff9933',
+      candleB: '#ff8c2b',
+      lantern: '#ffbe73',
+    },
+    cavernas: {
+      dir: '#c7e9ff',
+      ambient: '#5a7899',
+      candleA: '#22d3ee',
+      candleB: '#a78bfa',
+      lantern: '#67e8f9',
+    },
+    deserto: {
+      dir: '#fff0c2',
+      ambient: '#b38b54',
+      candleA: '#fbbf24',
+      candleB: '#f59e0b',
+      lantern: '#fde68a',
+    },
+    abismo: {
+      dir: '#e9d5ff',
+      ambient: '#5b3d85',
+      candleA: '#c084fc',
+      candleB: '#e879f9',
+      lantern: '#a855f7',
+    },
+    vulcao: {
+      dir: '#ffd4b8',
+      ambient: '#7c4534',
+      candleA: '#f97316',
+      candleB: '#ef4444',
+      lantern: '#fb923c',
+    },
+  };
+  const pal = biomePalette[biomeId];
 
   useFrame((state) => {
     const t = state.clock.elapsedTime;
@@ -225,14 +285,14 @@ function TavernCandleLighting({
 
   return (
     <>
-      <ambientLight intensity={0.34} color="#8e7d6c" />
-      <hemisphereLight args={['#ffd9a8', '#140f12', 0.35]} />
+      <ambientLight intensity={0.36} color={pal.ambient} />
+      <hemisphereLight args={[pal.dir, '#140f12', 0.38]} />
 
       <directionalLight
         ref={dirLightRef}
         position={[5.5, 16.5, 6.5]}
         intensity={1.55}
-        color={dirColor}
+        color={pal.dir}
         castShadow
         shadow-mapSize-width={2048}
         shadow-mapSize-height={2048}
@@ -249,7 +309,7 @@ function TavernCandleLighting({
       <pointLight
         ref={nwCandleRef}
         position={[-6.45, 2.05, -11.2]}
-        color="#ff9933"
+        color={pal.candleA}
         intensity={28}
         distance={22}
         decay={1.7}
@@ -259,17 +319,17 @@ function TavernCandleLighting({
       <pointLight
         ref={seCandleRef}
         position={[6.45, 1.9, 11.0]}
-        color="#ff8c2b"
+        color={pal.candleB}
         intensity={26}
         distance={22}
         decay={1.7}
       />
 
-      {/* Soft warm overhead lantern tracking viewed region */}
+      {/* Soft overhead lantern tracking viewed region */}
       <pointLight
         ref={lanternRef}
         position={[1.2, 6.4, 8.0]}
-        color="#ffbe73"
+        color={pal.lantern}
         intensity={24}
         distance={20}
         decay={1.65}
@@ -1298,10 +1358,15 @@ export function TabletopMapScene({
   );
 
   const act = map.act ?? 1;
+  const biomeId = resolveBiomeId(map.biomeId ?? map.areaId, act);
+  const biomeDef = BIOMES[biomeId];
   const interactionLocked = locked || leaping;
 
   return (
-    <div className="fixed inset-0 z-10 select-none bg-[#070506]">
+    <div
+      className="fixed inset-0 z-10 select-none"
+      style={{ backgroundColor: biomeDef.fogColor }}
+    >
       <Canvas
         shadows
         dpr={[1, 2]}
@@ -1318,10 +1383,10 @@ export function TabletopMapScene({
         gl={{ antialias: true, toneMapping: THREE.ACESFilmicToneMapping }}
         onPointerMissed={() => onHoverNode(null)}
       >
-        <color attach="background" args={['#080607']} />
-        <fog attach="fog" args={['#080607', 20, 48]} />
+        <color attach="background" args={[biomeDef.fogColor]} />
+        <fog attach="fog" args={[biomeDef.fogColor, 18, 46]} />
 
-        <TavernCandleLighting camTargetRef={camTargetRef} act={act} />
+        <TavernCandleLighting camTargetRef={camTargetRef} biomeId={biomeId} />
         <TabletopCameraRig
           camTargetRef={camTargetRef}
           dragMovedRef={dragMovedRef}
@@ -1329,7 +1394,7 @@ export function TabletopMapScene({
 
         <Suspense fallback={null}>
           {/* War Table + Procedural 1024x2048 CanvasTexture Parchment */}
-          <WarTableMesh map={map} reachableIds={reachableIds} />
+          <WarTableMesh map={map} reachableIds={reachableIds} biomeId={biomeId} />
 
           {/* Free-space Topographic 3D Trees & Mountains */}
           {map.decorations && map.decorations.length > 0 && (
@@ -1366,15 +1431,15 @@ export function TabletopMapScene({
             onLeapComplete={handleLeapComplete}
           />
 
-          {/* Warm floating tavern dust motes above the war map */}
+          {/* Biome-themed floating atmospheric particles above the war map */}
           <Sparkles
-            count={48}
+            count={54}
             scale={[14, 4.5, 26]}
             position={[0, 2.2, 0]}
-            size={2.1}
-            speed={0.18}
-            color="#fcd34d"
-            opacity={0.32}
+            size={2.3}
+            speed={biomeId === 'vulcao' ? 0.34 : 0.2}
+            color={biomeDef.accentColor}
+            opacity={0.42}
           />
         </Suspense>
       </Canvas>

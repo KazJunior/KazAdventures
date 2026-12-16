@@ -2,8 +2,9 @@ import { Suspense, useEffect, useMemo, useRef } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Html, Sparkles, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
-import type { HeroClassName } from '@shared/types';
+import type { BiomeId, HeroClassName } from '@shared/types';
 import { getAreaConfig } from '@shared/data/areas';
+import { BIOMES, resolveBiomeId } from '@shared/data/biomes';
 import { findEvolutionById } from '@shared/data/evolutions';
 import { getClassMeta, resolveRenderableHeroModelPath } from '../data/gameData';
 import {
@@ -170,6 +171,332 @@ function ArenaFloresta() {
       position={[0, 0, 0]}
       scale={[1.15, 1, 1.15]}
     />
+  );
+}
+
+// =========================================================================
+// Dynamic 60 FPS Low-Poly 3D Environments for all 5 Campaign Biomes
+// =========================================================================
+const CAVERN_CLUSTERS: Array<{ pos: [number, number, number]; scale: number; rotY: number; color: string }> = [
+  { pos: [-9.5, 0, -5.8], scale: 1.35, rotY: 0.4, color: '#22d3ee' },
+  { pos: [-5.4, 0, -7.8], scale: 1.15, rotY: 1.2, color: '#a78bfa' },
+  { pos: [0.2, 0, -8.5], scale: 1.55, rotY: 2.1, color: '#38bdf8' },
+  { pos: [5.8, 0, -7.4], scale: 1.25, rotY: 0.9, color: '#c084fc' },
+  { pos: [9.8, 0, -5.2], scale: 1.4, rotY: 2.7, color: '#22d3ee' },
+  { pos: [-10.8, 0, 1.2], scale: 1.05, rotY: 1.7, color: '#8b5cf6' },
+  { pos: [10.6, 0, 1.5], scale: 1.1, rotY: 0.5, color: '#38bdf8' },
+];
+
+const DESERT_OBELISKS: Array<{ pos: [number, number, number]; h: number; r: number; rotY: number }> = [
+  { pos: [-9.8, 0, -5.5], h: 5.4, r: 0.72, rotY: 0.3 },
+  { pos: [-4.8, 0, -7.8], h: 4.2, r: 0.58, rotY: 0.9 },
+  { pos: [0.5, 0, -8.6], h: 6.2, r: 0.85, rotY: 0.2 },
+  { pos: [5.4, 0, -7.4], h: 4.6, r: 0.64, rotY: 1.4 },
+  { pos: [10.0, 0, -5.0], h: 5.2, r: 0.7, rotY: 0.7 },
+  { pos: [-10.5, 0, 2.0], h: 3.1, r: 0.55, rotY: 1.1 },
+  { pos: [10.5, 0, 2.2], h: 3.4, r: 0.6, rotY: 2.0 },
+];
+
+const ABYSS_PILLARS: Array<{ pos: [number, number, number]; h: number; phase: number; tilt: number }> = [
+  { pos: [-9.2, 2.2, -5.8], h: 4.6, phase: 0.0, tilt: 0.14 },
+  { pos: [-4.6, 3.0, -8.0], h: 5.4, phase: 1.2, tilt: -0.1 },
+  { pos: [0.0, 3.4, -8.8], h: 6.0, phase: 2.4, tilt: 0.08 },
+  { pos: [4.8, 2.8, -7.8], h: 5.1, phase: 3.6, tilt: -0.15 },
+  { pos: [9.4, 2.3, -5.5], h: 4.5, phase: 4.8, tilt: 0.12 },
+  { pos: [-10.8, 1.8, 1.4], h: 3.8, phase: 5.5, tilt: -0.18 },
+  { pos: [10.8, 1.9, 1.6], h: 3.9, phase: 0.9, tilt: 0.16 },
+];
+
+const VOLCANO_SPIRES: Array<{ pos: [number, number, number]; h: number; r: number; rotY: number }> = [
+  { pos: [-9.6, 0, -5.6], h: 4.8, r: 1.35, rotY: 0.4 },
+  { pos: [-4.5, 0, -8.2], h: 6.0, r: 1.6, rotY: 1.1 },
+  { pos: [0.8, 0, -9.0], h: 6.8, r: 1.9, rotY: 2.2 },
+  { pos: [6.0, 0, -7.6], h: 5.4, r: 1.5, rotY: 0.8 },
+  { pos: [10.0, 0, -4.8], h: 4.5, r: 1.3, rotY: 1.9 },
+  { pos: [-11.0, 0, 1.8], h: 3.6, r: 1.1, rotY: 2.6 },
+  { pos: [10.8, 0, 2.0], h: 3.8, r: 1.2, rotY: 0.3 },
+];
+
+function AbyssFloatingPillars() {
+  const groupRef = useRef<THREE.Group>(null);
+  useFrame((state) => {
+    if (!groupRef.current) return;
+    const t = state.clock.elapsedTime;
+    groupRef.current.children.forEach((child, idx) => {
+      const cfg = ABYSS_PILLARS[idx];
+      if (!cfg) return;
+      child.position.y = cfg.pos[1] + Math.sin(t * 0.85 + cfg.phase) * 0.42;
+      child.rotation.y = t * 0.14 * (idx % 2 === 0 ? 1 : -1) + cfg.phase;
+    });
+  });
+
+  return (
+    <group ref={groupRef}>
+      {ABYSS_PILLARS.map((p, idx) => (
+        <group
+          key={`abyss-p-${idx}`}
+          position={p.pos}
+          rotation={[p.tilt, 0, -p.tilt * 0.7]}
+        >
+          <mesh castShadow receiveShadow>
+            <cylinderGeometry args={[0.45, 0.72, p.h, 6]} />
+            <meshStandardMaterial
+              color="#140b24"
+              roughness={0.55}
+              metalness={0.35}
+            />
+          </mesh>
+          <mesh position={[0, p.h * 0.18, 0]}>
+            <cylinderGeometry args={[0.56, 0.56, 0.22, 6]} />
+            <meshStandardMaterial
+              color="#c084fc"
+              emissive="#a855f7"
+              emissiveIntensity={2.0}
+              roughness={0.25}
+            />
+          </mesh>
+          <mesh position={[0, -p.h * 0.22, 0]}>
+            <cylinderGeometry args={[0.64, 0.64, 0.16, 6]} />
+            <meshStandardMaterial
+              color="#e879f9"
+              emissive="#d946ef"
+              emissiveIntensity={1.6}
+              roughness={0.25}
+            />
+          </mesh>
+        </group>
+      ))}
+    </group>
+  );
+}
+
+function VolcanoLavaPulseLight() {
+  const lightRef = useRef<THREE.PointLight>(null);
+  useFrame((state) => {
+    if (!lightRef.current) return;
+    const t = state.clock.elapsedTime;
+    lightRef.current.intensity = 14 + Math.sin(t * 3.2) * 3.5 + Math.cos(t * 5.7) * 1.8;
+  });
+  return (
+    <pointLight
+      ref={lightRef}
+      position={[0, 0.8, -1.2]}
+      color="#ff4d1a"
+      intensity={14}
+      distance={24}
+      decay={1.6}
+    />
+  );
+}
+
+function BiomeArenaEnvironment({ biomeId }: { biomeId: BiomeId }) {
+  if (biomeId === 'floresta') {
+    return <ArenaFloresta />;
+  }
+
+  if (biomeId === 'cavernas') {
+    return (
+      <group>
+        {/* Dark slate-blue cavern stone arena floor */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0]} receiveShadow>
+          <circleGeometry args={[18, 36]} />
+          <meshStandardMaterial color="#1b263b" roughness={0.88} metalness={0.14} />
+        </mesh>
+        {/* Inner glowing mineral ring */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.015, 0]}>
+          <ringGeometry args={[6.4, 6.85, 36]} />
+          <meshStandardMaterial
+            color="#22d3ee"
+            emissive="#0ea5e9"
+            emissiveIntensity={0.85}
+            transparent
+            opacity={0.42}
+          />
+        </mesh>
+        {/* Cyan & Violet atmospheric point lights */}
+        <pointLight position={[-7.5, 3.2, -4.5]} color="#22d3ee" intensity={18} distance={20} decay={1.7} />
+        <pointLight position={[7.5, 3.0, -4.2]} color="#a78bfa" intensity={16} distance={20} decay={1.7} />
+        {/* Emissive Crystal Clusters around perimeter */}
+        {CAVERN_CLUSTERS.map((c, idx) => (
+          <group
+            key={`cav-c-${idx}`}
+            position={c.pos}
+            rotation={[0, c.rotY, 0]}
+            scale={c.scale}
+          >
+            <mesh position={[0, 1.3, 0]} castShadow>
+              <coneGeometry args={[0.48, 2.6, 5]} />
+              <meshStandardMaterial
+                color={c.color}
+                emissive={c.color}
+                emissiveIntensity={1.15}
+                roughness={0.22}
+                metalness={0.2}
+              />
+            </mesh>
+            <mesh position={[-0.45, 0.85, 0.2]} rotation={[0.15, 0.3, 0.28]} castShadow>
+              <coneGeometry args={[0.32, 1.75, 5]} />
+              <meshStandardMaterial
+                color={c.color}
+                emissive={c.color}
+                emissiveIntensity={0.9}
+                roughness={0.25}
+              />
+            </mesh>
+            <mesh position={[0.42, 0.68, -0.18]} rotation={[-0.12, 0.1, -0.32]} castShadow>
+              <coneGeometry args={[0.28, 1.4, 5]} />
+              <meshStandardMaterial
+                color="#818cf8"
+                emissive="#6366f1"
+                emissiveIntensity={0.85}
+                roughness={0.28}
+              />
+            </mesh>
+          </group>
+        ))}
+      </group>
+    );
+  }
+
+  if (biomeId === 'deserto') {
+    return (
+      <group>
+        {/* Warm ochre/golden desert sand floor */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0]} receiveShadow>
+          <circleGeometry args={[19, 36]} />
+          <meshStandardMaterial color="#b48342" roughness={0.94} metalness={0.03} />
+        </mesh>
+        {/* Sunlit sandstone ritual circle */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.015, 0]}>
+          <ringGeometry args={[6.1, 6.65, 32]} />
+          <meshStandardMaterial
+            color="#f59e0b"
+            emissive="#d97706"
+            emissiveIntensity={0.35}
+            roughness={0.75}
+          />
+        </mesh>
+        {/* Warm golden sun fill */}
+        <pointLight position={[0, 6.5, -5.5]} color="#fde68a" intensity={18} distance={26} decay={1.5} />
+        {/* Sandstone Obelisks & Columns in the background */}
+        {DESERT_OBELISKS.map((ob, idx) => (
+          <group key={`des-ob-${idx}`} position={ob.pos} rotation={[0, ob.rotY, 0]}>
+            <mesh position={[0, ob.h * 0.5, 0]} castShadow receiveShadow>
+              <cylinderGeometry args={[ob.r * 0.65, ob.r, ob.h, 4]} />
+              <meshStandardMaterial color="#c89b54" roughness={0.86} metalness={0.06} />
+            </mesh>
+            <mesh position={[0, ob.h + 0.45, 0]} castShadow>
+              <coneGeometry args={[ob.r * 0.65, 0.9, 4]} />
+              <meshStandardMaterial
+                color="#f59e0b"
+                emissive="#b45309"
+                emissiveIntensity={0.45}
+                roughness={0.35}
+                metalness={0.45}
+              />
+            </mesh>
+          </group>
+        ))}
+      </group>
+    );
+  }
+
+  if (biomeId === 'abismo') {
+    return (
+      <group>
+        {/* Obsidian dark-purple void floor */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0]} receiveShadow>
+          <circleGeometry args={[18, 36]} />
+          <meshStandardMaterial color="#120a21" roughness={0.62} metalness={0.38} />
+        </mesh>
+        {/* Glowing void sigil rings */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.02, 0]}>
+          <ringGeometry args={[6.2, 6.55, 36]} />
+          <meshStandardMaterial
+            color="#d946ef"
+            emissive="#a855f7"
+            emissiveIntensity={1.4}
+            transparent
+            opacity={0.55}
+          />
+        </mesh>
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.018, 0]}>
+          <ringGeometry args={[9.2, 9.45, 36]} />
+          <meshStandardMaterial
+            color="#7c3aed"
+            emissive="#6d28d9"
+            emissiveIntensity={1.1}
+            transparent
+            opacity={0.4}
+          />
+        </mesh>
+        <pointLight position={[-6.5, 4.0, -5.0]} color="#c084fc" intensity={16} distance={22} decay={1.6} />
+        <pointLight position={[6.5, 4.0, -5.0]} color="#e879f9" intensity={15} distance={22} decay={1.6} />
+        <AbyssFloatingPillars />
+      </group>
+    );
+  }
+
+  // 'vulcao': dark basalt ground with glowing orange-lava fissures + pulsing under-light + basalt spires
+  return (
+    <group>
+      {/* Dark charcoal basalt floor */}
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0]} receiveShadow>
+        <circleGeometry args={[18.5, 36]} />
+        <meshStandardMaterial color="#1c1917" roughness={0.92} metalness={0.12} />
+      </mesh>
+      {/* Emissive orange-lava fissures across the volcanic ground */}
+      {[
+        { pos: [0, 0.018, -2.5] as [number, number, number], rot: 0.25, len: 13.5, w: 0.26 },
+        { pos: [-3.2, 0.018, 1.4] as [number, number, number], rot: -0.62, len: 11.0, w: 0.22 },
+        { pos: [3.6, 0.018, 1.1] as [number, number, number], rot: 0.88, len: 10.5, w: 0.22 },
+        { pos: [0.4, 0.018, 4.2] as [number, number, number], rot: -0.14, len: 12.0, w: 0.18 },
+      ].map((f, idx) => (
+        <mesh
+          key={`lava-f-${idx}`}
+          position={f.pos}
+          rotation={[-Math.PI / 2, 0, f.rot]}
+        >
+          <planeGeometry args={[f.len, f.w]} />
+          <meshStandardMaterial
+            color="#fb923c"
+            emissive="#f97316"
+            emissiveIntensity={2.2}
+            roughness={0.25}
+          />
+        </mesh>
+      ))}
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.016, 0]}>
+        <ringGeometry args={[7.2, 7.58, 36]} />
+        <meshStandardMaterial
+          color="#ef4444"
+          emissive="#ea580c"
+          emissiveIntensity={1.6}
+          transparent
+          opacity={0.62}
+        />
+      </mesh>
+      <VolcanoLavaPulseLight />
+      <pointLight position={[-7, 2.6, -5]} color="#f97316" intensity={14} distance={20} decay={1.7} />
+      <pointLight position={[7, 2.6, -5]} color="#dc2626" intensity={14} distance={20} decay={1.7} />
+      {/* Jagged volcanic basalt spires */}
+      {VOLCANO_SPIRES.map((sp, idx) => (
+        <group key={`volc-sp-${idx}`} position={sp.pos} rotation={[0, sp.rotY, 0]}>
+          <mesh position={[0, sp.h * 0.48, 0]} castShadow receiveShadow>
+            <coneGeometry args={[sp.r, sp.h, 5]} />
+            <meshStandardMaterial color="#292524" roughness={0.95} metalness={0.08} />
+          </mesh>
+          <mesh position={[0, sp.h * 0.2, sp.r * 0.42]}>
+            <boxGeometry args={[0.16, sp.h * 0.42, 0.16]} />
+            <meshStandardMaterial
+              color="#fb923c"
+              emissive="#ea580c"
+              emissiveIntensity={2.0}
+            />
+          </mesh>
+        </group>
+      ))}
+    </group>
   );
 }
 
@@ -945,8 +1272,20 @@ export function BattleScene({ mode }: BattleSceneProps) {
   const mpMembers = useMultiplayerStore((s) => s.members);
   const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
   const mpIsHost = useMultiplayerStore((s) => s.isHost);
+  const activeBiomeId: BiomeId =
+    mode === 'battle'
+      ? resolveBiomeId(
+          run?.currentBiome ??
+            run?.mapStateJson?.biomeId ??
+            run?.mapStateJson?.areaId ??
+            run?.biome,
+          run?.currentAct ?? 1
+        )
+      : 'floresta';
+  const activeBiomeDef = BIOMES[activeBiomeId];
   const areaTheme = getAreaConfig(
-    mode === 'battle' ? run?.currentAct ?? 1 : 1
+    mode === 'battle' ? run?.currentAct ?? 1 : 1,
+    activeBiomeId
   );
   const isCampfire = mode === 'campfire';
   const phase = useBattleStore((s) => s.phase);
@@ -1044,14 +1383,16 @@ export function BattleScene({ mode }: BattleSceneProps) {
       >
         <color
           attach="background"
-          args={[isCampfire ? '#050812' : areaTheme.fogColor]}
+          args={[isCampfire ? '#050812' : activeBiomeDef.fogColor]}
         />
         <fog
           attach="fog"
           args={
             isCampfire
               ? ['#050812', 5.2, 14.5]
-              : [areaTheme.fogColor, 17, 38]
+              : activeBiomeId === 'abismo' || activeBiomeId === 'cavernas'
+              ? [activeBiomeDef.fogColor, 13, 32]
+              : [activeBiomeDef.fogColor, 17, 38]
           }
         />
 
@@ -1069,7 +1410,7 @@ export function BattleScene({ mode }: BattleSceneProps) {
           <>
             <ambientLight color={areaTheme.ambientLightColor} intensity={0.46} />
             <hemisphereLight
-              args={[areaTheme.ambientLightColor, '#162f1e', 0.6]}
+              args={[areaTheme.ambientLightColor, areaTheme.groundColor, 0.6]}
             />
             <directionalLight
               position={[7, 12, 6]}
@@ -1113,7 +1454,7 @@ export function BattleScene({ mode }: BattleSceneProps) {
             />
 
             <Suspense fallback={null}>
-              <ArenaFloresta />
+              <BiomeArenaEnvironment biomeId={activeBiomeId} />
 
               {activeAllies.map((ally) => {
                 const lobbyColor = (

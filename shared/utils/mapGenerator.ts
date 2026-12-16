@@ -1,4 +1,5 @@
 import type {
+  BiomeId,
   MapDecoration,
   MapDecorationKind,
   MapNode,
@@ -7,6 +8,8 @@ import type {
   MapState,
 } from '../types/index.js';
 import { getAreaConfig } from '../data/areas.js';
+import { BIOMES, resolveBiomeId } from '../data/biomes.js';
+import { ENEMIES_CATALOG } from '../data/enemies.js';
 
 export const MAP_TOTAL_ROWS = 13; // Rows 0..12
 export const MAP_PRE_BOSS_ROW = 11;
@@ -336,17 +339,65 @@ export function generateMapDecorations(
   return decorations;
 }
 
+function assignBiomeNodeEncounters(
+  nodes: MapNode[],
+  biomeId: BiomeId,
+  rng: () => number
+): void {
+  const biome = BIOMES[biomeId];
+  const easyPool = biome.commonEncounterPools.easy;
+  const hardPool = biome.commonEncounterPools.hard;
+  const miniBossOrder = shuffle([...biome.miniBossIds], rng);
+  let eliteCursor = 0;
+
+  for (const node of nodes) {
+    if (node.type === 'boss') {
+      node.bossId = biome.bossId;
+      node.encounterEnemyIds = [biome.bossId];
+      continue;
+    }
+
+    if (node.type === 'elite') {
+      const miniId = miniBossOrder[eliteCursor % miniBossOrder.length];
+      eliteCursor += 1;
+      const miniDef = ENEMIES_CATALOG[miniId];
+      const escortVariants = miniDef?.escortVariants ?? [];
+      const escorts =
+        escortVariants.length > 0
+          ? escortVariants[Math.floor(rng() * escortVariants.length)]
+          : [];
+      node.miniBossId = miniId;
+      node.encounterEnemyIds = [miniId, ...escorts].slice(0, 3);
+      continue;
+    }
+
+    if (node.type === 'combat') {
+      const diff = node.difficulty ?? inferNodeDifficulty(node) ?? 'easy';
+      const pool = diff === 'hard' && hardPool.length > 0 ? hardPool : easyPool;
+      const picked = pool[Math.floor(rng() * pool.length)] ?? pool[0] ?? [];
+      node.encounterEnemyIds = [...picked].slice(0, 3);
+    }
+  }
+}
+
 /**
  * Normalizes any MapState (including legacy 8-row runs saved in NeonDB) so that
- * `totalRows`, `difficulty` on combat/elite/boss nodes, and `decorations` are
- * always present and consistent.
+ * `totalRows`, `biomeId`, `difficulty`, per-node biome `encounterEnemyIds`,
+ * and `decorations` are always present and consistent.
  */
 export function normalizeMapState(map: MapState): MapState {
   const maxRow = map.nodes.reduce((m, n) => Math.max(m, n.row), 0);
   const totalRows = map.totalRows ?? maxRow + 1;
-  const area = getAreaConfig(map.act ?? 1);
+  const resolvedBiomeId = resolveBiomeId(
+    map.biomeId ?? map.areaId ?? map.areaName,
+    map.act ?? 1
+  );
+  const area = getAreaConfig(map.act ?? 1, resolvedBiomeId);
 
-  let changed = map.totalRows === undefined || !map.decorations;
+  let changed =
+    map.totalRows === undefined ||
+    !map.decorations ||
+    map.biomeId !== resolvedBiomeId;
 
   const normalizedNodes: MapNode[] = map.nodes.map((node) => {
     const inferredDiff = inferNodeDifficulty(node);
@@ -366,6 +417,17 @@ export function normalizeMapState(map: MapState): MapState {
     };
   });
 
+  const missingEncounters = normalizedNodes.some(
+    (n) =>
+      (n.type === 'combat' || n.type === 'elite' || n.type === 'boss') &&
+      (!Array.isArray(n.encounterEnemyIds) || n.encounterEnemyIds.length === 0)
+  );
+  if (missingEncounters) {
+    const encRng = createRng(((map.seed ?? 1) ^ 0x4b1d5e) >>> 0);
+    assignBiomeNodeEncounters(normalizedNodes, resolvedBiomeId, encRng);
+    changed = true;
+  }
+
   const decorations =
     map.decorations && map.decorations.length > 0
       ? map.decorations
@@ -375,6 +437,7 @@ export function normalizeMapState(map: MapState): MapState {
 
   return {
     ...map,
+    biomeId: resolvedBiomeId,
     totalRows,
     nodes: normalizedNodes,
     decorations,
@@ -382,16 +445,32 @@ export function normalizeMapState(map: MapState): MapState {
 }
 
 /**
- * Generates a complete, valid 13-row branching Area Map (rows 0..12)
- * with 3..5 parallel paths across exploration rows, zero-crossing edges,
- * difficulty tiers (easy/hard/elite/boss), strategic lanes, and free-space 3D decorations.
+ * Generates a complete, valid 13-row branching Area Map (rows 0..12) for `(actNumber, biomeId)`:
+ * - Every common combat node rolls a 2-3 enemy composition from `biomeId`'s encounter pool
+ * - Every Elite node rolls one of the 2 mini-bosses of `biomeId` (+ its escort)
+ * - The final Boss node ALWAYS uses the fixed final boss of `biomeId`
+ *
+ * Accepts either `(actNumber, biomeId, seedInput?)` OR legacy `(act, seedInput?, biomeIdInput?)`.
  */
 export function generateAreaMap(
   act: number,
-  seedInput?: number
+  biomeOrSeed?: BiomeId | number,
+  seedOrBiome?: number | BiomeId
 ): MapState {
   const safeAct = Math.max(1, Math.floor(act));
-  const area = getAreaConfig(safeAct);
+  let biomeIdInput: BiomeId | undefined;
+  let seedInput: number | undefined;
+
+  if (typeof biomeOrSeed === 'string') {
+    biomeIdInput = biomeOrSeed;
+    seedInput = typeof seedOrBiome === 'number' ? seedOrBiome : undefined;
+  } else {
+    seedInput = biomeOrSeed;
+    biomeIdInput = typeof seedOrBiome === 'string' ? seedOrBiome : undefined;
+  }
+
+  const resolvedBiomeId = biomeIdInput ?? resolveBiomeId(undefined, safeAct);
+  const area = getAreaConfig(safeAct, resolvedBiomeId);
   const seed =
     seedInput !== undefined
       ? seedInput >>> 0
@@ -567,7 +646,7 @@ export function generateAreaMap(
   ensureMinimum('event', 3, 2, 10);
   ensureMinimum('elite', 2, 4, 10);
 
-  // 7. Assign explicit combat difficulty tier & human-readable labels
+  // 7. Assign explicit combat difficulty tier, biome encounters & human-readable labels
   for (const node of allNodes) {
     node.difficulty = inferNodeDifficulty({
       type: node.type,
@@ -575,6 +654,7 @@ export function generateAreaMap(
     });
     node.label = labelForNode(node, area.boss.name);
   }
+  assignBiomeNodeEncounters(allNodes, resolvedBiomeId, rng);
 
   // 8. Generate deterministic free-space 3D decorations (mini trees & mountains)
   const decorations = generateMapDecorations(allNodes, MAP_TOTAL_ROWS, seed);
@@ -585,6 +665,7 @@ export function generateAreaMap(
     seed,
     areaId: area.id,
     areaName: area.name,
+    biomeId: area.biomeId,
     totalRows: MAP_TOTAL_ROWS,
     nodes: allNodes,
     decorations,
@@ -592,6 +673,14 @@ export function generateAreaMap(
     visitedNodeIds: [startId],
     completedNodeIds: [startId],
   };
+}
+
+export function generateBiomeMap(
+  actNumber: 1 | 2 | 3,
+  biomeId: BiomeId,
+  seedInput?: number
+): MapState {
+  return generateAreaMap(actNumber, biomeId, seedInput);
 }
 
 export function getReachableNodeIds(map: MapState | null): string[] {

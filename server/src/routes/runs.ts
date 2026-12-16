@@ -19,6 +19,7 @@ import { requireAuth } from '../middleware/requireAuth.js';
 import { getPlayerUnlockedClasses } from '../utils/auth.js';
 import { getClassIdFromName } from '../../../shared/data/classes.js';
 import { getAreaConfig } from '../../../shared/data/areas.js';
+import { resolveBiomeId } from '../../../shared/data/biomes.js';
 import {
   MAP_TOTAL_ROWS,
   generateAreaMap,
@@ -46,6 +47,10 @@ function toPlayerDTO(row: PlayerRow): PlayerDTO {
 }
 
 function toRunDTO(row: RunRow, username?: string): RunDTO {
+  const currentBiome = resolveBiomeId(
+    row.currentBiome || row.mapStateJson?.biomeId || row.biome,
+    row.currentAct ?? 1
+  );
   return {
     id: row.id,
     playerId: row.playerId,
@@ -53,6 +58,9 @@ function toRunDTO(row: RunRow, username?: string): RunDTO {
     className: row.className,
     currentAct: row.currentAct ?? 1,
     biome: row.biome,
+    currentBiome,
+    campaignRoute: row.campaignRoute ?? null,
+    victoryBossId: row.victoryBossId ?? null,
     currentStage: row.currentStage,
     maxStages: row.maxStages,
     status: row.status,
@@ -284,6 +292,9 @@ const mapNodeSchema = z.object({
   difficulty: z.enum(['easy', 'hard', 'elite', 'boss']).optional(),
   connections: z.array(z.string()),
   label: z.string().optional(),
+  encounterEnemyIds: z.array(z.string()).optional(),
+  miniBossId: z.string().optional(),
+  bossId: z.string().optional(),
 });
 
 const mapStateSchema = z.object({
@@ -291,6 +302,9 @@ const mapStateSchema = z.object({
   seed: z.number().int(),
   areaId: z.string(),
   areaName: z.string(),
+  biomeId: z
+    .enum(['floresta', 'cavernas', 'deserto', 'abismo', 'vulcao'])
+    .optional(),
   totalRows: z.number().int().min(1).max(30).optional(),
   nodes: z.array(mapNodeSchema),
   decorations: z.array(mapDecorationSchema).optional(),
@@ -330,6 +344,14 @@ const relicSchema = z.object({
 const updateRunSchema = z.object({
   currentAct: z.number().int().min(1).optional(),
   biome: z.string().trim().min(1).max(64).optional(),
+  currentBiome: z
+    .enum(['floresta', 'cavernas', 'deserto', 'abismo', 'vulcao'])
+    .optional(),
+  campaignRoute: z
+    .enum(['cavernas_abismo', 'deserto_vulcao'])
+    .nullable()
+    .optional(),
+  victoryBossId: z.string().trim().min(1).max(64).nullable().optional(),
   currentStage: z.number().int().min(1).optional(),
   maxStages: z.number().int().min(1).optional(),
   status: z.enum(['active', 'victory', 'defeat']).optional(),
@@ -432,8 +454,8 @@ router.post('/', requireAuth, async (req, res, next) => {
       .set({ status: 'defeat', updatedAt: new Date() })
       .where(and(eq(runs.playerId, player.id), eq(runs.status, 'active')));
 
-    const area1 = getAreaConfig(1);
-    const initialMap = generateAreaMap(1);
+    const area1 = getAreaConfig(1, 'floresta');
+    const initialMap = generateAreaMap(1, 'floresta');
 
     const [createdRun] = await db
       .insert(runs)
@@ -442,6 +464,9 @@ router.post('/', requireAuth, async (req, res, next) => {
         className: partyLabel,
         currentAct: 1,
         biome: biome ?? area1.name,
+        currentBiome: 'floresta',
+        campaignRoute: null,
+        victoryBossId: null,
         currentStage: 1,
         maxStages: MAP_TOTAL_ROWS,
         status: 'active',
@@ -612,6 +637,15 @@ router.patch('/:id', requireAuth, async (req, res, next) => {
 
     if (data.currentAct !== undefined) updatePayload.currentAct = data.currentAct;
     if (data.biome !== undefined) updatePayload.biome = data.biome;
+    if (data.currentBiome !== undefined) {
+      updatePayload.currentBiome = data.currentBiome;
+    }
+    if (data.campaignRoute !== undefined) {
+      updatePayload.campaignRoute = data.campaignRoute;
+    }
+    if (data.victoryBossId !== undefined) {
+      updatePayload.victoryBossId = data.victoryBossId;
+    }
     if (data.currentStage !== undefined) updatePayload.currentStage = data.currentStage;
     if (data.maxStages !== undefined) updatePayload.maxStages = data.maxStages;
     if (data.status !== undefined) updatePayload.status = data.status;

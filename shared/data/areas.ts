@@ -1,6 +1,16 @@
-import type { RelicDTO } from '../types/index.js';
+import type { BiomeId, RelicDTO } from '../types/index.js';
+import {
+  BIOMES,
+  getBiomeConfig,
+  resolveBiomeId,
+} from './biomes.js';
+import {
+  getBiomeBoss,
+  resolveRenderableEnemyModelPath,
+} from './enemies.js';
 
 export interface AreaBossConfig {
+  id: string;
   name: string;
   title: string;
   modelPath: string;
@@ -20,13 +30,17 @@ export interface AreaBossConfig {
 export interface AreaThemeConfig {
   act: number;
   id: string;
+  biomeId: BiomeId;
   name: string;
   subtitle: string;
+  tacticalHint: string;
   statMultiplier: number;
   // Visual palette for Map UI & 3D Arena atmosphere
   accentColor: string;
   secondaryColor: string;
   fogColor: string;
+  groundColor: string;
+  particleType: string;
   ambientLightColor: string;
   directionalLightColor: string;
   sparklePrimary: string;
@@ -37,131 +51,107 @@ export interface AreaThemeConfig {
   isInfiniteMode: boolean;
 }
 
+function buildAreaFromBiome(biomeId: BiomeId): AreaThemeConfig {
+  const biome = BIOMES[biomeId];
+  const bossDef = getBiomeBoss(biomeId);
+  const statMultiplier = biome.act === 1 ? 1.0 : biome.act === 2 ? 1.35 : 1.75;
+
+  return {
+    act: biome.act,
+    id: biome.id,
+    biomeId: biome.id,
+    name: biome.name,
+    subtitle: biome.subtitle,
+    tacticalHint: biome.tacticalHint,
+    statMultiplier,
+    accentColor: biome.accentColor,
+    secondaryColor: biome.secondaryColor,
+    fogColor: biome.fogColor,
+    groundColor: biome.groundColor,
+    particleType: biome.particleType,
+    ambientLightColor: biome.ambientColor,
+    directionalLightColor: biome.directionalLightColor,
+    sparklePrimary: biome.accentColor,
+    sparkleSecondary: biome.secondaryColor,
+    mapBgGradient: biome.mapBgGradient,
+    mapBorderClass: biome.mapBorderClass,
+    boss: {
+      id: bossDef.id,
+      name: bossDef.name,
+      title: bossDef.title,
+      modelPath: resolveRenderableEnemyModelPath(
+        bossDef.modelFile,
+        bossDef.fallbackModel
+      ),
+      scale: bossDef.scale,
+      tintColor: bossDef.tintColor,
+      maxHp: bossDef.maxHp,
+      atk: bossDef.atk,
+      mag: bossDef.mag,
+      def: bossDef.def,
+      res: bossDef.res,
+      spd: bossDef.spd,
+      xpReward: bossDef.baseXp,
+      goldReward: bossDef.goldReward,
+      chargeAttackName:
+        bossDef.skills.find((s) => s.telegraphed)?.name ??
+        bossDef.skills[0]?.name ??
+        'Fúria Ancestral',
+    },
+    isInfiniteMode: false,
+  };
+}
+
 export const BASE_AREAS: AreaThemeConfig[] = [
-  {
-    act: 1,
-    id: 'floresta_sombria',
-    name: 'Floresta Sombria',
-    subtitle: 'Clareiras ancestrais envoltas em névoa esmeralda',
-    statMultiplier: 1.0,
-    accentColor: '#34d399',
-    secondaryColor: '#d9f99d',
-    fogColor: '#0d1e1b',
-    ambientLightColor: '#93c5fd',
-    directionalLightColor: '#fff1d0',
-    sparklePrimary: '#6ee7b7',
-    sparkleSecondary: '#fcd34d',
-    mapBgGradient: 'from-emerald-950/95 via-slate-950/95 to-stone-950/95',
-    mapBorderClass: 'border-emerald-400/30',
-    boss: {
-      name: 'Guardião Ancião',
-      title: 'Chefe da Floresta (Ato 1)',
-      modelPath: '/models/boss_guardiao.glb',
-      scale: 1.0,
-      maxHp: 450,
-      atk: 44,
-      mag: 46,
-      def: 24,
-      res: 24,
-      spd: 12,
-      xpReward: 140,
-      goldReward: 160,
-      chargeAttackName: 'Fúria da Floresta',
-    },
-    isInfiniteMode: false,
-  },
-  {
-    act: 2,
-    id: 'pantano_cinzas',
-    name: 'Pântano das Cinzas',
-    subtitle: 'Águas turvas, esporos arcanos e espectros famintos',
-    statMultiplier: 1.35,
-    accentColor: '#2dd4bf',
-    secondaryColor: '#c084fc',
-    fogColor: '#150f24',
-    ambientLightColor: '#a855f7',
-    directionalLightColor: '#99f6e4',
-    sparklePrimary: '#c084fc',
-    sparkleSecondary: '#2dd4bf',
-    mapBgGradient: 'from-purple-950/95 via-slate-950/95 to-teal-950/95',
-    mapBorderClass: 'border-purple-400/35',
-    boss: {
-      name: 'Espectro do Pântano',
-      title: 'Chefe do Pântano (Ato 2)',
-      modelPath: '/models/boss_guardiao.glb',
-      scale: 1.1,
-      tintColor: '#a855f7',
-      maxHp: 620,
-      atk: 56,
-      mag: 62,
-      def: 30,
-      res: 34,
-      spd: 14,
-      xpReward: 210,
-      goldReward: 230,
-      chargeAttackName: 'Maré Venenosa',
-    },
-    isInfiniteMode: false,
-  },
-  {
-    act: 3,
-    id: 'cidadela_sombria',
-    name: 'Cidadela Sombria',
-    subtitle: 'Fortaleza de obsidiana regida por runas carmesim',
-    statMultiplier: 1.75,
-    accentColor: '#f43f5e',
-    secondaryColor: '#fbbf24',
-    fogColor: '#1b0b12',
-    ambientLightColor: '#fda4af',
-    directionalLightColor: '#fde68a',
-    sparklePrimary: '#fb7185',
-    sparkleSecondary: '#fbbf24',
-    mapBgGradient: 'from-rose-950/95 via-zinc-950/95 to-stone-950/95',
-    mapBorderClass: 'border-rose-400/35',
-    boss: {
-      name: 'Lorde Rúnico',
-      title: 'Chefe da Cidadela (Ato 3)',
-      modelPath: '/models/boss_guardiao.glb',
-      scale: 1.18,
-      tintColor: '#ef4444',
-      maxHp: 820,
-      atk: 72,
-      mag: 76,
-      def: 38,
-      res: 38,
-      spd: 15,
-      xpReward: 300,
-      goldReward: 320,
-      chargeAttackName: 'Cataclismo Carmesim',
-    },
-    isInfiniteMode: false,
-  },
+  buildAreaFromBiome('floresta'),
+  buildAreaFromBiome('cavernas'),
+  buildAreaFromBiome('abismo'),
 ];
 
+export const AREAS_BY_BIOME: Record<BiomeId, AreaThemeConfig> = {
+  floresta: buildAreaFromBiome('floresta'),
+  cavernas: buildAreaFromBiome('cavernas'),
+  deserto: buildAreaFromBiome('deserto'),
+  abismo: buildAreaFromBiome('abismo'),
+  vulcao: buildAreaFromBiome('vulcao'),
+};
+
 /**
- * Returns the full Area configuration for any Act >= 1.
- * Acts 4+ automatically enter Infinite Mode ("Terras Profundas - Ato X")
- * scaling base enemy multiplier by +0.35x per area!
+ * Returns the full Area configuration for any Act & optional BiomeId/name.
+ * Acts 1..3 map cleanly onto the 5-biome campaign tree.
+ * Acts 4+ remain supported as Infinite Mode fallback for legacy runs.
  */
-export function getAreaConfig(act: number): AreaThemeConfig {
+export function getAreaConfig(
+  act: number,
+  biomeOrAreaId?: string | null
+): AreaThemeConfig {
   const safeAct = Math.max(1, Math.floor(act));
-  if (safeAct <= BASE_AREAS.length) {
-    return BASE_AREAS[safeAct - 1];
+  if (safeAct <= 3) {
+    const resolvedBiome = resolveBiomeId(biomeOrAreaId, safeAct);
+    // Keep act consistent when caller only passes act without explicit biome
+    const biomeCfg = getBiomeConfig(resolvedBiome, safeAct);
+    return AREAS_BY_BIOME[biomeCfg.id];
   }
 
   const extraActs = safeAct - 3;
   const mult = +(1.75 + extraActs * 0.35).toFixed(2);
   const bossScaleMult = mult / 1.75;
+  const fallbackBiome = resolveBiomeId(biomeOrAreaId, 3);
+  const baseBoss = getBiomeBoss(fallbackBiome);
 
   return {
     act: safeAct,
     id: `terras_profundas_${safeAct}`,
+    biomeId: fallbackBiome,
     name: `Terras Profundas - Ato ${safeAct}`,
     subtitle: `Abismo infinito de poder crescente (${mult}x)`,
+    tacticalHint: 'Modo infinito com inimigos amplificados.',
     statMultiplier: mult,
     accentColor: '#f59e0b',
     secondaryColor: '#a855f7',
     fogColor: '#120a1f',
+    groundColor: '#1d1033',
+    particleType: 'void_wisps',
     ambientLightColor: '#c084fc',
     directionalLightColor: '#fcd34d',
     sparklePrimary: '#f59e0b',
@@ -169,19 +159,23 @@ export function getAreaConfig(act: number): AreaThemeConfig {
     mapBgGradient: 'from-indigo-950/95 via-slate-950/95 to-amber-950/90',
     mapBorderClass: 'border-amber-400/40',
     boss: {
+      id: baseBoss.id,
       name: `Soberano do Abismo (Ato ${safeAct})`,
       title: `Chefe Infinito • Ato ${safeAct}`,
-      modelPath: '/models/boss_guardiao.glb',
+      modelPath: resolveRenderableEnemyModelPath(
+        baseBoss.modelFile,
+        baseBoss.fallbackModel
+      ),
       scale: Math.min(1.35, 1.18 + extraActs * 0.04),
       tintColor: '#f59e0b',
-      maxHp: Math.round(820 * bossScaleMult),
-      atk: Math.round(72 * bossScaleMult),
-      mag: Math.round(76 * bossScaleMult),
-      def: Math.round(38 * Math.pow(bossScaleMult, 0.75)),
-      res: Math.round(38 * Math.pow(bossScaleMult, 0.75)),
-      spd: 15 + Math.min(6, extraActs),
-      xpReward: Math.round(300 * bossScaleMult),
-      goldReward: Math.round(320 * bossScaleMult),
+      maxHp: Math.round(baseBoss.maxHp * bossScaleMult),
+      atk: Math.round(baseBoss.atk * bossScaleMult),
+      mag: Math.round(baseBoss.mag * bossScaleMult),
+      def: Math.round(baseBoss.def * Math.pow(bossScaleMult, 0.75)),
+      res: Math.round(baseBoss.res * Math.pow(bossScaleMult, 0.75)),
+      spd: baseBoss.spd + Math.min(6, extraActs),
+      xpReward: Math.round(baseBoss.baseXp * bossScaleMult),
+      goldReward: Math.round(baseBoss.goldReward * bossScaleMult),
       chargeAttackName: 'Juízo das Profundezas',
     },
     isInfiniteMode: true,

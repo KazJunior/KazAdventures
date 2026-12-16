@@ -52,7 +52,10 @@ export function ShopModal() {
 
   if (!run || !shopStock) return null;
 
-  const area = getAreaConfig(run.currentAct ?? 1);
+  const area = getAreaConfig(
+    run.currentAct ?? 1,
+    run.mapStateJson?.biomeId ?? run.mapStateJson?.areaId ?? run.biome
+  );
   const displayGold = isMultiplayer ? (myMember?.gold ?? 0) : run.gold;
   const displayInventory = isMultiplayer
     ? (myMember?.inventoryJson ?? [])

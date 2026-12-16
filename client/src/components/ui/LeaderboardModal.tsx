@@ -20,7 +20,7 @@ export function LeaderboardModal() {
                 Salão dos Heróis
               </h2>
               <p className="text-xs text-slate-400">
-                Ordenado por vitória, estágio alcançado e menor número de turnos
+                Ordenado por vitória da campanha, ato/estágio alcançado e menor número de turnos
               </p>
             </div>
           </div>
@@ -50,8 +50,9 @@ export function LeaderboardModal() {
                   <th className="py-2.5 px-3">#</th>
                   <th className="py-2.5 px-3">Jogador</th>
                   <th className="py-2.5 px-3">Classe</th>
-                  <th className="py-2.5 px-3">Resultado</th>
-                  <th className="py-2.5 px-3">Estágio</th>
+                  <th className="py-2.5 px-3">Resultado / Rota</th>
+                  <th className="py-2.5 px-3">Ato / Estágio</th>
+                  <th className="py-2.5 px-3">Pontos</th>
                   <th className="py-2.5 px-3">Turnos</th>
                   <th className="py-2.5 px-3">Ouro</th>
                 </tr>
@@ -72,18 +73,34 @@ export function LeaderboardModal() {
                       {entry.className}
                     </td>
                     <td className="py-3 px-3">
-                      {entry.status === 'victory' ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
-                          <Crown className="h-3 w-3" /> Vitória
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 border border-rose-500/40 px-2.5 py-0.5 text-xs font-semibold text-rose-300">
-                          <Skull className="h-3 w-3" /> Derrota
-                        </span>
-                      )}
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {entry.status === 'victory' ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
+                            <Crown className="h-3 w-3" /> Vitória
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 border border-rose-500/40 px-2.5 py-0.5 text-xs font-semibold text-rose-300">
+                            <Skull className="h-3 w-3" /> Derrota
+                          </span>
+                        )}
+                        {entry.routeBadge && (
+                          <span
+                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold ${
+                              entry.campaignRoute === 'cavernas_abismo'
+                                ? 'border-fuchsia-400/45 bg-fuchsia-500/15 text-fuchsia-200'
+                                : 'border-orange-400/45 bg-orange-500/15 text-orange-200'
+                            }`}
+                          >
+                            {entry.routeBadge}
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="py-3 px-3 font-mono text-amber-200">
-                      {entry.currentStage}/{entry.maxStages}
+                      Ato {entry.currentAct ?? 1} • {entry.currentStage}/{entry.maxStages}
+                    </td>
+                    <td className="py-3 px-3 font-mono font-bold text-amber-300">
+                      {entry.score ?? 0}
                     </td>
                     <td className="py-3 px-3 font-mono text-sky-300">
                       {entry.turnsTaken}

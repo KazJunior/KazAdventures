@@ -34,6 +34,7 @@ import {
   type RunDTO,
 } from '../../../shared/types/index.js';
 import { normalizeMapState } from '../../../shared/utils/mapGenerator.js';
+import { resolveBiomeId } from '../../../shared/data/biomes.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -99,6 +100,12 @@ function toRunDTO(row: RunRow): RunDTO {
     className: row.className,
     currentAct: row.currentAct ?? 1,
     biome: row.biome,
+    currentBiome: resolveBiomeId(
+      row.currentBiome || row.mapStateJson?.biomeId || row.biome,
+      row.currentAct ?? 1
+    ),
+    campaignRoute: row.campaignRoute ?? null,
+    victoryBossId: row.victoryBossId ?? null,
     currentStage: row.currentStage,
     maxStages: row.maxStages,
     status: row.status,

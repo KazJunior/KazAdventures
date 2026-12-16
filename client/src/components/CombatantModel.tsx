@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { Component, Suspense, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { useFrame, type ThreeEvent } from '@react-three/fiber';
 import { Html, Sparkles, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
+import { ENEMIES_CATALOG } from '@shared/data/enemies';
 import { findEvolutionById } from '@shared/data/evolutions';
 import {
   AlertTriangle,
@@ -298,6 +299,61 @@ export function StatusBadge({ status }: { status: ActiveStatusEffect }) {
           +CRIT {status.turns}
         </span>
       );
+    case 'enraizado':
+      return (
+        <span
+          title={`Enraizado (${status.turns}t): -25% SPD`}
+          className="inline-flex items-center gap-0.5 rounded bg-emerald-950/95 border border-lime-400/85 px-1 py-0.5 text-[9px] font-bold text-lime-200"
+        >
+          Raiz {status.turns}
+        </span>
+      );
+    case 'atordoado':
+      return (
+        <span
+          title={`Atordoado (${status.turns}t): perde o próximo turno`}
+          className="inline-flex items-center gap-0.5 rounded bg-yellow-950/95 border border-yellow-300/90 px-1 py-0.5 text-[9px] font-bold text-yellow-100"
+        >
+          <Zap className="h-2.5 w-2.5 text-yellow-300" />
+          Stun
+        </span>
+      );
+    case 'vulneravel':
+      return (
+        <span
+          title={`Vulnerável (${status.turns}t): +25% dano sofrido`}
+          className="inline-flex items-center gap-0.5 rounded bg-rose-950/95 border border-rose-400/90 px-1 py-0.5 text-[9px] font-bold text-rose-200"
+        >
+          +25% {status.turns}
+        </span>
+      );
+    case 'subterraneo':
+      return (
+        <span
+          title="Subterrâneo: inatingível até emergir no próximo turno"
+          className="inline-flex items-center gap-0.5 rounded bg-stone-900/95 border border-stone-400/85 px-1 py-0.5 text-[9px] font-bold text-stone-200"
+        >
+          Solo
+        </span>
+      );
+    case 'enigma_sol':
+      return (
+        <span
+          title="Enigma do Sol: gastar Mana dispara contra-ataque 1.0x MAG da Esfinge!"
+          className="inline-flex items-center gap-0.5 rounded bg-amber-950/95 border border-amber-300/90 px-1 py-0.5 text-[9px] font-bold text-amber-100 animate-pulse"
+        >
+          ☀ Enigma
+        </span>
+      );
+    case 'miragem':
+      return (
+        <span
+          title={`Miragem (${status.turns}t): +25% esquiva`}
+          className="inline-flex items-center gap-0.5 rounded bg-amber-950/95 border border-yellow-300/80 px-1 py-0.5 text-[9px] font-bold text-yellow-200"
+        >
+          Mir {status.turns}
+        </span>
+      );
   }
 }
 
@@ -339,7 +395,58 @@ function easeInOutQuad(t: number) {
   return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
 }
 
-export function CombatantModel({
+class ModelFallbackBoundary extends Component<
+  { fallback: ReactNode; resetKey: string; children: ReactNode },
+  { hasError: boolean }
+> {
+  constructor(props: { fallback: ReactNode; resetKey: string; children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  componentDidUpdate(prevProps: { resetKey: string }) {
+    if (prevProps.resetKey !== this.props.resetKey && this.state.hasError) {
+      this.setState({ hasError: false });
+    }
+  }
+
+  componentDidCatch() {
+    // Gracefully fall back to fallbackModel + tintColor without crashing the 3D scene
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return this.props.fallback;
+    }
+    return this.props.children;
+  }
+}
+
+function resolveSafeFallbackModelPath(combatant: BattleCombatant): string {
+  if (combatant.team === 'ally') {
+    return '/models/hero_cavaleiro.glb';
+  }
+  const enemyDef = combatant.enemyId
+    ? ENEMIES_CATALOG[combatant.enemyId]
+    : undefined;
+  if (enemyDef?.fallbackModel) {
+    return enemyDef.fallbackModel;
+  }
+  return combatant.isBoss
+    ? '/models/boss_guardiao.glb'
+    : '/models/enemy_pedrinha.glb';
+}
+
+interface CombatantModelInnerProps extends CombatantModelProps {
+  resolvedModelPath: string;
+  isFallbackModel?: boolean;
+}
+
+function CombatantModelInner({
   combatant,
   isActiveTurn,
   isSelected,
@@ -349,8 +456,10 @@ export function CombatantModel({
   hideFloatingBar = false,
   onSelect,
   onHoverChange,
-}: CombatantModelProps) {
-  const { scene } = useGLTF(combatant.modelPath);
+  resolvedModelPath,
+  isFallbackModel = false,
+}: CombatantModelInnerProps) {
+  const { scene } = useGLTF(resolvedModelPath);
   const rootRef = useRef<THREE.Group>(null);
   const modelWrapRef = useRef<THREE.Group>(null);
   const ringRef = useRef<THREE.Mesh>(null);
@@ -385,10 +494,13 @@ export function CombatantModel({
     return (hash / 1000) * Math.PI * 2;
   }, [combatant.id]);
 
-  // Deep-clone GLB scene + clone materials per instance (isolated hit-flash & death fade)
+  // Deep-clone GLB scene + clone materials per instance (isolated hit-flash, biome enemy tint & death fade)
   const { clonedScene, matRecords } = useMemo(() => {
     const clone = scene.clone(true);
     const records: ClonedMatRecord[] = [];
+    const tintThreeColor = combatant.tintColor
+      ? new THREE.Color(combatant.tintColor)
+      : null;
     clone.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
         const mesh = child as THREE.Mesh;
@@ -399,6 +511,13 @@ export function CombatantModel({
           const copy = m.clone();
           if ((copy as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
             const std = copy as THREE.MeshStandardMaterial;
+            if (tintThreeColor) {
+              std.color.lerp(tintThreeColor, isFallbackModel ? 0.56 : 0.42);
+              if (isFallbackModel) {
+                std.emissive.lerp(tintThreeColor, 0.28);
+                std.emissiveIntensity = Math.max(std.emissiveIntensity, 0.24);
+              }
+            }
             const isAccentOrWeapon =
               ACCENT_WEAPON_REGEX.test(mesh.name || '') ||
               ACCENT_WEAPON_REGEX.test(std.name || '') ||
@@ -427,7 +546,7 @@ export function CombatantModel({
       records[records.length - 1].isAccentOrWeapon = true;
     }
     return { clonedScene: clone, matRecords: records };
-  }, [scene]);
+  }, [scene, combatant.tintColor, isFallbackModel]);
 
   useEffect(() => {
     return () => {
@@ -481,8 +600,16 @@ export function CombatantModel({
     deathProgressRef.current = 0;
 
     // 2. Compute choreographed motion pose OR idle breathing/floating
+    const isSubterranean = combatant.statuses.some((s) => s.type === 'subterraneo');
+    const isAirborne = combatant.statuses.some((s) => s.type === 'no_ar');
     let posX = 0;
-    let posY = combatant.floating ? Math.sin(t * 2.8) * 0.12 : 0;
+    let posY = isSubterranean
+      ? -0.55
+      : isAirborne
+      ? 1.55 + Math.sin(t * 3.4) * 0.14
+      : combatant.floating
+      ? Math.sin(t * 2.8) * 0.12
+      : 0;
     let posZ = 0;
     let rotY = 0;
     let rotZ = combatant.floating ? Math.sin(t * 1.8) * 0.04 : 0;
@@ -896,10 +1023,18 @@ export function CombatantModel({
           style={{ pointerEvents: 'none' }}
         >
           <div className="pointer-events-none select-none flex flex-col items-center gap-0.5">
-            {combatant.isCharging && combatant.chargingWarning && (
-              <div className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-rose-950/95 px-2 py-0.5 text-[9px] font-black text-amber-200 shadow-lg animate-pulse whitespace-nowrap">
-                <AlertTriangle className="h-2.5 w-2.5 text-amber-300" />
-                {combatant.chargingWarning}
+            {(combatant.telegraphedAttack || (combatant.isCharging && combatant.chargingWarning)) && (
+              <div className="flex flex-col items-center gap-0.5">
+                <div className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-rose-950/95 px-2 py-0.5 text-[9px] font-black text-amber-200 shadow-lg animate-pulse whitespace-nowrap">
+                  <AlertTriangle className="h-2.5 w-2.5 text-amber-300" />
+                  {combatant.telegraphedAttack?.skillName ?? combatant.chargingWarning}
+                </div>
+                {combatant.telegraphedAttack?.interruptDamageThreshold && (
+                  <div className="w-[120px] rounded-full border border-amber-300/70 bg-slate-950/95 px-1.5 py-0.5 text-center font-mono text-[8px] font-bold text-amber-200">
+                    Contenção: {combatant.telegraphedAttack.accumulatedDamage}/
+                    {combatant.telegraphedAttack.interruptDamageThreshold}
+                  </div>
+                )}
               </div>
             )}
 
@@ -995,6 +1130,32 @@ export function CombatantModel({
         </Html>
       )}
     </group>
+  );
+}
+
+export function CombatantModel(props: CombatantModelProps) {
+  const safeFallback = resolveSafeFallbackModelPath(props.combatant);
+  const primaryPath = props.combatant.modelPath || safeFallback;
+  const fallbackNode = (
+    <Suspense fallback={null}>
+      <CombatantModelInner
+        {...props}
+        resolvedModelPath={safeFallback}
+        isFallbackModel={true}
+      />
+    </Suspense>
+  );
+
+  return (
+    <ModelFallbackBoundary resetKey={primaryPath} fallback={fallbackNode}>
+      <Suspense fallback={null}>
+        <CombatantModelInner
+          {...props}
+          resolvedModelPath={primaryPath}
+          isFallbackModel={primaryPath === safeFallback && Boolean(props.combatant.tintColor)}
+        />
+      </Suspense>
+    </ModelFallbackBoundary>
   );
 }
 

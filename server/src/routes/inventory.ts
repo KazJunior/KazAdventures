@@ -11,7 +11,7 @@ import {
   type RunRow,
 } from '../db/schema.js';
 import { requireAuth } from '../middleware/requireAuth.js';
-import { notifyRoomUpdate } from '../lib/pusher.js';
+import { buildRoomPusherPayload, notifyRoomUpdate } from '../lib/pusher.js';
 import { getDiscoveredRecipesForPlayer } from '../utils/auth.js';
 import {
   normalizeClassName,
@@ -36,6 +36,7 @@ import {
   type RunDTO,
 } from '../../../shared/types/index.js';
 import { normalizeMapState } from '../../../shared/utils/mapGenerator.js';
+import { resolveBiomeId } from '../../../shared/data/biomes.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -106,6 +107,12 @@ function toRunDTO(row: RunRow): RunDTO {
     className: row.className,
     currentAct: row.currentAct ?? 1,
     biome: row.biome,
+    currentBiome: resolveBiomeId(
+      row.currentBiome || row.mapStateJson?.biomeId || row.biome,
+      row.currentAct ?? 1
+    ),
+    campaignRoute: row.campaignRoute ?? null,
+    victoryBossId: row.victoryBossId ?? null,
     currentStage: row.currentStage,
     maxStages: row.maxStages,
     status: row.status,
@@ -521,23 +528,26 @@ router.post('/transfer', async (req, res, next) => {
       return;
     }
 
-    const [freshRoom] = await db
-      .select()
-      .from(rooms)
-      .where(eq(rooms.id, room.id))
-      .limit(1);
-    const freshMembers = await db
-      .select()
-      .from(roomMembers)
-      .where(eq(roomMembers.roomId, room.id))
-      .orderBy(asc(roomMembers.joinedAt));
+    const [[freshRoom], freshMembers] = await Promise.all([
+      db.select().from(rooms).where(eq(rooms.id, room.id)).limit(1),
+      db
+        .select()
+        .from(roomMembers)
+        .where(eq(roomMembers.roomId, room.id))
+        .orderBy(asc(roomMembers.joinedAt)),
+    ]);
 
     if (freshRoom) {
-      await notifyRoomUpdate(freshRoom.code, {
-        version: freshRoom.version,
-        reason: 'public_inventory_updated',
-        actorUsername: authUser.username,
-      });
+      await notifyRoomUpdate(
+        freshRoom.code,
+        buildRoomPusherPayload({
+          room: freshRoom,
+          members: freshMembers,
+          reason: 'public_inventory_updated',
+          actorUsername: authUser.username,
+          forceFullSync: true,
+        })
+      );
     }
 
     res.json({
@@ -817,11 +827,16 @@ router.post('/equip', async (req, res, next) => {
         .where(eq(roomMembers.roomId, room.id))
         .orderBy(asc(roomMembers.joinedAt));
 
-      await notifyRoomUpdate(updatedRoom.code, {
-        version: updatedRoom.version,
-        reason: 'hero_equipment_updated',
-        actorUsername: authUser.username,
-      });
+      await notifyRoomUpdate(
+        updatedRoom.code,
+        buildRoomPusherPayload({
+          room: updatedRoom,
+          members: freshMembers,
+          party: (savedRun ?? runRow).statsJson.party,
+          reason: 'hero_equipment_updated',
+          actorUsername: authUser.username,
+        })
+      );
 
       res.json({
         equipped: true,

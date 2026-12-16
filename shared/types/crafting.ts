@@ -23,7 +23,11 @@ export type EquipmentPassiveId =
   | 'lamina_ignora_def'
   | 'botas_escudo_inicial'
   | 'calca_resiste_dot'
-  | 'olho_oraculo_debuff';
+  | 'olho_oraculo_debuff'
+  | 'elmo_geodo_reflete'
+  | 'sandalias_miragem_esquiva'
+  | 'coracao_vazio_ult_cd'
+  | 'presa_ignis_queimadura';
 
 export interface EquipmentStats {
   maxHp?: number;

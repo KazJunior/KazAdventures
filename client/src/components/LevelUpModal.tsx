@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   ArrowUpCircle,
   Check,
@@ -184,8 +185,11 @@ export function LevelUpModal() {
   const mpMembers = useMultiplayerStore((s) => s.members);
   const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
   const mpIsHost = useMultiplayerStore((s) => s.isHost);
-  const toggleReadyCheck = useMultiplayerStore((s) => s.toggleReadyCheck);
-  const manualSync = useMultiplayerStore((s) => s.manualSync);
+  const setReadyCheck = useMultiplayerStore((s) => s.setReadyCheck);
+  const forceAdvanceReadyCheck = useMultiplayerStore(
+    (s) => s.forceAdvanceReadyCheck
+  );
+  const applyRoomUpdate = useMultiplayerStore((s) => s.applyRoomUpdate);
 
   const isCoop = mpMode === 'multiplayer' && Boolean(mpRoomCode);
   const isHeroEditable = (member: BattleCombatant | undefined): boolean => {
@@ -213,44 +217,71 @@ export function LevelUpModal() {
     {}
   );
   const [submitting, setSubmitting] = useState(false);
+  const [forcingReturn, setForcingReturn] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
 
-  // Initialize fresh staging drafts whenever the modal opens
+  // Initialize fresh staging drafts ONLY when modal transitions closed -> open!
+  // Incoming Pusher updates from other players NEVER reset the local player's in-progress drafts!
   useEffect(() => {
-    if (!progressionModalOpen || allies.length === 0) return;
-
-    const initialDrafts: Record<string, HeroProgressionDraft> = {};
-    for (const ally of allies) {
-      initialDrafts[ally.id] = createEmptyDraft();
+    if (!progressionModalOpen) {
+      wasOpenRef.current = false;
+      setLocalError(null);
+      return;
     }
-    setDrafts(initialDrafts);
-    setSubmitting(false);
+    if (allies.length === 0) return;
 
-    const editableAllies = allies.filter((a) =>
-      !isCoop
-        ? true
-        : a.ownerPlayerId
-        ? a.ownerPlayerId === myPlayerId
-        : mpIsHost
-    );
-    const searchPool = editableAllies.length > 0 ? editableAllies : allies;
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      const initialDrafts: Record<string, HeroProgressionDraft> = {};
+      for (const ally of allies) {
+        initialDrafts[ally.id] = createEmptyDraft();
+      }
+      setDrafts(initialDrafts);
+      setSubmitting(false);
+      setForcingReturn(false);
+      setLocalError(null);
 
-    const withClassSkill = searchPool.find(
-      (a) => (a.pendingClassSkillPicks ?? 0) > 0
-    );
-    const withMilestone = searchPool.find(
-      (a) => a.pendingSkillMilestones.length > 0
-    );
-    const withPoints = searchPool.find((a) => a.unspentStatPoints > 0);
-    const activeAlly = searchPool.find((a) => a.id === activeCombatantId);
+      const editableAllies = allies.filter((a) =>
+        !isCoop
+          ? true
+          : a.ownerPlayerId
+          ? a.ownerPlayerId === myPlayerId
+          : mpIsHost
+      );
+      const searchPool = editableAllies.length > 0 ? editableAllies : allies;
 
-    setSelectedHeroId(
-      withClassSkill?.id ??
-        withMilestone?.id ??
-        withPoints?.id ??
-        activeAlly?.id ??
-        searchPool[0].id
-    );
-  }, [progressionModalOpen, allies.length, isCoop, myPlayerId, mpIsHost]);
+      const withClassSkill = searchPool.find(
+        (a) => (a.pendingClassSkillPicks ?? 0) > 0
+      );
+      const withMilestone = searchPool.find(
+        (a) => a.pendingSkillMilestones.length > 0
+      );
+      const withPoints = searchPool.find((a) => a.unspentStatPoints > 0);
+      const activeAlly = searchPool.find((a) => a.id === activeCombatantId);
+
+      setSelectedHeroId(
+        withClassSkill?.id ??
+          withMilestone?.id ??
+          withPoints?.id ??
+          activeAlly?.id ??
+          searchPool[0].id
+      );
+    } else {
+      // Preserve all existing local drafts; only ensure any newly appearing ally has an entry
+      setDrafts((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const ally of allies) {
+          if (!next[ally.id]) {
+            next[ally.id] = createEmptyDraft();
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [progressionModalOpen, allies, activeCombatantId, isCoop, myPlayerId, mpIsHost]);
 
   const hero: BattleCombatant | undefined =
     allies.find((a) => a.id === selectedHeroId) ?? allies[0];
@@ -497,9 +528,19 @@ export function LevelUpModal() {
     });
   };
 
+  const reportModalError = (err: unknown, fallback: string) => {
+    const message = err instanceof Error ? err.message : fallback;
+    setLocalError(message);
+    useBattleStore.setState({ errorMessage: message });
+  };
+
   const submitCoopProgressionDrafts = async (): Promise<boolean> => {
     if (!mpRoomCode) return false;
     let savedAny = false;
+    let lastServerRes: Awaited<
+      ReturnType<typeof api.sendRoomHeroProgression>
+    > | null = null;
+    const savedHeroIds = new Set<string>();
 
     for (let idx = 0; idx < allies.length; idx++) {
       const ally = allies[idx];
@@ -521,41 +562,52 @@ export function LevelUpModal() {
       const heroSlot = typeof ally.slot === 'number' ? ally.slot : idx;
       const firstClassSkill = classSkillsToPick.shift();
       const firstSkill = skillsToPick.shift();
-      await api.sendRoomHeroProgression(mpRoomCode, {
+      lastServerRes = await api.sendRoomHeroProgression(mpRoomCode, {
         heroSlot,
         statDeltas: spent > 0 ? d.statDeltas : undefined,
         classSkillId: firstClassSkill,
         milestoneSkillId: firstSkill,
       });
       savedAny = true;
+      savedHeroIds.add(ally.id);
 
       for (const extraClassSkillId of classSkillsToPick) {
-        await api.sendRoomHeroProgression(mpRoomCode, {
+        lastServerRes = await api.sendRoomHeroProgression(mpRoomCode, {
           heroSlot,
           classSkillId: extraClassSkillId,
         });
       }
 
       for (const extraSkillId of skillsToPick) {
-        await api.sendRoomHeroProgression(mpRoomCode, {
+        lastServerRes = await api.sendRoomHeroProgression(mpRoomCode, {
           heroSlot,
           milestoneSkillId: extraSkillId,
         });
       }
     }
 
-    if (savedAny) {
+    if (savedAny && lastServerRes) {
       sound.playLevelUp();
-      const cleared: Record<string, HeroProgressionDraft> = {};
-      for (const a of allies) cleared[a.id] = createEmptyDraft();
-      setDrafts(cleared);
-      await manualSync();
+      setDrafts((prev) => {
+        const next = { ...prev };
+        for (const id of savedHeroIds) {
+          next[id] = createEmptyDraft();
+        }
+        return next;
+      });
+      // Apply the returned authoritative state directly (ZERO extra GET /sync!)
+      applyRoomUpdate(
+        lastServerRes.room,
+        lastServerRes.members,
+        lastServerRes.run
+      );
     }
     return savedAny;
   };
 
   const handleConfirm = async () => {
     if (!canConfirm) return;
+    setLocalError(null);
     setSubmitting(true);
     try {
       if (isCoop) {
@@ -566,21 +618,61 @@ export function LevelUpModal() {
       } else {
         await commitProgressionChanges(drafts);
       }
+    } catch (err) {
+      reportModalError(err, 'Falha ao salvar a evolução dos heróis.');
     } finally {
       setSubmitting(false);
     }
   };
 
+  // Unified atomic Co-op Ready flow:
+  // 1) If staged stat/skill drafts exist, save them first via hero-progression & await success
+  // 2) Then call POST /api/rooms/:code/ready-check (returning full room state directly)
   const handleCoopReadyForMap = async () => {
-    if (submitting || hasMissingRequiredSkills) return;
+    if (submitting || forcingReturn || hasMissingRequiredSkills) return;
+    setLocalError(null);
     setSubmitting(true);
     try {
-      if (totalStagedChanges > 0) {
+      const hadUnsaved = totalStagedChanges > 0;
+      if (hadUnsaved) {
         await submitCoopProgressionDrafts();
       }
-      await toggleReadyCheck('levelup');
+      const targetReady = hadUnsaved ? true : !amIReadyForMap;
+      const ok = await setReadyCheck('levelup', targetReady);
+      if (!ok) {
+        const mpErr = useMultiplayerStore.getState().errorMessage;
+        reportModalError(
+          new Error(mpErr ?? 'Não foi possível confirmar o status Pronto.'),
+          'Não foi possível confirmar o status Pronto.'
+        );
+      }
+    } catch (err) {
+      reportModalError(
+        err,
+        'Erro ao confirmar pontos e marcar Pronto para o Mapa.'
+      );
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleHostForceReturnToMap = async () => {
+    if (!mpIsHost || forcingReturn || submitting) return;
+    setLocalError(null);
+    setForcingReturn(true);
+    try {
+      const ok = await forceAdvanceReadyCheck('levelup');
+      if (!ok) {
+        const mpErr = useMultiplayerStore.getState().errorMessage;
+        reportModalError(
+          new Error(mpErr ?? 'Falha ao forçar retorno ao Mapa.'),
+          'Falha ao forçar retorno ao Mapa.'
+        );
+      }
+    } catch (err) {
+      reportModalError(err, 'Falha ao forçar retorno ao Mapa.');
+    } finally {
+      setForcingReturn(false);
     }
   };
 
@@ -1245,117 +1337,199 @@ export function LevelUpModal() {
           )}
         </div>
 
-        {/* Footer Confirm Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/10 bg-slate-900/80 px-6 py-4">
-          <div className="text-xs">
-            {heroesMissingClassSkill.length > 0 ? (
-              <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                Escolha a nova habilidade de classe para:{' '}
-                <strong className="text-amber-200">
-                  {heroesMissingClassSkill.map((h) => h.name).join(', ')}
-                </strong>
+        {/* Co-op Live Ready Roster Strip (updates cleanly without touching local stat drafts!) */}
+        {isCoopPostCombatLevelUp && mpMembers.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-slate-950/70 px-6 py-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-slate-400 font-semibold mr-1">
+                Status do Grupo:
               </span>
-            ) : heroesMissingMilestone.length > 0 ? (
-              <span className="inline-flex items-center gap-1.5 font-semibold text-fuchsia-300">
-                <Star className="h-3.5 w-3.5 fill-fuchsia-300 shrink-0" />
-                Selecione a habilidade de marco para:{' '}
-                <strong className="text-amber-200">
-                  {heroesMissingMilestone.map((h) => h.name).join(', ')}
-                </strong>
-              </span>
-            ) : totalStagedChanges > 0 ? (
-              <span className="inline-flex items-center gap-1.5 text-emerald-300 font-semibold">
-                <CheckCircle2 className="h-3.5 w-3.5" />
-                Pronto para salvar evolução no NeonDB!
-              </span>
-            ) : pendingEventAfterLevelUp ? (
-              <span className="text-slate-400">
-                Você pode distribuir pontos agora ou guardar para depois e
-                continuar.
-              </span>
-            ) : (
-              <span className="text-slate-400">
-                Inspeção da party — aloque pontos para habilitar a confirmação.
-              </span>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            {!pendingEventAfterLevelUp && !isCoopPostCombatLevelUp && (
-              <button
-                type="button"
-                onClick={closeProgressionModal}
-                className="rounded-xl border border-white/15 bg-white/5 px-4 py-2.5 text-xs font-bold text-slate-200 hover:bg-white/10 transition"
-              >
-                Fechar
-              </button>
-            )}
-
-            {isCoopPostCombatLevelUp ? (
-              <>
-                {totalStagedChanges > 0 && (
-                  <button
-                    type="button"
-                    disabled={!canConfirm}
-                    onClick={() => void handleConfirm()}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/60 bg-amber-500/20 px-4 py-2.5 text-xs font-bold text-amber-100 hover:bg-amber-500/30 transition disabled:opacity-35"
+              {mpMembers.map((m) => {
+                const isMemberReady = readyPlayerIds.includes(m.playerId);
+                return (
+                  <span
+                    key={m.playerId}
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-semibold ${
+                      isMemberReady
+                        ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                        : 'border-white/15 bg-white/5 text-slate-300'
+                    }`}
                   >
-                    <Check className="h-3.5 w-3.5" />
-                    Salvar Pontos
-                  </button>
-                )}
+                    {isMemberReady ? (
+                      <Check className="h-3 w-3 text-emerald-300" />
+                    ) : (
+                      <Users className="h-3 w-3 text-slate-400" />
+                    )}
+                    @{m.username}
+                  </span>
+                );
+              })}
+            </div>
+            <span className="font-mono text-[11px] font-bold text-amber-300">
+              {readyPlayerIds.length}/{totalCoopPlayers} prontos
+            </span>
+          </div>
+        )}
+
+        {/* Red Error Banner if hero-progression or ready-check fails */}
+        {localError && (
+          <div className="flex items-center justify-between gap-3 border-b border-rose-500/50 bg-rose-950/85 px-6 py-2.5 text-xs font-semibold text-rose-100">
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-rose-300 shrink-0" />
+              {localError}
+            </span>
+            <button
+              type="button"
+              onClick={() => setLocalError(null)}
+              className="rounded p-0.5 text-rose-200 hover:bg-rose-500/25"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Footer Confirm Bar */}
+        <div className="flex flex-col gap-2.5 border-t border-white/10 bg-slate-900/80 px-6 py-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="text-xs">
+              {heroesMissingClassSkill.length > 0 ? (
+                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  Escolha a nova habilidade de classe para:{' '}
+                  <strong className="text-amber-200">
+                    {heroesMissingClassSkill.map((h) => h.name).join(', ')}
+                  </strong>
+                </span>
+              ) : heroesMissingMilestone.length > 0 ? (
+                <span className="inline-flex items-center gap-1.5 font-semibold text-fuchsia-300">
+                  <Star className="h-3.5 w-3.5 fill-fuchsia-300 shrink-0" />
+                  Selecione a habilidade de marco para:{' '}
+                  <strong className="text-amber-200">
+                    {heroesMissingMilestone.map((h) => h.name).join(', ')}
+                  </strong>
+                </span>
+              ) : totalStagedChanges > 0 ? (
+                <span className="inline-flex items-center gap-1.5 text-emerald-300 font-semibold">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  Alterações prontas — clique para salvar e continuar!
+                </span>
+              ) : isCoopPostCombatLevelUp ? (
+                <span className="text-slate-300">
+                  {editableAlliesList.some((a) => a.unspentStatPoints > 0)
+                    ? 'Distribua seus pontos agora ou clique em Pronto para continuar.'
+                    : 'Sem pontos pendentes nos seus heróis — marque Pronto para voltar ao Mapa!'}
+                </span>
+              ) : pendingEventAfterLevelUp ? (
+                <span className="text-slate-400">
+                  Você pode distribuir pontos agora ou guardar para depois e
+                  continuar.
+                </span>
+              ) : (
+                <span className="text-slate-400">
+                  Inspeção da party — aloque pontos para habilitar a confirmação.
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              {!pendingEventAfterLevelUp && !isCoopPostCombatLevelUp && (
                 <button
                   type="button"
-                  disabled={submitting || hasMissingRequiredSkills}
-                  onClick={() => void handleCoopReadyForMap()}
-                  className={`inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-black shadow-lg transition disabled:opacity-35 disabled:cursor-not-allowed ${
-                    amIReadyForMap
-                      ? 'border border-emerald-300/80 bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35'
-                      : 'bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 text-slate-950 shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400'
-                  }`}
+                  onClick={closeProgressionModal}
+                  className="rounded-xl border border-white/15 bg-white/5 px-4 py-2.5 text-xs font-bold text-slate-200 hover:bg-white/10 transition"
+                >
+                  Fechar
+                </button>
+              )}
+
+              {isCoopPostCombatLevelUp ? (
+                <>
+                  {totalStagedChanges > 0 && (
+                    <button
+                      type="button"
+                      disabled={!canConfirm}
+                      onClick={() => void handleConfirm()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/60 bg-amber-500/20 px-4 py-2.5 text-xs font-bold text-amber-100 hover:bg-amber-500/30 transition disabled:opacity-35"
+                    >
+                      <Check className="h-3.5 w-3.5" />
+                      Salvar Pontos
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={submitting || forcingReturn || hasMissingRequiredSkills}
+                    onClick={() => void handleCoopReadyForMap()}
+                    className={`inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-black shadow-lg transition disabled:opacity-35 disabled:cursor-not-allowed ${
+                      amIReadyForMap && totalStagedChanges === 0
+                        ? 'border border-emerald-300/80 bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35'
+                        : 'bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 text-slate-950 shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400'
+                    }`}
+                  >
+                    {submitting ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Confirmando...
+                      </>
+                    ) : (
+                      <>
+                        <Users className="h-4 w-4" />
+                        {totalStagedChanges > 0
+                          ? `Confirmar e Pronto (${readyPlayerIds.length}/${totalCoopPlayers})`
+                          : amIReadyForMap
+                          ? `✓ Pronto (${readyPlayerIds.length}/${totalCoopPlayers})`
+                          : `Pronto para o Mapa (${readyPlayerIds.length}/${totalCoopPlayers})`}
+                      </>
+                    )}
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!canConfirm}
+                  onClick={() => void handleConfirm()}
+                  className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 px-5 py-2.5 text-sm font-black text-slate-950 shadow-lg shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400 transition disabled:opacity-35 disabled:cursor-not-allowed"
                 >
                   {submitting ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      Sincronizando...
+                      Confirmando...
+                    </>
+                  ) : pendingEventAfterLevelUp ? (
+                    <>
+                      Confirmar e Continuar
+                      <ArrowRight className="h-4 w-4" />
                     </>
                   ) : (
                     <>
-                      <Users className="h-4 w-4" />
-                      {amIReadyForMap
-                        ? `Pronto ✓ (${readyPlayerIds.length}/${totalCoopPlayers} jogadores)`
-                        : `Pronto para o Mapa (${readyPlayerIds.length}/${totalCoopPlayers} jogadores)`}
+                      <Check className="h-4 w-4" />
+                      Confirmar Evolução
                     </>
                   )}
                 </button>
-              </>
-            ) : (
+              )}
+            </div>
+          </div>
+
+          {/* Emergency Host-only escape button to prevent any possible softlock */}
+          {isCoopPostCombatLevelUp && mpIsHost && (
+            <div className="flex justify-end pt-1 border-t border-white/5">
               <button
                 type="button"
-                disabled={!canConfirm}
-                onClick={() => void handleConfirm()}
-                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 px-5 py-2.5 text-sm font-black text-slate-950 shadow-lg shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400 transition disabled:opacity-35 disabled:cursor-not-allowed"
+                disabled={forcingReturn || submitting}
+                onClick={() => void handleHostForceReturnToMap()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-rose-950/35 px-3 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-900/45 hover:border-rose-400/60 transition disabled:opacity-40"
               >
-                {submitting ? (
+                {forcingReturn ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Salvando...
-                  </>
-                ) : pendingEventAfterLevelUp ? (
-                  <>
-                    Confirmar e Continuar
-                    <ArrowRight className="h-4 w-4" />
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                    Forçando retorno...
                   </>
                 ) : (
-                  <>
-                    <Check className="h-4 w-4" />
-                    Confirmar Evolução
-                  </>
+                  <>Forçar retorno ao Mapa (Host)</>
                 )}
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </div>
     </div>

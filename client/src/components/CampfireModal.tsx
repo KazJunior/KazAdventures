@@ -69,7 +69,10 @@ export function CampfireModal() {
 
   if (!run) return null;
 
-  const area = getAreaConfig(run.currentAct ?? 1);
+  const area = getAreaConfig(
+    run.currentAct ?? 1,
+    run.mapStateJson?.biomeId ?? run.mapStateJson?.areaId ?? run.biome
+  );
   const storyXpReward = Math.round(35 * area.statMultiplier);
 
   const myCampfireDone = isMultiplayer

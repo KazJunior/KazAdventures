@@ -5,6 +5,7 @@ import type {
   RoomClassUnlockedPayload,
   RoomDTO,
   RoomMemberDTO,
+  RoomPusherUpdatePayload,
   RoomReadyPhase,
   RoomVoteTopic,
   RunDTO,
@@ -18,12 +19,6 @@ import { registerMultiplayerBridge } from './mpBridge';
 export type GamePlayMode = 'solo' | 'multiplayer';
 export type ConnectionStatus = 'disconnected' | 'connected' | 'reconnecting';
 
-interface RoomUpdatedEventPayload {
-  version: number;
-  reason?: string;
-  actorUsername?: string;
-}
-
 const PUSHER_KEY = (import.meta.env.VITE_PUSHER_KEY as string | undefined)?.trim();
 const PUSHER_CLUSTER =
   (import.meta.env.VITE_PUSHER_CLUSTER as string | undefined)?.trim() || 'sa1';
@@ -35,12 +30,23 @@ let visibilityHandler: (() => void) | null = null;
 let missingKeyWarned = false;
 let lastPlayedActionId: string | null = null;
 let lastAnimatedMapVoteContextId: string | null = null;
+let lastAnimatedBranchVoteContextId: string | null = null;
 let syncInFlight: Promise<void> | null = null;
 
 export interface PendingMapVoteTransition {
   contextId: string;
   fromNodeId: string;
   toNodeId: string;
+  wasTie: boolean;
+  tiedOptions?: string[];
+  room: RoomDTO;
+  members: RoomMemberDTO[];
+  run: RunDTO | null;
+}
+
+export interface PendingBranchVoteTransition {
+  contextId: string;
+  chosenBiomeId: string;
   wasTie: boolean;
   tiedOptions?: string[];
   room: RoomDTO;
@@ -88,17 +94,20 @@ export interface MultiplayerStoreState {
   isHost: boolean;
   version: number;
   connectionStatus: ConnectionStatus;
+  pusherState: string;
   pusherConfigured: boolean;
   isBusy: boolean;
   isSyncing: boolean;
   errorMessage: string | null;
   pendingJoinCode: string | null;
   pendingMapTransition: PendingMapVoteTransition | null;
+  pendingBranchTransition: PendingBranchVoteTransition | null;
 
   clearError: () => void;
   setPendingJoinCode: (code: string | null) => void;
   resetToSolo: () => void;
   completePendingMapTransition: () => void;
+  completePendingBranchTransition: () => void;
 
   connectToRoom: (code: string) => Promise<void>;
   disconnectFromRoom: () => void;
@@ -117,8 +126,9 @@ export interface MultiplayerStoreState {
     contextId: string,
     optionId: string
   ) => Promise<void>;
-  toggleReadyCheck: (phase: RoomReadyPhase) => Promise<void>;
-  setReadyCheck: (phase: RoomReadyPhase, ready: boolean) => Promise<void>;
+  toggleReadyCheck: (phase: RoomReadyPhase) => Promise<boolean>;
+  setReadyCheck: (phase: RoomReadyPhase, ready: boolean) => Promise<boolean>;
+  forceAdvanceReadyCheck: (phase: RoomReadyPhase) => Promise<boolean>;
   performPlayerAction: (
     payload: Parameters<typeof api.sendRoomPlayerAction>[1]
   ) => Promise<boolean>;
@@ -181,7 +191,41 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
           tiedOptions: vote.tiedOptions,
           room,
           members,
-          run: run ?? null,
+          run: run ?? useBattleStore.getState().run ?? null,
+        },
+      });
+      return;
+    }
+
+    // Intercept freshly resolved Act 1 -> Act 2 branch vote while player is on 'area_cleared'
+    // so ALL clients see the resolved biome (and tiebreaker if wasTie) for ~1.8s before entering Act 2 Map!
+    if (
+      prevScreenPhase === 'area_cleared' &&
+      room.status === 'in_progress' &&
+      (vote?.topic === 'act_branch' || vote?.topic === 'area_advance') &&
+      vote.resolvedOptionId &&
+      vote.contextId !== lastAnimatedBranchVoteContextId &&
+      room.syncStateJson?.screenPhase === 'map'
+    ) {
+      lastAnimatedBranchVoteContextId = vote.contextId;
+      set({
+        mode: 'multiplayer',
+        roomCode: room.code,
+        room,
+        members,
+        myPlayerId,
+        isHost,
+        version: room.version,
+        errorMessage: null,
+        pendingMapTransition: null,
+        pendingBranchTransition: {
+          contextId: vote.contextId,
+          chosenBiomeId: vote.resolvedOptionId,
+          wasTie: Boolean(vote.wasTie),
+          tiedOptions: vote.tiedOptions,
+          room,
+          members,
+          run: run ?? useBattleStore.getState().run ?? null,
         },
       });
       return;
@@ -197,16 +241,152 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
       version: room.version,
       errorMessage: null,
       pendingMapTransition: null,
+      pendingBranchTransition: null,
     });
 
-    // Keep BattleScene & BattleStore synced with the authoritative room state
-    if (room.status === 'finished') {
+    // Keep BattleScene & BattleStore synced with the authoritative room state.
+    // IMPORTANT: Even when room.status === 'finished', still propagate campaign_victory / victory / defeat!
+    const finalScreenPhase = room.syncStateJson?.screenPhase;
+    if (
+      room.status === 'finished' &&
+      finalScreenPhase !== 'campaign_victory' &&
+      finalScreenPhase !== 'victory' &&
+      finalScreenPhase !== 'defeat'
+    ) {
       return;
     }
 
     lastPlayedActionId = useBattleStore
       .getState()
-      .applyMultiplayerRoomState(room, run ?? null, lastPlayedActionId);
+      .applyMultiplayerRoomState(
+        room,
+        run ?? useBattleStore.getState().run ?? null,
+        lastPlayedActionId
+      );
+  }
+
+  /**
+   * Applies a direct Pusher payload (< 9 KB) into local stores with ZERO extra GET /sync!
+   * Returns true if applied directly, or false if a full /sync fallback is needed.
+   */
+  function tryApplyDirectPusherPayload(
+    payload: RoomPusherUpdatePayload
+  ): boolean {
+    if (payload.needsFullSync) return false;
+    const prevRoom = get().room;
+    if (!prevRoom) return false;
+
+    // If a new member joined who isn't in local members yet, fetch full member DTOs once
+    const prevMembers = get().members;
+    let nextMembers = prevMembers;
+    if (Array.isArray(payload.membersSummary)) {
+      const prevByPlayerId = new Map(prevMembers.map((m) => [m.playerId, m]));
+      const hasUnknownMember = payload.membersSummary.some(
+        (ms) => !prevByPlayerId.has(ms.playerId)
+      );
+      if (hasUnknownMember) {
+        return false;
+      }
+      nextMembers = payload.membersSummary.map((ms) => {
+        const existing = prevByPlayerId.get(ms.playerId)!;
+        return {
+          ...existing,
+          selectedClassesJson: ms.selectedClassesJson,
+          isReady: ms.isReady,
+          gold: ms.gold,
+        };
+      });
+    }
+
+    const nextSyncState =
+      payload.syncState !== undefined ? payload.syncState : prevRoom.syncStateJson;
+    const nextVoteState =
+      payload.voteState !== undefined ? payload.voteState : prevRoom.voteStateJson;
+    const nextReadyChecks =
+      payload.readyChecks !== undefined
+        ? payload.readyChecks
+        : prevRoom.readyChecksJson;
+
+    const nextRoom: RoomDTO = {
+      ...prevRoom,
+      version: payload.version,
+      status: payload.roomStatus ?? prevRoom.status,
+      syncStateJson: nextSyncState,
+      voteStateJson: nextVoteState,
+      readyChecksJson: nextReadyChecks,
+    };
+
+    // Merge party & map node progression directly into battleStore.run so ZERO GET /sync is needed!
+    const currentRun = useBattleStore.getState().run;
+    let mergedRun: RunDTO | null = currentRun;
+
+    if (mergedRun) {
+      let nextRun = mergedRun;
+
+      if (Array.isArray(payload.partySummary) && payload.partySummary.length > 0) {
+        const leader = payload.partySummary[0];
+        nextRun = {
+          ...nextRun,
+          level: leader.level,
+          xp: leader.xp,
+          xpToNext: leader.xpToNext,
+          hp: leader.hp,
+          maxHp: leader.maxHp,
+          mana: leader.mana,
+          maxMana: leader.maxMana,
+          statsJson: {
+            ...nextRun.statsJson,
+            atk: leader.atk,
+            mag: leader.mag,
+            def: leader.def,
+            res: leader.res,
+            spd: leader.spd,
+            crit: leader.crit,
+            party: payload.partySummary,
+          },
+        };
+      }
+
+      // Sync map currentNodeId / completedNodeIds on map_node resolution or ready_resolved -> map
+      if (nextRun.mapStateJson) {
+        let map = nextRun.mapStateJson;
+        if (
+          payload.reason === 'vote_resolved:map_node' &&
+          nextVoteState?.resolvedOptionId
+        ) {
+          const targetId = nextVoteState.resolvedOptionId;
+          map = {
+            ...map,
+            currentNodeId: targetId,
+            visitedNodeIds: Array.from(
+              new Set([...(map.visitedNodeIds ?? []), targetId])
+            ),
+          };
+        } else if (
+          (payload.reason?.startsWith('ready_resolved:') ||
+            payload.reason?.startsWith('ready_forced:') ||
+            payload.reason === 'combat_action') &&
+          (nextSyncState?.screenPhase === 'map' ||
+            nextSyncState?.screenPhase === 'area_cleared')
+        ) {
+          const completedId = nextSyncState?.activeNodeId ?? map.currentNodeId;
+          if (completedId && !map.completedNodeIds.includes(completedId)) {
+            map = {
+              ...map,
+              completedNodeIds: [...map.completedNodeIds, completedId],
+            };
+          }
+        }
+        if (map !== nextRun.mapStateJson) {
+          nextRun = { ...nextRun, mapStateJson: map };
+        }
+      }
+
+      mergedRun = nextRun;
+    }
+
+    applySyncedPayload(nextRoom, nextMembers, mergedRun);
+    return true;
   }
 
   async function syncFromServer(forceFull = false): Promise<void> {
@@ -250,12 +430,14 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
     isHost: false,
     version: 0,
     connectionStatus: 'disconnected',
+    pusherState: PUSHER_KEY ? 'initialized' : 'unconfigured',
     pusherConfigured: Boolean(PUSHER_KEY),
     isBusy: false,
     isSyncing: false,
     errorMessage: null,
     pendingJoinCode: null,
     pendingMapTransition: null,
+    pendingBranchTransition: null,
     lastUnlockedClassBanner: null,
 
     clearError: () => set({ errorMessage: null }),
@@ -268,6 +450,7 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
       cleanupRealtimeConnection();
       lastPlayedActionId = null;
       lastAnimatedMapVoteContextId = null;
+      lastAnimatedBranchVoteContextId = null;
       set({
         mode: 'solo',
         roomCode: null,
@@ -276,11 +459,13 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
         isHost: false,
         version: 0,
         connectionStatus: 'disconnected',
+        pusherState: PUSHER_KEY ? 'disconnected' : 'unconfigured',
         isBusy: false,
         isSyncing: false,
         errorMessage: null,
         pendingJoinCode: null,
         pendingMapTransition: null,
+        pendingBranchTransition: null,
       });
     },
 
@@ -297,9 +482,24 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
         );
     },
 
+    completePendingBranchTransition: () => {
+      const pending = get().pendingBranchTransition;
+      if (!pending) return;
+      set({ pendingBranchTransition: null });
+      lastPlayedActionId = useBattleStore
+        .getState()
+        .applyMultiplayerRoomState(
+          pending.room,
+          pending.run,
+          lastPlayedActionId
+        );
+    },
+
     disconnectFromRoom: () => {
       cleanupRealtimeConnection();
       lastPlayedActionId = null;
+      lastAnimatedMapVoteContextId = null;
+      lastAnimatedBranchVoteContextId = null;
       set({
         mode: 'solo',
         roomCode: null,
@@ -308,8 +508,11 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
         isHost: false,
         version: 0,
         connectionStatus: 'disconnected',
+        pusherState: PUSHER_KEY ? 'disconnected' : 'unconfigured',
         isBusy: false,
         isSyncing: false,
+        pendingMapTransition: null,
+        pendingBranchTransition: null,
       });
     },
 
@@ -327,6 +530,7 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
         myPlayerId: authUser?.id ?? null,
         version: 0,
         connectionStatus: PUSHER_KEY ? 'reconnecting' : 'disconnected',
+        pusherState: PUSHER_KEY ? 'connecting' : 'unconfigured',
         errorMessage: null,
       });
 
@@ -343,15 +547,19 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
         document.addEventListener('visibilitychange', visibilityHandler);
       }
 
-      // 3. Subscribe to Pusher channel `room-${code}` for zero-polling real-time updates
+      // 3. Subscribe to Pusher channel `room-${code}` for direct real-time updates (zero extra GET /sync)
       if (!PUSHER_KEY) {
         if (!missingKeyWarned) {
           missingKeyWarned = true;
           console.warn(
-            '[Pusher Client] VITE_PUSHER_KEY não definida. Use o botão "↻ Sincronizar" no modo desenvolvimento ou configure VITE_PUSHER_KEY e VITE_PUSHER_CLUSTER.'
+            '[Pusher Client] VITE_PUSHER_KEY não definida — modo Sem Pusher ativo. Configure VITE_PUSHER_KEY e VITE_PUSHER_CLUSTER para WebSocket em tempo real.'
           );
         }
-        set({ connectionStatus: 'disconnected', pusherConfigured: false });
+        set({
+          connectionStatus: 'disconnected',
+          pusherState: 'unconfigured',
+          pusherConfigured: false,
+        });
         return;
       }
 
@@ -361,20 +569,44 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
       });
       activePusherClient = pusher;
 
+      console.info(
+        `[Pusher Client] Conectando à sala room-${code} (cluster=${PUSHER_CLUSTER}, estado inicial=${pusher.connection.state})`
+      );
+
+      pusher.connection.bind(
+        'state_change',
+        (states: { previous: string; current: string }) => {
+          console.info(
+            `[Pusher Client] Conexão WebSocket: ${states.previous} -> ${states.current}`
+          );
+          const nextStatus: ConnectionStatus =
+            states.current === 'connected'
+              ? 'connected'
+              : states.current === 'connecting' ||
+                states.current === 'unavailable'
+              ? 'reconnecting'
+              : 'disconnected';
+          set({
+            pusherState: states.current,
+            connectionStatus: nextStatus,
+          });
+        }
+      );
+
       pusher.connection.bind('connected', () => {
-        set({ connectionStatus: 'connected' });
+        set({ connectionStatus: 'connected', pusherState: 'connected' });
       });
       pusher.connection.bind('connecting', () => {
-        set({ connectionStatus: 'reconnecting' });
+        set({ connectionStatus: 'reconnecting', pusherState: 'connecting' });
       });
       pusher.connection.bind('unavailable', () => {
-        set({ connectionStatus: 'reconnecting' });
+        set({ connectionStatus: 'reconnecting', pusherState: 'unavailable' });
       });
       pusher.connection.bind('disconnected', () => {
-        set({ connectionStatus: 'disconnected' });
+        set({ connectionStatus: 'disconnected', pusherState: 'disconnected' });
       });
       pusher.connection.bind('failed', () => {
-        set({ connectionStatus: 'disconnected' });
+        set({ connectionStatus: 'disconnected', pusherState: 'failed' });
       });
 
       const channelName = `room-${code}`;
@@ -382,15 +614,26 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
       const channel = pusher.subscribe(channelName);
       activePusherChannel = channel;
 
-      channel.bind('room_updated', (payload: RoomUpdatedEventPayload) => {
+      channel.bind('room_updated', (payload: RoomPusherUpdatePayload) => {
         const localVersion = get().version;
         if (payload && typeof payload.version === 'number') {
-          if (payload.version > localVersion) {
-            void syncFromServer(false);
+          // Immediately ignore own or already-applied updates (zero duplicate work!)
+          if (payload.version <= localVersion) {
+            return;
           }
-        } else {
-          void syncFromServer(false);
+
+          // If payload arrived directly (< 9 KB) and no version gap with missing data, apply with ZERO GET /sync!
+          const versionGap = payload.version - localVersion;
+          if (!payload.needsFullSync && versionGap <= 2) {
+            const appliedDirectly = tryApplyDirectPusherPayload(payload);
+            if (appliedDirectly) {
+              return;
+            }
+          }
         }
+
+        // Only fallback to GET /sync when payload > 9 KB (needsFullSync) or large version gap / missing data
+        void syncFromServer(false);
       });
 
       channel.bind('class_unlocked', (payload: RoomClassUnlockedPayload) => {
@@ -483,14 +726,35 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
 
     updateSelection: async (classes: HeroClassName[], isReady?: boolean) => {
       const code = get().roomCode;
+      const myId = get().myPlayerId;
       if (!code) return;
-      set({ isBusy: true, errorMessage: null });
+
+      // Optimistic UI: immediately highlight selected lobby cards & ready state!
+      const prevMembers = get().members;
+      if (myId) {
+        const optimisticMembers = prevMembers.map((m) =>
+          m.playerId === myId
+            ? {
+                ...m,
+                selectedClassesJson: classes,
+                isReady: isReady !== undefined ? isReady : m.isReady,
+              }
+            : m
+        );
+        set({ members: optimisticMembers, errorMessage: null });
+      } else {
+        set({ errorMessage: null });
+      }
+
+      set({ isBusy: true });
       try {
         const res = await api.updateRoomSelection(code, { classes, isReady });
         applySyncedPayload(res.room, res.members, null);
         set({ isBusy: false });
       } catch (err) {
+        // Rollback optimistic selection on error
         set({
+          members: prevMembers,
           isBusy: false,
           errorMessage:
             err instanceof Error
@@ -526,15 +790,44 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
       optionId: string
     ) => {
       const code = get().roomCode;
+      const myId = get().myPlayerId;
       if (!code) return;
-      set({ isBusy: true, errorMessage: null });
+
+      // Optimistic UI: immediately stamp local player's vote badge before POST returns!
+      const prevRoom = get().room;
+      if (prevRoom && myId) {
+        const prevVote = prevRoom.voteStateJson;
+        const baseVotes =
+          prevVote &&
+          prevVote.topic === topic &&
+          prevVote.contextId === contextId
+            ? prevVote.votes
+            : {};
+        set({
+          room: {
+            ...prevRoom,
+            voteStateJson: {
+              topic,
+              contextId,
+              votes: { ...baseVotes, [myId]: optionId },
+            },
+          },
+          errorMessage: null,
+        });
+      } else {
+        set({ errorMessage: null });
+      }
+
+      set({ isBusy: true });
       try {
         sound.playClick();
         const res = await api.castRoomVote(code, { topic, contextId, optionId });
         applySyncedPayload(res.room, res.members, res.run);
         set({ isBusy: false });
       } catch (err) {
+        // Rollback optimistic vote on error
         set({
+          room: prevRoom,
           isBusy: false,
           errorMessage:
             err instanceof Error ? err.message : 'Erro ao registrar voto.',
@@ -542,24 +835,51 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
       }
     },
 
-    toggleReadyCheck: async (phase: RoomReadyPhase) => {
+    toggleReadyCheck: async (phase: RoomReadyPhase): Promise<boolean> => {
       const code = get().roomCode;
       const myId = get().myPlayerId;
-      if (!code || !myId) return;
+      if (!code || !myId) return false;
 
       const cur = get().room?.readyChecksJson;
       const alreadyReady =
         cur?.phase === phase && (cur.readyPlayerIds ?? []).includes(myId);
 
-      await get().setReadyCheck(phase, !alreadyReady);
+      return get().setReadyCheck(phase, !alreadyReady);
     },
 
-    setReadyCheck: async (phase: RoomReadyPhase, ready: boolean) => {
+    setReadyCheck: async (
+      phase: RoomReadyPhase,
+      ready: boolean
+    ): Promise<boolean> => {
       const code = get().roomCode;
       const myId = get().myPlayerId;
-      if (!code || !myId) return;
+      if (!code || !myId) return false;
 
-      set({ isBusy: true, errorMessage: null });
+      // Optimistic UI: immediately display "✓ Pronto" before HTTP response returns!
+      const prevRoom = get().room;
+      if (prevRoom) {
+        const curReady = prevRoom.readyChecksJson;
+        const nextSet = new Set<string>(
+          curReady?.phase === phase ? curReady.readyPlayerIds ?? [] : []
+        );
+        if (ready) nextSet.add(myId);
+        else nextSet.delete(myId);
+
+        set({
+          room: {
+            ...prevRoom,
+            readyChecksJson: {
+              phase,
+              readyPlayerIds: Array.from(nextSet),
+            },
+          },
+          errorMessage: null,
+        });
+      } else {
+        set({ errorMessage: null });
+      }
+
+      set({ isBusy: true });
       try {
         sound.playClick();
         const res = await api.sendRoomReadyCheck(code, {
@@ -568,14 +888,47 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
         });
         applySyncedPayload(res.room, res.members, res.run);
         set({ isBusy: false });
+        return true;
       } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Erro ao atualizar status de pronto.';
+        // Rollback optimistic ready state on error
+        set({
+          room: prevRoom,
+          isBusy: false,
+          errorMessage: msg,
+        });
+        return false;
+      }
+    },
+
+    forceAdvanceReadyCheck: async (phase: RoomReadyPhase): Promise<boolean> => {
+      const code = get().roomCode;
+      if (!code || !get().isHost) return false;
+
+      set({ isBusy: true, errorMessage: null });
+      try {
+        sound.playClick();
+        const res = await api.sendRoomReadyCheck(code, {
+          phase,
+          ready: true,
+          forceAdvance: true,
+        });
+        applySyncedPayload(res.room, res.members, res.run);
+        set({ isBusy: false });
+        return true;
+      } catch (err) {
+        const msg =
+          err instanceof Error
+            ? err.message
+            : 'Erro ao forçar retorno ao Mapa.';
         set({
           isBusy: false,
-          errorMessage:
-            err instanceof Error
-              ? err.message
-              : 'Erro ao atualizar status de pronto.',
+          errorMessage: msg,
         });
+        return false;
       }
     },
 

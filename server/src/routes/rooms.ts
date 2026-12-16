@@ -14,7 +14,11 @@ import {
   type RunRow,
 } from '../db/schema.js';
 import { requireAuth } from '../middleware/requireAuth.js';
-import { notifyClassUnlocked, notifyRoomUpdate } from '../lib/pusher.js';
+import {
+  buildRoomPusherPayload,
+  notifyClassUnlocked,
+  notifyRoomUpdate,
+} from '../lib/pusher.js';
 import { getPlayerUnlockedClasses } from '../utils/auth.js';
 import {
   computeClassSkillPicksGain,
@@ -45,6 +49,14 @@ import {
   getAreaConfig,
   pickRandomRelic,
 } from '../../../shared/data/areas.js';
+import {
+  BIOMES,
+  getCampaignRouteForBiome,
+  getNextBiomeChoices,
+  isCampaignFinalBiome,
+  isValidBiomeId,
+  resolveBiomeId,
+} from '../../../shared/data/biomes.js';
 import { getEquipmentDef } from '../../../shared/data/itemsAndCrafting.js';
 import {
   MAP_TOTAL_ROWS,
@@ -69,6 +81,9 @@ import {
   type ActiveBranchingEventState,
   type AllocatableStatKey,
   type AllocatedStats,
+  type AreaTransitionMode,
+  type BiomeId,
+  type CampaignRoute,
   type EquipmentInstance,
   type EventEffect,
   type HeroClassId,
@@ -383,6 +398,12 @@ function toRunDTO(row: RunRow): RunDTO {
     className: row.className,
     currentAct: row.currentAct ?? 1,
     biome: row.biome,
+    currentBiome: resolveBiomeId(
+      row.currentBiome || row.mapStateJson?.biomeId || row.biome,
+      row.currentAct ?? 1
+    ),
+    campaignRoute: row.campaignRoute ?? null,
+    victoryBossId: row.victoryBossId ?? null,
     currentStage: row.currentStage,
     maxStages: row.maxStages,
     status: row.status,
@@ -421,23 +442,19 @@ async function loadRoomByCode(code: string): Promise<{
 
   if (!room) return null;
 
-  const members = await db
-    .select()
-    .from(roomMembers)
-    .where(eq(roomMembers.roomId, room.id))
-    .orderBy(asc(roomMembers.joinedAt));
-
-  let run: RunRow | null = null;
-  if (room.runId) {
-    const [foundRun] = await db
+  // Parallelize independent NeonDB queries (members + run) to cut latency
+  const [members, runRows] = await Promise.all([
+    db
       .select()
-      .from(runs)
-      .where(eq(runs.id, room.runId))
-      .limit(1);
-    run = foundRun ?? null;
-  }
+      .from(roomMembers)
+      .where(eq(roomMembers.roomId, room.id))
+      .orderBy(asc(roomMembers.joinedAt)),
+    room.runId
+      ? db.select().from(runs).where(eq(runs.id, room.runId)).limit(1)
+      : Promise.resolve([] as RunRow[]),
+  ]);
 
-  return { room, members, run };
+  return { room, members, run: runRows[0] ?? null };
 }
 
 function markMapNodeCompleted(
@@ -454,31 +471,68 @@ function markMapNodeCompleted(
 }
 
 function buildNextAreaTransition(
-  currentRun: RunRow
+  currentRun: RunRow,
+  chosenBiomeInput?: string | null
 ): {
+  isCampaignVictory: boolean;
+  completedRoute: CampaignRoute | null;
+  victoryBossId: string | null;
   nextAct: number;
+  nextBiomeId: BiomeId;
   nextBiome: string;
-  nextMap: MapState;
+  nextMap: MapState | null;
   nextParty: PartyMemberState[];
   leader: PartyMemberState;
 } {
-  const nextAct = (currentRun.currentAct ?? 1) + 1;
-  const nextArea = getAreaConfig(nextAct);
-  const nextMap = generateAreaMap(nextAct);
+  const currentAct = currentRun.currentAct ?? 1;
+  const currentBiomeId = resolveBiomeId(
+    currentRun.currentBiome ||
+      currentRun.mapStateJson?.biomeId ||
+      currentRun.mapStateJson?.areaId ||
+      currentRun.biome,
+    currentAct
+  );
   const party = currentRun.statsJson.party ?? [];
-
+  // Inter-act transition rest: +40% HP (revives fallen to 40%) and 100% Mana!
   const nextParty: PartyMemberState[] = party.map((h) => ({
     ...h,
     hp:
       h.hp <= 0
-        ? Math.max(1, Math.round(h.maxHp * 0.5))
-        : Math.min(h.maxHp, h.hp + Math.round(h.maxHp * 0.5)),
+        ? Math.max(1, Math.round(h.maxHp * 0.4))
+        : Math.min(h.maxHp, h.hp + Math.round(h.maxHp * 0.4)),
     mana: h.maxMana,
   }));
-
   const leader = nextParty[0];
+
+  const allowedNext = getNextBiomeChoices(currentBiomeId);
+  if (isCampaignFinalBiome(currentBiomeId) || allowedNext.length === 0) {
+    return {
+      isCampaignVictory: true,
+      completedRoute: getCampaignRouteForBiome(currentBiomeId),
+      victoryBossId: BIOMES[currentBiomeId].bossId,
+      nextAct: currentAct,
+      nextBiomeId: currentBiomeId,
+      nextBiome: currentRun.biome,
+      nextMap: currentRun.mapStateJson,
+      nextParty,
+      leader,
+    };
+  }
+
+  const nextBiomeId: BiomeId =
+    isValidBiomeId(chosenBiomeInput) && allowedNext.includes(chosenBiomeInput)
+      ? chosenBiomeInput
+      : allowedNext[0];
+  const nextAct = BIOMES[nextBiomeId].act;
+  const nextArea = getAreaConfig(nextAct, nextBiomeId);
+  const nextMap = generateAreaMap(nextAct, nextBiomeId);
+
   return {
+    isCampaignVictory: false,
+    completedRoute: getCampaignRouteForBiome(nextBiomeId),
+    victoryBossId: null,
     nextAct,
+    nextBiomeId,
     nextBiome: nextArea.name,
     nextMap,
     nextParty,
@@ -649,6 +703,7 @@ const combatActionSchema = z.object({
       'campfire',
       'levelup',
       'area_cleared',
+      'campaign_victory',
       'victory',
       'defeat',
     ])
@@ -656,6 +711,14 @@ const combatActionSchema = z.object({
   runPatch: z
     .object({
       status: z.enum(['active', 'victory', 'defeat']).optional(),
+      currentBiome: z
+        .enum(['floresta', 'cavernas', 'deserto', 'abismo', 'vulcao'])
+        .optional(),
+      campaignRoute: z
+        .enum(['cavernas_abismo', 'deserto_vulcao'])
+        .nullable()
+        .optional(),
+      victoryBossId: z.string().min(1).max(64).nullable().optional(),
       turnsTaken: z.number().int().min(0).optional(),
       monstersDefeated: z.number().int().min(0).optional(),
       party: z.array(z.record(z.unknown())).optional(),
@@ -688,7 +751,7 @@ const heroProgressionSchema = z.object({
 });
 
 const voteSchema = z.object({
-  topic: z.enum(['map_node', 'event_choice', 'area_advance']),
+  topic: z.enum(['map_node', 'event_choice', 'area_advance', 'act_branch']),
   contextId: z.string().min(1).max(120),
   optionId: z.string().min(1).max(120),
 });
@@ -752,6 +815,7 @@ const readyCheckSchema = z.object({
     'area_cleared',
   ]),
   ready: z.boolean().default(true),
+  forceAdvance: z.boolean().optional(),
 });
 
 const evolveHeroSchema = z.object({
@@ -932,23 +996,28 @@ router.post('/join', async (req, res, next) => {
     }
 
     const nextVersion = room.version + 1;
-    const [updatedRoom] = await db
-      .update(rooms)
-      .set({ version: nextVersion, updatedAt: new Date() })
-      .where(eq(rooms.id, room.id))
-      .returning();
+    const [[updatedRoom], updatedMembers] = await Promise.all([
+      db
+        .update(rooms)
+        .set({ version: nextVersion, updatedAt: new Date() })
+        .where(eq(rooms.id, room.id))
+        .returning(),
+      db
+        .select()
+        .from(roomMembers)
+        .where(eq(roomMembers.roomId, room.id))
+        .orderBy(asc(roomMembers.joinedAt)),
+    ]);
 
-    const updatedMembers = await db
-      .select()
-      .from(roomMembers)
-      .where(eq(roomMembers.roomId, room.id))
-      .orderBy(asc(roomMembers.joinedAt));
-
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: 'member_joined',
-      actorUsername: authUser.username,
-    });
+    await notifyRoomUpdate(
+      updatedRoom.code,
+      buildRoomPusherPayload({
+        room: updatedRoom,
+        members: updatedMembers,
+        reason: 'member_joined',
+        actorUsername: authUser.username,
+      })
+    );
 
     res.json({
       room: toRoomDTO(updatedRoom),
@@ -1044,12 +1113,16 @@ router.post('/:code/leave', async (req, res, next) => {
       .where(eq(rooms.id, room.id))
       .returning();
 
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason:
-        nextHostId !== room.hostPlayerId ? 'host_transferred' : 'member_left',
-      actorUsername: authUser.username,
-    });
+    await notifyRoomUpdate(
+      updatedRoom.code,
+      buildRoomPusherPayload({
+        room: updatedRoom,
+        members: remaining,
+        reason:
+          nextHostId !== room.hostPlayerId ? 'host_transferred' : 'member_left',
+        actorUsername: authUser.username,
+      })
+    );
 
     res.json({
       left: true,
@@ -1142,23 +1215,28 @@ router.patch('/:code/selection', async (req, res, next) => {
       .where(eq(roomMembers.id, member.id));
 
     const nextVersion = room.version + 1;
-    const [updatedRoom] = await db
-      .update(rooms)
-      .set({ version: nextVersion, updatedAt: new Date() })
-      .where(eq(rooms.id, room.id))
-      .returning();
+    const [[updatedRoom], updatedMembers] = await Promise.all([
+      db
+        .update(rooms)
+        .set({ version: nextVersion, updatedAt: new Date() })
+        .where(eq(rooms.id, room.id))
+        .returning(),
+      db
+        .select()
+        .from(roomMembers)
+        .where(eq(roomMembers.roomId, room.id))
+        .orderBy(asc(roomMembers.joinedAt)),
+    ]);
 
-    const updatedMembers = await db
-      .select()
-      .from(roomMembers)
-      .where(eq(roomMembers.roomId, room.id))
-      .orderBy(asc(roomMembers.joinedAt));
-
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: 'selection_updated',
-      actorUsername: authUser.username,
-    });
+    await notifyRoomUpdate(
+      updatedRoom.code,
+      buildRoomPusherPayload({
+        room: updatedRoom,
+        members: updatedMembers,
+        reason: 'selection_updated',
+        actorUsername: authUser.username,
+      })
+    );
 
     res.json({
       room: toRoomDTO(updatedRoom),
@@ -1259,8 +1337,8 @@ router.post('/:code/start', async (req, res, next) => {
     const coopStats = buildCoopPartyStats(heroSelections);
     const leaderHero = coopStats.party![0];
     const leaderTpl = CLASS_TEMPLATES[leaderHero.className];
-    const area1 = getAreaConfig(1);
-    const initialMap = generateAreaMap(1);
+    const area1 = getAreaConfig(1, 'floresta');
+    const initialMap = generateAreaMap(1, 'floresta');
 
     const [createdRun] = await db
       .insert(runs)
@@ -1268,6 +1346,9 @@ router.post('/:code/start', async (req, res, next) => {
         playerId: room.hostPlayerId,
         className: coopStats.party!.map((h) => h.className).join(', '),
         currentAct: 1,
+        currentBiome: 'floresta',
+        campaignRoute: null,
+        victoryBossId: null,
         biome: area1.name,
         currentStage: 1,
         maxStages: MAP_TOTAL_ROWS,
@@ -1319,11 +1400,16 @@ router.post('/:code/start', async (req, res, next) => {
       .where(eq(rooms.id, room.id))
       .returning();
 
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: 'match_started',
-      actorUsername: authUser.username,
-    });
+    await notifyRoomUpdate(
+      updatedRoom.code,
+      buildRoomPusherPayload({
+        room: updatedRoom,
+        members,
+        reason: 'match_started',
+        actorUsername: authUser.username,
+        forceFullSync: true,
+      })
+    );
 
     res.json({
       room: toRoomDTO(updatedRoom),
@@ -1507,9 +1593,31 @@ router.post('/:code/combat-action', async (req, res, next) => {
     const pendingUnlockClassId =
       combatVictory && prevSync.unlockClassId ? prevSync.unlockClassId : null;
 
+    const resolvedScreenPhase = screenPhase ?? prevSync.screenPhase ?? 'battle';
+    const currentRunBiomeId = resolveBiomeId(
+      run.currentBiome || run.mapStateJson?.biomeId || run.biome,
+      run.currentAct ?? 1
+    );
+    const isAct3CampaignVictory =
+      resolvedScreenPhase === 'campaign_victory' ||
+      (resolvedScreenPhase === 'area_cleared' &&
+        isCampaignFinalBiome(currentRunBiomeId));
+
+    const finalScreenPhase: RoomSyncState['screenPhase'] = isAct3CampaignVictory
+      ? 'campaign_victory'
+      : resolvedScreenPhase;
+
+    const nextTransitionMode: AreaTransitionMode | null =
+      finalScreenPhase === 'area_cleared'
+        ? currentRunBiomeId === 'floresta'
+          ? 'act2_branch_vote'
+          : 'act3_advance'
+        : null;
+
     const nextSync: RoomSyncState = {
       ...prevSync,
-      screenPhase: screenPhase ?? prevSync.screenPhase ?? 'battle',
+      screenPhase: finalScreenPhase,
+      transitionMode: nextTransitionMode,
       combatState: nextCombatState,
       lastActionEvent: lastActionEvent ?? null,
       ...(combatVictory
@@ -1522,7 +1630,9 @@ router.post('/:code/combat-action', async (req, res, next) => {
     };
 
     const nextRoomStatus =
-      runPatch?.status === 'victory' || runPatch?.status === 'defeat'
+      isAct3CampaignVictory ||
+      runPatch?.status === 'victory' ||
+      runPatch?.status === 'defeat'
         ? 'finished'
         : room.status;
 
@@ -1532,10 +1642,17 @@ router.post('/:code/combat-action', async (req, res, next) => {
         version: nextVersion,
         status: nextRoomStatus,
         syncStateJson: nextSync,
+        voteStateJson:
+          nextTransitionMode === 'act2_branch_vote' ? null : room.voteStateJson,
         readyChecksJson:
-          nextSync.screenPhase === 'levelup' ||
-          nextSync.screenPhase === 'area_cleared'
-            ? { phase: nextSync.screenPhase, readyPlayerIds: [] }
+          nextSync.screenPhase === 'levelup'
+            ? { phase: 'levelup', readyPlayerIds: [] }
+            : nextSync.screenPhase === 'area_cleared' &&
+              nextTransitionMode === 'act3_advance'
+            ? { phase: 'area_cleared', readyPlayerIds: [] }
+            : nextSync.screenPhase === 'area_cleared' ||
+              nextSync.screenPhase === 'campaign_victory'
+            ? {}
             : room.readyChecksJson,
         updatedAt: new Date(),
       })
@@ -1620,10 +1737,24 @@ router.post('/:code/combat-action', async (req, res, next) => {
 
       const totalRoomGold = updatedMembers.reduce((sum, m) => sum + m.gold, 0);
 
+      const act3Route = isAct3CampaignVictory
+        ? getCampaignRouteForBiome(currentRunBiomeId)
+        : null;
+      const act3BossId = isAct3CampaignVictory
+        ? BIOMES[currentRunBiomeId].bossId
+        : null;
+
       const [savedRun] = await db
         .update(runs)
         .set({
-          status: runPatch?.status ?? run.status,
+          status: isAct3CampaignVictory
+            ? 'victory'
+            : runPatch?.status ?? run.status,
+          currentBiome: runPatch?.currentBiome ?? run.currentBiome,
+          campaignRoute:
+            act3Route ?? runPatch?.campaignRoute ?? run.campaignRoute,
+          victoryBossId:
+            act3BossId ?? runPatch?.victoryBossId ?? run.victoryBossId,
           turnsTaken: runPatch?.turnsTaken ?? run.turnsTaken,
           gold: totalRoomGold,
           level: leader?.level ?? run.level,
@@ -1699,11 +1830,16 @@ router.post('/:code/combat-action', async (req, res, next) => {
       }
     }
 
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: 'combat_action',
-      actorUsername: authUser.username,
-    });
+    await notifyRoomUpdate(
+      updatedRoom.code,
+      buildRoomPusherPayload({
+        room: updatedRoom,
+        members: finalMembers,
+        party: updatedRun.statsJson.party,
+        reason: 'combat_action',
+        actorUsername: authUser.username,
+      })
+    );
 
     res.json({
       room: toRoomDTO(updatedRoom),
@@ -1717,6 +1853,9 @@ router.post('/:code/combat-action', async (req, res, next) => {
 
 // =========================================================================
 // 8. POST /api/rooms/:code/hero-progression - Owner-only stat & Lv5+ skill
+//    Atomic CAS retry merge: updates BOTH runs.stats_json.party AND
+//    rooms.sync_state_json.combatState.allies without EVER touching readyChecksJson
+//    and without rejecting concurrent players with 409!
 // =========================================================================
 router.post('/:code/hero-progression', async (req, res, next) => {
   try {
@@ -1730,255 +1869,347 @@ router.post('/:code/hero-progression', async (req, res, next) => {
     }
 
     const authUser = req.user!;
-    const loaded = await loadRoomByCode(req.params.code);
-    if (!loaded) {
-      res.status(404).json({ error: 'Sala não encontrada.' });
-      return;
-    }
+    const MAX_ATTEMPTS = 5;
 
-    const { room, members, run } = loaded;
-    if (!run || !members.some((m) => m.playerId === authUser.id)) {
-      res.status(403).json({ error: 'Você não tem acesso a esta sala/partida.' });
-      return;
-    }
-
-    const party = [...(run.statsJson.party ?? [])];
-    let targetIdx = -1;
-    if (typeof parsed.data.heroSlot === 'number') {
-      targetIdx = party.findIndex((h) => h.slot === parsed.data.heroSlot);
-      if (targetIdx === -1 && parsed.data.heroSlot < party.length) {
-        targetIdx = parsed.data.heroSlot;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const loaded = await loadRoomByCode(req.params.code);
+      if (!loaded) {
+        res.status(404).json({ error: 'Sala não encontrada.' });
+        return;
       }
-    } else if (parsed.data.heroId) {
-      const m = /^ally-(\d+)$/.exec(parsed.data.heroId);
-      if (m) {
-        targetIdx = Number(m[1]);
-      } else if (parsed.data.heroId === 'ally-main') {
-        targetIdx = 0;
+
+      const { room, members, run } = loaded;
+      if (!run || !members.some((m) => m.playerId === authUser.id)) {
+        res.status(403).json({ error: 'Você não tem acesso a esta sala/partida.' });
+        return;
       }
-    }
 
-    if (targetIdx < 0 || targetIdx >= party.length) {
-      res.status(404).json({ error: 'Herói não encontrado na party.' });
-      return;
-    }
+      const party = [...(run.statsJson.party ?? [])];
+      let targetIdx = -1;
+      if (typeof parsed.data.heroSlot === 'number') {
+        targetIdx = party.findIndex((h) => h.slot === parsed.data.heroSlot);
+        if (targetIdx === -1 && parsed.data.heroSlot < party.length) {
+          targetIdx = parsed.data.heroSlot;
+        }
+      } else if (parsed.data.heroId) {
+        const m = /^ally-(\d+)$/.exec(parsed.data.heroId);
+        if (m) {
+          targetIdx = Number(m[1]);
+        } else if (parsed.data.heroId === 'ally-main') {
+          targetIdx = 0;
+        }
+      }
 
-    const hero = party[targetIdx];
-    if (hero.ownerPlayerId !== authUser.id) {
-      res.status(403).json({
-        code: 'NOT_HERO_OWNER',
-        error: 'Você não pode alterar os atributos ou habilidades de heróis de outro jogador.',
-      });
-      return;
-    }
+      if (targetIdx < 0 || targetIdx >= party.length) {
+        res.status(404).json({ error: 'Herói não encontrado na party.' });
+        return;
+      }
 
-    const prevAlloc: AllocatedStats = {
-      vit: hero.allocatedStats?.vit ?? 0,
-      str: hero.allocatedStats?.str ?? 0,
-      int: hero.allocatedStats?.int ?? 0,
-      fort: hero.allocatedStats?.fort ?? 0,
-      agi: hero.allocatedStats?.agi ?? 0,
-    };
-
-    const deltas: AllocatedStats = {
-      vit: parsed.data.statDeltas?.vit ?? 0,
-      str: parsed.data.statDeltas?.str ?? 0,
-      int: parsed.data.statDeltas?.int ?? 0,
-      fort: parsed.data.statDeltas?.fort ?? 0,
-      agi: parsed.data.statDeltas?.agi ?? 0,
-    };
-    if (parsed.data.statKey) {
-      deltas[parsed.data.statKey as AllocatableStatKey] += 1;
-    }
-
-    const totalSpent =
-      deltas.vit + deltas.str + deltas.int + deltas.fort + deltas.agi;
-
-    if (totalSpent > hero.unspentStatPoints) {
-      res.status(400).json({
-        error: `Pontos insuficientes (disponíveis: ${hero.unspentStatPoints}, solicitados: ${totalSpent}).`,
-      });
-      return;
-    }
-
-    const nextAlloc: AllocatedStats = {
-      vit: prevAlloc.vit + deltas.vit,
-      str: prevAlloc.str + deltas.str,
-      int: prevAlloc.int + deltas.int,
-      fort: prevAlloc.fort + deltas.fort,
-      agi: prevAlloc.agi + deltas.agi,
-    };
-
-    const className = normalizeClassName(hero.className);
-    const learnedClassSkillIds = resolveLearnedClassSkillIds(
-      className,
-      hero.evolutionId,
-      hero.learnedClassSkillIds
-    );
-    let pendingClassSkillPicks = Math.max(0, hero.pendingClassSkillPicks ?? 0);
-    const unlockedSkillIds = [...(hero.unlockedSkillIds ?? [])];
-    const upgradedSkillIds = [...(hero.upgradedSkillIds ?? [])];
-    const pendingSkillMilestones = [...(hero.pendingSkillMilestones ?? [])];
-
-    if (parsed.data.classSkillId) {
-      if (pendingClassSkillPicks <= 0) {
-        res.status(400).json({
-          error: 'Este herói não possui aprendizado de habilidade de classe pendente.',
+      const hero = party[targetIdx];
+      if (hero.ownerPlayerId && hero.ownerPlayerId !== authUser.id) {
+        res.status(403).json({
+          code: 'NOT_HERO_OWNER',
+          error:
+            'Você não pode alterar os atributos ou habilidades de heróis de outro jogador.',
+        });
+        return;
+      }
+      if (!hero.ownerPlayerId && room.hostPlayerId !== authUser.id) {
+        res.status(403).json({
+          code: 'NOT_HERO_OWNER',
+          error:
+            'Você não pode alterar os atributos ou habilidades de heróis de outro jogador.',
         });
         return;
       }
 
-      const fullKit = getFullCoreSkillKit(className, hero.evolutionId);
-      const targetCoreSkill = fullKit.find(
-        (s) => s.id === parsed.data.classSkillId
+      const prevAlloc: AllocatedStats = {
+        vit: hero.allocatedStats?.vit ?? 0,
+        str: hero.allocatedStats?.str ?? 0,
+        int: hero.allocatedStats?.int ?? 0,
+        fort: hero.allocatedStats?.fort ?? 0,
+        agi: hero.allocatedStats?.agi ?? 0,
+      };
+
+      const deltas: AllocatedStats = {
+        vit: parsed.data.statDeltas?.vit ?? 0,
+        str: parsed.data.statDeltas?.str ?? 0,
+        int: parsed.data.statDeltas?.int ?? 0,
+        fort: parsed.data.statDeltas?.fort ?? 0,
+        agi: parsed.data.statDeltas?.agi ?? 0,
+      };
+      if (parsed.data.statKey) {
+        deltas[parsed.data.statKey as AllocatableStatKey] += 1;
+      }
+
+      const totalSpent =
+        deltas.vit + deltas.str + deltas.int + deltas.fort + deltas.agi;
+
+      if (totalSpent > hero.unspentStatPoints) {
+        res.status(400).json({
+          error: `Pontos insuficientes (disponíveis: ${hero.unspentStatPoints}, solicitados: ${totalSpent}).`,
+        });
+        return;
+      }
+
+      const nextAlloc: AllocatedStats = {
+        vit: prevAlloc.vit + deltas.vit,
+        str: prevAlloc.str + deltas.str,
+        int: prevAlloc.int + deltas.int,
+        fort: prevAlloc.fort + deltas.fort,
+        agi: prevAlloc.agi + deltas.agi,
+      };
+
+      const className = normalizeClassName(hero.className);
+      const learnedClassSkillIds = resolveLearnedClassSkillIds(
+        className,
+        hero.evolutionId,
+        hero.learnedClassSkillIds
       );
-      if (!targetCoreSkill) {
-        res.status(400).json({
-          error: `A habilidade '${parsed.data.classSkillId}' não pertence ao kit atual de ${hero.evolutionName ?? className}.`,
-        });
-        return;
+      let pendingClassSkillPicks = Math.max(0, hero.pendingClassSkillPicks ?? 0);
+      const unlockedSkillIds = [...(hero.unlockedSkillIds ?? [])];
+      const upgradedSkillIds = [...(hero.upgradedSkillIds ?? [])];
+      const pendingSkillMilestones = [...(hero.pendingSkillMilestones ?? [])];
+
+      if (parsed.data.classSkillId) {
+        if (pendingClassSkillPicks <= 0) {
+          res.status(400).json({
+            error:
+              'Este herói não possui aprendizado de habilidade de classe pendente.',
+          });
+          return;
+        }
+
+        const fullKit = getFullCoreSkillKit(className, hero.evolutionId);
+        const targetCoreSkill = fullKit.find(
+          (s) => s.id === parsed.data.classSkillId
+        );
+        if (!targetCoreSkill) {
+          res.status(400).json({
+            error: `A habilidade '${parsed.data.classSkillId}' não pertence ao kit atual de ${
+              hero.evolutionName ?? className
+            }.`,
+          });
+          return;
+        }
+        if (learnedClassSkillIds.includes(targetCoreSkill.id)) {
+          res.status(400).json({
+            error: `O herói ${hero.name} já aprendeu a habilidade ${targetCoreSkill.name}.`,
+          });
+          return;
+        }
+
+        learnedClassSkillIds.push(targetCoreSkill.id);
+        pendingClassSkillPicks -= 1;
       }
-      if (learnedClassSkillIds.includes(targetCoreSkill.id)) {
-        res.status(400).json({
-          error: `O herói ${hero.name} já aprendeu a habilidade ${targetCoreSkill.name}.`,
-        });
-        return;
+
+      if (parsed.data.milestoneSkillId) {
+        if (pendingSkillMilestones.length === 0) {
+          res.status(400).json({
+            error:
+              'Este herói não possui escolha de habilidade de marco pendente.',
+          });
+          return;
+        }
+
+        const skillDef = findUnlockableSkillById(parsed.data.milestoneSkillId);
+        const classSkills = getUnlockableSkillsForClass(className);
+        if (!skillDef || !classSkills.some((s) => s.id === skillDef.id)) {
+          res.status(400).json({
+            error: `A habilidade '${parsed.data.milestoneSkillId}' não pertence à classe ${className}.`,
+          });
+          return;
+        }
+
+        if (unlockedSkillIds.includes(skillDef.id)) {
+          upgradedSkillIds.push(skillDef.id);
+        } else {
+          unlockedSkillIds.push(skillDef.id);
+        }
+        pendingSkillMilestones.shift();
       }
 
-      learnedClassSkillIds.push(targetCoreSkill.id);
-      pendingClassSkillPicks -= 1;
-    }
-
-    if (parsed.data.milestoneSkillId) {
-      if (pendingSkillMilestones.length === 0) {
-        res.status(400).json({
-          error: 'Este herói não possui escolha de habilidade de marco pendente.',
-        });
-        return;
-      }
-
-      const skillDef = findUnlockableSkillById(parsed.data.milestoneSkillId);
-      const classSkills = getUnlockableSkillsForClass(className);
-      if (!skillDef || !classSkills.some((s) => s.id === skillDef.id)) {
-        res.status(400).json({
-          error: `A habilidade '${parsed.data.milestoneSkillId}' não pertence à classe ${className}.`,
-        });
-        return;
-      }
-
-      if (unlockedSkillIds.includes(skillDef.id)) {
-        upgradedSkillIds.push(skillDef.id);
-      } else {
-        unlockedSkillIds.push(skillDef.id);
-      }
-      pendingSkillMilestones.shift();
-    }
-
-    const prevComputed = recalculateServerHeroStats(
-      className,
-      hero.level,
-      prevAlloc,
-      {
-        maxHp: hero.bonusMaxHp,
-        maxMana: hero.bonusMaxMana,
-        atk: hero.bonusAtk,
-        mag: hero.bonusMag,
-        def: hero.bonusDef,
-        res: hero.bonusRes,
-        spd: hero.bonusSpd,
-        crit: hero.bonusCrit,
-      },
-      hero.evolutionId,
-      hero.equipment
-    );
-    const nextComputed = recalculateServerHeroStats(
-      className,
-      hero.level,
-      nextAlloc,
-      {
-        maxHp: hero.bonusMaxHp,
-        maxMana: hero.bonusMaxMana,
-        atk: hero.bonusAtk,
-        mag: hero.bonusMag,
-        def: hero.bonusDef,
-        res: hero.bonusRes,
-        spd: hero.bonusSpd,
-        crit: hero.bonusCrit,
-      },
-      hero.evolutionId,
-      hero.equipment
-    );
-
-    const hpGain = Math.max(0, nextComputed.maxHp - prevComputed.maxHp);
-    const manaGain = Math.max(0, nextComputed.maxMana - prevComputed.maxMana);
-
-    const updatedHero: PartyMemberState = {
-      ...hero,
-      unspentStatPoints: hero.unspentStatPoints - totalSpent,
-      allocatedStats: nextAlloc,
-      learnedClassSkillIds,
-      pendingClassSkillPicks,
-      unlockedSkillIds,
-      masterySkillIds: Array.from(
-        new Set([...(hero.masterySkillIds ?? []), ...unlockedSkillIds])
-      ),
-      upgradedSkillIds,
-      pendingSkillMilestones,
-      maxHp: nextComputed.maxHp,
-      hp: hero.hp > 0 ? Math.min(nextComputed.maxHp, hero.hp + hpGain) : hero.hp,
-      maxMana: nextComputed.maxMana,
-      mana: Math.min(nextComputed.maxMana, hero.mana + manaGain),
-      atk: nextComputed.atk,
-      mag: nextComputed.mag,
-      def: nextComputed.def,
-      res: nextComputed.res,
-      spd: nextComputed.spd,
-      crit: nextComputed.crit,
-    };
-
-    party[targetIdx] = updatedHero;
-    const leader = party[0];
-
-    const [updatedRun] = await db
-      .update(runs)
-      .set({
-        level: leader.level,
-        hp: leader.hp,
-        maxHp: leader.maxHp,
-        mana: leader.mana,
-        maxMana: leader.maxMana,
-        statsJson: {
-          ...run.statsJson,
-          atk: leader.atk,
-          mag: leader.mag,
-          def: leader.def,
-          res: leader.res,
-          spd: leader.spd,
-          crit: leader.crit,
-          party,
+      const prevComputed = recalculateServerHeroStats(
+        className,
+        hero.level,
+        prevAlloc,
+        {
+          maxHp: hero.bonusMaxHp,
+          maxMana: hero.bonusMaxMana,
+          atk: hero.bonusAtk,
+          mag: hero.bonusMag,
+          def: hero.bonusDef,
+          res: hero.bonusRes,
+          spd: hero.bonusSpd,
+          crit: hero.bonusCrit,
         },
-        updatedAt: new Date(),
-      })
-      .where(eq(runs.id, run.id))
-      .returning();
+        hero.evolutionId,
+        hero.equipment
+      );
+      const nextComputed = recalculateServerHeroStats(
+        className,
+        hero.level,
+        nextAlloc,
+        {
+          maxHp: hero.bonusMaxHp,
+          maxMana: hero.bonusMaxMana,
+          atk: hero.bonusAtk,
+          mag: hero.bonusMag,
+          def: hero.bonusDef,
+          res: hero.bonusRes,
+          spd: hero.bonusSpd,
+          crit: hero.bonusCrit,
+        },
+        hero.evolutionId,
+        hero.equipment
+      );
 
-    const nextVersion = room.version + 1;
-    const [updatedRoom] = await db
-      .update(rooms)
-      .set({ version: nextVersion, updatedAt: new Date() })
-      .where(eq(rooms.id, room.id))
-      .returning();
+      const hpGain = Math.max(0, nextComputed.maxHp - prevComputed.maxHp);
+      const manaGain = Math.max(0, nextComputed.maxMana - prevComputed.maxMana);
+      const nextMasteryIds = Array.from(
+        new Set([...(hero.masterySkillIds ?? []), ...unlockedSkillIds])
+      );
 
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: 'hero_progression',
-      actorUsername: authUser.username,
-    });
+      const updatedHero: PartyMemberState = {
+        ...hero,
+        unspentStatPoints: hero.unspentStatPoints - totalSpent,
+        allocatedStats: nextAlloc,
+        learnedClassSkillIds,
+        pendingClassSkillPicks,
+        unlockedSkillIds,
+        masterySkillIds: nextMasteryIds,
+        upgradedSkillIds,
+        pendingSkillMilestones,
+        maxHp: nextComputed.maxHp,
+        hp:
+          hero.hp > 0
+            ? Math.min(nextComputed.maxHp, hero.hp + hpGain)
+            : hero.hp,
+        maxMana: nextComputed.maxMana,
+        mana: Math.min(nextComputed.maxMana, hero.mana + manaGain),
+        atk: nextComputed.atk,
+        mag: nextComputed.mag,
+        def: nextComputed.def,
+        res: nextComputed.res,
+        spd: nextComputed.spd,
+        crit: nextComputed.crit,
+      };
 
-    res.json({
-      room: toRoomDTO(updatedRoom),
-      members: members.map(toMemberDTO),
-      run: toRunDTO(updatedRun),
+      party[targetIdx] = updatedHero;
+      const leader = party[0];
+
+      // Mirror hero progression into rooms.sync_state_json.combatState.allies (if present)
+      // while NEVER modifying or resetting rooms.ready_checks_json!
+      let nextSyncState = room.syncStateJson;
+      if (
+        nextSyncState?.combatState &&
+        Array.isArray(
+          (nextSyncState.combatState as { allies?: unknown[] }).allies
+        )
+      ) {
+        const cs = nextSyncState.combatState as Record<string, unknown> & {
+          allies: Array<Record<string, unknown>>;
+        };
+        const patchedAllies = cs.allies.map((a, idx) => {
+          const matchesSlot =
+            typeof a.slot === 'number'
+              ? a.slot === updatedHero.slot
+              : idx === targetIdx;
+          if (!matchesSlot) return a;
+          return {
+            ...a,
+            unspentStatPoints: updatedHero.unspentStatPoints,
+            allocatedStats: updatedHero.allocatedStats,
+            learnedClassSkillIds: updatedHero.learnedClassSkillIds,
+            pendingClassSkillPicks: updatedHero.pendingClassSkillPicks,
+            unlockedSkillIds: updatedHero.unlockedSkillIds,
+            masterySkillIds: updatedHero.masterySkillIds,
+            upgradedSkillIds: updatedHero.upgradedSkillIds,
+            pendingSkillMilestones: updatedHero.pendingSkillMilestones,
+            hp: updatedHero.hp,
+            maxHp: updatedHero.maxHp,
+            mana: updatedHero.mana,
+            maxMana: updatedHero.maxMana,
+            atk: updatedHero.atk,
+            mag: updatedHero.mag,
+            def: updatedHero.def,
+            res: updatedHero.res,
+            spd: updatedHero.spd,
+            crit: updatedHero.crit,
+          };
+        });
+        nextSyncState = {
+          ...nextSyncState,
+          combatState: {
+            ...cs,
+            allies: patchedAllies,
+          },
+        };
+      }
+
+      const nextVersion = room.version + 1;
+      // Atomic CAS on rooms.version (retries cleanly on concurrent edit from another player)
+      const [updatedRoom] = await db
+        .update(rooms)
+        .set({
+          version: nextVersion,
+          ...(nextSyncState !== room.syncStateJson
+            ? { syncStateJson: nextSyncState }
+            : {}),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(rooms.id, room.id), eq(rooms.version, room.version)))
+        .returning();
+
+      if (!updatedRoom) {
+        // Another player saved simultaneously -> retry cleanly against fresh DB state!
+        continue;
+      }
+
+      const [updatedRun] = await db
+        .update(runs)
+        .set({
+          level: leader.level,
+          hp: leader.hp,
+          maxHp: leader.maxHp,
+          mana: leader.mana,
+          maxMana: leader.maxMana,
+          statsJson: {
+            ...run.statsJson,
+            atk: leader.atk,
+            mag: leader.mag,
+            def: leader.def,
+            res: leader.res,
+            spd: leader.spd,
+            crit: leader.crit,
+            party,
+          },
+          updatedAt: new Date(),
+        })
+        .where(eq(runs.id, run.id))
+        .returning();
+
+      await notifyRoomUpdate(
+        updatedRoom.code,
+        buildRoomPusherPayload({
+          room: updatedRoom,
+          members,
+          party: updatedRun.statsJson.party,
+          reason: 'hero_progression',
+          actorUsername: authUser.username,
+        })
+      );
+
+      res.json({
+        room: toRoomDTO(updatedRoom),
+        members: members.map(toMemberDTO),
+        run: toRunDTO(updatedRun),
+      });
+      return;
+    }
+
+    res.status(503).json({
+      error: 'A sala está ocupada com outra atualização. Tente salvar novamente.',
     });
   } catch (err) {
     next(err);
@@ -2017,6 +2248,17 @@ router.post('/:code/vote', async (req, res, next) => {
     }
 
     const { topic, contextId, optionId } = parsed.data;
+
+    if (
+      topic === 'act_branch' &&
+      optionId !== 'cavernas' &&
+      optionId !== 'deserto'
+    ) {
+      res.status(400).json({
+        error: 'Opção de bioma inválida para o Ato 2. Escolha "cavernas" ou "deserto".',
+      });
+      return;
+    }
 
     let voteState: RoomVoteState =
       room.voteStateJson &&
@@ -2090,6 +2332,7 @@ router.post('/:code/vote', async (req, res, next) => {
     const allVoted = members.every((m) => Boolean(voteState.votes[m.playerId]));
     let nextSync: RoomSyncState = room.syncStateJson ?? { screenPhase: 'map' };
     let nextReady: RoomReadyChecksState = room.readyChecksJson ?? {};
+    let nextRoomStatus: 'lobby' | 'in_progress' | 'finished' | undefined;
     let updatedRun = run;
 
     if (allVoted) {
@@ -2786,64 +3029,118 @@ router.post('/:code/vote', async (req, res, next) => {
           };
           nextReady = { phase: 'event_result', readyPlayerIds: [] };
         }
-      } else if (topic === 'area_advance') {
-        const trans = buildNextAreaTransition(run);
-        const [savedRun] = await db
-          .update(runs)
-          .set({
-            currentAct: trans.nextAct,
-            biome: trans.nextBiome,
-            currentStage: 1,
-            maxStages: MAP_TOTAL_ROWS,
-            hp: trans.leader?.hp ?? run.hp,
-            mana: trans.leader?.mana ?? run.mana,
-            statsJson: { ...run.statsJson, party: trans.nextParty },
-            mapStateJson: trans.nextMap,
-            nextCombatModifiersJson: {},
-            updatedAt: new Date(),
-          })
-          .where(eq(runs.id, run.id))
-          .returning();
-        if (savedRun) updatedRun = savedRun;
+      } else if (topic === 'act_branch' || topic === 'area_advance') {
+        const trans = buildNextAreaTransition(run, resolvedOptionId);
+        if (trans.isCampaignVictory) {
+          const [savedRun] = await db
+            .update(runs)
+            .set({
+              status: 'victory',
+              currentBiome: trans.nextBiomeId,
+              campaignRoute: trans.completedRoute,
+              victoryBossId: trans.victoryBossId,
+              storyFlagsJson: {
+                ...(run.storyFlagsJson ?? {}),
+                ...(trans.completedRoute
+                  ? { campaign_route: trans.completedRoute }
+                  : {}),
+              },
+              updatedAt: new Date(),
+            })
+            .where(eq(runs.id, run.id))
+            .returning();
+          if (savedRun) updatedRun = savedRun;
 
-        nextSync = {
-          ...nextSync,
-          screenPhase: 'map',
-          combatState: null,
-          activeEvent: null,
-          lastActionEvent: null,
-          activeNodeId: trans.nextMap.currentNodeId,
-          activeNodeType: 'start',
-          campfireUsedByPlayerIds: [],
-        };
-        nextReady = {};
+          nextRoomStatus = 'finished';
+          nextSync = {
+            ...nextSync,
+            screenPhase: 'campaign_victory',
+            transitionMode: null,
+            combatState: null,
+            activeEvent: null,
+            lastActionEvent: null,
+            campfireUsedByPlayerIds: [],
+          };
+          nextReady = {};
+        } else {
+          const [savedRun] = await db
+            .update(runs)
+            .set({
+              currentAct: trans.nextAct,
+              currentBiome: trans.nextBiomeId,
+              campaignRoute: trans.completedRoute,
+              biome: trans.nextBiome,
+              currentStage: 1,
+              maxStages: MAP_TOTAL_ROWS,
+              hp: trans.leader?.hp ?? run.hp,
+              mana: trans.leader?.mana ?? run.mana,
+              statsJson: { ...run.statsJson, party: trans.nextParty },
+              mapStateJson: trans.nextMap,
+              nextCombatModifiersJson: {},
+              storyFlagsJson: {
+                ...(run.storyFlagsJson ?? {}),
+                current_biome_id: trans.nextBiomeId,
+                ...(trans.completedRoute
+                  ? { campaign_route: trans.completedRoute }
+                  : {}),
+              },
+              updatedAt: new Date(),
+            })
+            .where(eq(runs.id, run.id))
+            .returning();
+          if (savedRun) updatedRun = savedRun;
+
+          nextSync = {
+            ...nextSync,
+            screenPhase: 'map',
+            transitionMode: null,
+            combatState: null,
+            activeEvent: null,
+            lastActionEvent: null,
+            activeNodeId: trans.nextMap?.currentNodeId ?? null,
+            activeNodeType: 'start',
+            campfireUsedByPlayerIds: [],
+          };
+          nextReady = {};
+        }
       }
     }
 
     const nextVersion = room.version + 1;
-    const [updatedRoom] = await db
-      .update(rooms)
-      .set({
-        version: nextVersion,
-        voteStateJson: clearedVoteForNextStep ? null : voteState,
-        readyChecksJson: nextReady,
-        syncStateJson: nextSync,
-        updatedAt: new Date(),
+    const [[updatedRoom], updatedMembers] = await Promise.all([
+      db
+        .update(rooms)
+        .set({
+          version: nextVersion,
+          ...(nextRoomStatus ? { status: nextRoomStatus } : {}),
+          voteStateJson: clearedVoteForNextStep ? null : voteState,
+          readyChecksJson: nextReady,
+          syncStateJson: nextSync,
+          updatedAt: new Date(),
+        })
+        .where(eq(rooms.id, room.id))
+        .returning(),
+      db
+        .select()
+        .from(roomMembers)
+        .where(eq(roomMembers.roomId, room.id))
+        .orderBy(asc(roomMembers.joinedAt)),
+    ]);
+
+    const needsFullMapSync =
+      allVoted &&
+      (topic === 'act_branch' || topic === 'area_advance' || topic === 'event_choice');
+    await notifyRoomUpdate(
+      updatedRoom.code,
+      buildRoomPusherPayload({
+        room: updatedRoom,
+        members: updatedMembers,
+        party: updatedRun.statsJson.party,
+        reason: allVoted ? `vote_resolved:${topic}` : `vote_cast:${topic}`,
+        actorUsername: authUser.username,
+        forceFullSync: needsFullMapSync,
       })
-      .where(eq(rooms.id, room.id))
-      .returning();
-
-    const updatedMembers = await db
-      .select()
-      .from(roomMembers)
-      .where(eq(roomMembers.roomId, room.id))
-      .orderBy(asc(roomMembers.joinedAt));
-
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: allVoted ? `vote_resolved:${topic}` : `vote_cast:${topic}`,
-      actorUsername: authUser.username,
-    });
+    );
 
     res.json({
       room: toRoomDTO(updatedRoom),
@@ -3068,27 +3365,33 @@ router.post('/:code/player-action', async (req, res, next) => {
     }
 
     const nextVersion = room.version + 1;
-    const [updatedRoom] = await db
-      .update(rooms)
-      .set({
-        version: nextVersion,
-        syncStateJson: nextSync,
-        updatedAt: new Date(),
+    const [[updatedRoom], updatedMembers] = await Promise.all([
+      db
+        .update(rooms)
+        .set({
+          version: nextVersion,
+          syncStateJson: nextSync,
+          updatedAt: new Date(),
+        })
+        .where(eq(rooms.id, room.id))
+        .returning(),
+      db
+        .select()
+        .from(roomMembers)
+        .where(eq(roomMembers.roomId, room.id))
+        .orderBy(asc(roomMembers.joinedAt)),
+    ]);
+
+    await notifyRoomUpdate(
+      updatedRoom.code,
+      buildRoomPusherPayload({
+        room: updatedRoom,
+        members: updatedMembers,
+        party: updatedRun.statsJson.party,
+        reason: `player_action:${body.action}`,
+        actorUsername: authUser.username,
       })
-      .where(eq(rooms.id, room.id))
-      .returning();
-
-    const updatedMembers = await db
-      .select()
-      .from(roomMembers)
-      .where(eq(roomMembers.roomId, room.id))
-      .orderBy(asc(roomMembers.joinedAt));
-
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: `player_action:${body.action}`,
-      actorUsername: authUser.username,
-    });
+    );
 
     res.json({
       room: toRoomDTO(updatedRoom),
@@ -3322,11 +3625,16 @@ router.post('/:code/evolve-hero', async (req, res, next) => {
       .where(eq(rooms.id, room.id))
       .returning();
 
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: `evolve_hero:${evo.id}`,
-      actorUsername: authUser.username,
-    });
+    await notifyRoomUpdate(
+      updatedRoom.code,
+      buildRoomPusherPayload({
+        room: updatedRoom,
+        members,
+        party: (savedRun ?? run).statsJson.party,
+        reason: `evolve_hero:${evo.id}`,
+        actorUsername: authUser.username,
+      })
+    );
 
     res.json({
       room: toRoomDTO(updatedRoom),
@@ -3340,6 +3648,9 @@ router.post('/:code/evolve-hero', async (req, res, next) => {
 
 // =========================================================================
 // 11. POST /api/rooms/:code/ready-check - Synchronized phase transition
+//     Atomic CAS retry merge: zero 409 conflicts on concurrent "Pronto" clicks,
+//     exclusively stores player_id (req.user.id) without duplicates, and supports
+//     Host-only `{ forceAdvance: true }` emergency escape!
 // =========================================================================
 router.post('/:code/ready-check', async (req, res, next) => {
   try {
@@ -3353,246 +3664,377 @@ router.post('/:code/ready-check', async (req, res, next) => {
     }
 
     const authUser = req.user!;
-    const loaded = await loadRoomByCode(req.params.code);
-    if (!loaded) {
-      res.status(404).json({ error: 'Sala não encontrada.' });
-      return;
-    }
+    const { phase, ready, forceAdvance } = parsed.data;
+    const MAX_ATTEMPTS = 5;
 
-    const { room, members, run } = loaded;
-    if (room.status !== 'in_progress' || !run) {
-      res.status(409).json({ error: 'A partida desta sala não está ativa.' });
-      return;
-    }
-    if (!members.some((m) => m.playerId === authUser.id)) {
-      res.status(403).json({ error: 'Você não faz parte desta sala.' });
-      return;
-    }
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
+      const loaded = await loadRoomByCode(req.params.code);
+      if (!loaded) {
+        res.status(404).json({ error: 'Sala não encontrada.' });
+        return;
+      }
 
-    const { phase, ready } = parsed.data;
-    const prevReady = room.readyChecksJson ?? {};
-    const readySet = new Set(
-      prevReady.phase === phase ? prevReady.readyPlayerIds ?? [] : []
-    );
+      const { room, members, run } = loaded;
+      if (room.status !== 'in_progress' || !run) {
+        res.status(409).json({ error: 'A partida desta sala não está ativa.' });
+        return;
+      }
+      if (!members.some((m) => m.playerId === authUser.id)) {
+        res.status(403).json({ error: 'Você não faz parte desta sala.' });
+        return;
+      }
 
-    let nextSync: RoomSyncState = room.syncStateJson ?? { screenPhase: 'map' };
-    let nextVote: RoomVoteState | null = room.voteStateJson;
-    let updatedRun = run;
-    let updatedMembersList = members;
-
-    // Special rules for evolution_event:
-    // - Eligible owners must pick their evolution before marking ready
-    // - Teammates with NO eligible hero receive +25 individual Gold and +30 XP support bonus!
-    if (phase === 'evolution_event' && ready && nextSync.evolutionEventState) {
-      const evoState = nextSync.evolutionEventState;
-      const evoEventDef = findEvolutionEventById(evoState.eventId);
-      const party = [...(run.statsJson.party ?? [])];
-      const myEligiblePending = party.some(
-        (h) =>
-          h.ownerPlayerId === authUser.id &&
-          (h.baseClassId ?? getClassIdFromName(h.className)) ===
-            evoState.baseClassId &&
-          !h.evolutionId
-      );
-      if (myEligiblePending) {
-        res.status(400).json({
-          error: 'Escolha o caminho de evolução do seu herói antes de marcar Pronto.',
+      if (forceAdvance && authUser.id !== room.hostPlayerId) {
+        res.status(403).json({
+          error: 'Apenas o Host da sala pode forçar o retorno ao Mapa.',
         });
         return;
       }
 
-      const myHasClass = party.some(
-        (h) =>
-          h.ownerPlayerId === authUser.id &&
-          (h.baseClassId ?? getClassIdFromName(h.className)) ===
-            evoState.baseClassId
+      const validMemberPlayerIds = new Set(members.map((m) => m.playerId));
+      const prevReady = room.readyChecksJson ?? {};
+      // Store EXCLUSIVELY valid player_id values (req.user.id), deduplicated
+      const readySet = new Set<string>(
+        prevReady.phase === phase
+          ? (prevReady.readyPlayerIds ?? []).filter((id) =>
+              validMemberPlayerIds.has(id)
+            )
+          : []
       );
-      const supportedSet = new Set(evoState.supportedPlayerIds ?? []);
-      if (!myHasClass && !supportedSet.has(authUser.id)) {
-        const goldBonus = evoEventDef?.supportGoldReward ?? 25;
-        const xpBonus = evoEventDef?.supportXpReward ?? 30;
-        const callerMember = members.find((m) => m.playerId === authUser.id);
-        if (callerMember) {
-          await db
-            .update(roomMembers)
-            .set({ gold: callerMember.gold + goldBonus })
-            .where(eq(roomMembers.id, callerMember.id));
-        }
-        const nextParty = party.map((h) =>
-          h.ownerPlayerId === authUser.id ? applyXpToHero(h, xpBonus) : h
-        );
-        const leader = nextParty[0];
-        const [savedRun] = await db
-          .update(runs)
-          .set({
-            level: leader?.level ?? run.level,
-            xp: leader?.xp ?? run.xp,
-            xpToNext: leader?.xpToNext ?? run.xpToNext,
-            statsJson: { ...run.statsJson, party: nextParty },
-            updatedAt: new Date(),
-          })
-          .where(eq(runs.id, run.id))
-          .returning();
-        if (savedRun) updatedRun = savedRun;
 
-        supportedSet.add(authUser.id);
-        nextSync = {
-          ...nextSync,
-          evolutionEventState: {
-            ...evoState,
-            supportedPlayerIds: Array.from(supportedSet),
-          },
-        };
-        updatedMembersList = await db
-          .select()
-          .from(roomMembers)
-          .where(eq(roomMembers.roomId, room.id))
-          .orderBy(asc(roomMembers.joinedAt));
-      }
-    }
+      let nextSync: RoomSyncState = room.syncStateJson ?? { screenPhase: 'map' };
+      let nextVote: RoomVoteState | null = room.voteStateJson;
+      let updatedRun = run;
+      let updatedMembersList = members;
 
-    if (ready) {
-      readySet.add(authUser.id);
-    } else {
-      readySet.delete(authUser.id);
-    }
-
-    const evoStillPending =
-      phase === 'evolution_event' &&
-      Boolean(nextSync.evolutionEventState) &&
-      (updatedRun.statsJson.party ?? []).some(
-        (h) =>
-          (h.baseClassId ?? getClassIdFromName(h.className)) ===
-            nextSync.evolutionEventState!.baseClassId && !h.evolutionId
-      );
-    const allReady =
-      !evoStillPending && members.every((m) => readySet.has(m.playerId));
-    let nextReady: RoomReadyChecksState = {
-      phase,
-      readyPlayerIds: Array.from(readySet),
-    };
-
-    if (allReady) {
-      nextReady = {};
-      nextVote = null;
-
-      if (phase === 'area_cleared') {
-        const trans = buildNextAreaTransition(run);
-        const [savedRun] = await db
-          .update(runs)
-          .set({
-            currentAct: trans.nextAct,
-            biome: trans.nextBiome,
-            currentStage: 1,
-            maxStages: MAP_TOTAL_ROWS,
-            hp: trans.leader?.hp ?? run.hp,
-            mana: trans.leader?.mana ?? run.mana,
-            statsJson: { ...run.statsJson, party: trans.nextParty },
-            mapStateJson: trans.nextMap,
-            nextCombatModifiersJson: {},
-            updatedAt: new Date(),
-          })
-          .where(eq(runs.id, run.id))
-          .returning();
-        if (savedRun) updatedRun = savedRun;
-
-        nextSync = {
-          ...nextSync,
-          screenPhase: 'map',
-          combatState: null,
-          activeEvent: null,
-          lastActionEvent: null,
-          activeNodeId: trans.nextMap.currentNodeId,
-          activeNodeType: 'start',
-          campfireUsedByPlayerIds: [],
-        };
-      } else if (
-        phase === 'event_result' &&
-        (nextSync.pendingSpecialCombat ||
-          nextSync.activeEventState?.pendingSpecialCombat)
+      // Special rules for evolution_event (unless Host forced advance)
+      if (
+        !forceAdvance &&
+        phase === 'evolution_event' &&
+        ready &&
+        nextSync.evolutionEventState
       ) {
-        const spec =
-          nextSync.pendingSpecialCombat ??
-          nextSync.activeEventState?.pendingSpecialCombat ??
-          null;
-        nextSync = {
-          ...nextSync,
-          screenPhase: 'battle',
-          combatState: null,
-          activeEvent: null,
-          activeEventState: null,
-          pendingSpecialCombat: spec,
-          lastActionEvent: null,
-          activeNodeType: spec?.difficulty === 'elite' ? 'elite' : 'combat',
-          campfireUsedByPlayerIds: [],
-        };
-      } else {
-        // shop, campfire, event_result, levelup -> complete node & advance to 'map' (or 'area_cleared' after Boss levelup)
-        const wasBossNode = nextSync.activeNodeType === 'boss';
-        const completedMap = markMapNodeCompleted(run.mapStateJson);
+        const evoState = nextSync.evolutionEventState;
+        const evoEventDef = findEvolutionEventById(evoState.eventId);
+        const party = [...(run.statsJson.party ?? [])];
+        const myEligiblePending = party.some(
+          (h) =>
+            h.ownerPlayerId === authUser.id &&
+            (h.baseClassId ?? getClassIdFromName(h.className)) ===
+              evoState.baseClassId &&
+            !h.evolutionId
+        );
+        if (myEligiblePending) {
+          res.status(400).json({
+            error:
+              'Escolha o caminho de evolução do seu herói antes de marcar Pronto.',
+          });
+          return;
+        }
 
-        const [savedRun] = await db
-          .update(runs)
-          .set({
+        const myHasClass = party.some(
+          (h) =>
+            h.ownerPlayerId === authUser.id &&
+            (h.baseClassId ?? getClassIdFromName(h.className)) ===
+              evoState.baseClassId
+        );
+        const supportedSet = new Set(evoState.supportedPlayerIds ?? []);
+        if (!myHasClass && !supportedSet.has(authUser.id)) {
+          const goldBonus = evoEventDef?.supportGoldReward ?? 25;
+          const xpBonus = evoEventDef?.supportXpReward ?? 30;
+          const callerMember = members.find((m) => m.playerId === authUser.id);
+          const nextParty = party.map((h) =>
+            h.ownerPlayerId === authUser.id ? applyXpToHero(h, xpBonus) : h
+          );
+          const leader = nextParty[0];
+
+          const [savedRuns] = await Promise.all([
+            db
+              .update(runs)
+              .set({
+                level: leader?.level ?? run.level,
+                xp: leader?.xp ?? run.xp,
+                xpToNext: leader?.xpToNext ?? run.xpToNext,
+                statsJson: { ...run.statsJson, party: nextParty },
+                updatedAt: new Date(),
+              })
+              .where(eq(runs.id, run.id))
+              .returning(),
+            callerMember
+              ? db
+                  .update(roomMembers)
+                  .set({ gold: callerMember.gold + goldBonus })
+                  .where(eq(roomMembers.id, callerMember.id))
+              : Promise.resolve(),
+          ]);
+          if (savedRuns[0]) updatedRun = savedRuns[0];
+
+          supportedSet.add(authUser.id);
+          nextSync = {
+            ...nextSync,
+            evolutionEventState: {
+              ...evoState,
+              supportedPlayerIds: Array.from(supportedSet),
+            },
+          };
+          updatedMembersList = await db
+            .select()
+            .from(roomMembers)
+            .where(eq(roomMembers.roomId, room.id))
+            .orderBy(asc(roomMembers.joinedAt));
+        }
+      }
+
+      if (ready || forceAdvance) {
+        readySet.add(authUser.id);
+      } else {
+        readySet.delete(authUser.id);
+      }
+
+      const evoStillPending =
+        !forceAdvance &&
+        phase === 'evolution_event' &&
+        Boolean(nextSync.evolutionEventState) &&
+        (updatedRun.statsJson.party ?? []).some(
+          (h) =>
+            (h.baseClassId ?? getClassIdFromName(h.className)) ===
+              nextSync.evolutionEventState!.baseClassId && !h.evolutionId
+        );
+
+      const allReady =
+        Boolean(forceAdvance) ||
+        (!evoStillPending && members.every((m) => readySet.has(m.playerId)));
+
+      let nextReady: RoomReadyChecksState = {
+        phase,
+        readyPlayerIds: Array.from(readySet),
+      };
+
+      let pendingRunUpdate: Partial<typeof runs.$inferInsert> | null = null;
+      let nextRoomStatus: 'lobby' | 'in_progress' | 'finished' | undefined;
+      let needsFullMapSync = false;
+
+      if (allReady) {
+        nextReady = {};
+        nextVote = null;
+
+        if (phase === 'area_cleared') {
+          const trans = buildNextAreaTransition(updatedRun);
+          needsFullMapSync = true;
+          if (trans.isCampaignVictory) {
+            pendingRunUpdate = {
+              status: 'victory',
+              currentBiome: trans.nextBiomeId,
+              campaignRoute: trans.completedRoute,
+              victoryBossId: trans.victoryBossId,
+              storyFlagsJson: {
+                ...(updatedRun.storyFlagsJson ?? {}),
+                ...(trans.completedRoute
+                  ? { campaign_route: trans.completedRoute }
+                  : {}),
+              },
+              updatedAt: new Date(),
+            };
+            nextRoomStatus = 'finished';
+            nextSync = {
+              ...nextSync,
+              screenPhase: 'campaign_victory',
+              transitionMode: null,
+              combatState: null,
+              activeEvent: null,
+              lastActionEvent: null,
+              campfireUsedByPlayerIds: [],
+            };
+          } else {
+            pendingRunUpdate = {
+              currentAct: trans.nextAct,
+              currentBiome: trans.nextBiomeId,
+              campaignRoute: trans.completedRoute,
+              biome: trans.nextBiome,
+              currentStage: 1,
+              maxStages: MAP_TOTAL_ROWS,
+              hp: trans.leader?.hp ?? updatedRun.hp,
+              mana: trans.leader?.mana ?? updatedRun.mana,
+              statsJson: { ...updatedRun.statsJson, party: trans.nextParty },
+              mapStateJson: trans.nextMap,
+              nextCombatModifiersJson: {},
+              storyFlagsJson: {
+                ...(updatedRun.storyFlagsJson ?? {}),
+                current_biome_id: trans.nextBiomeId,
+                ...(trans.completedRoute
+                  ? { campaign_route: trans.completedRoute }
+                  : {}),
+              },
+              updatedAt: new Date(),
+            };
+            nextSync = {
+              ...nextSync,
+              screenPhase: 'map',
+              transitionMode: null,
+              combatState: null,
+              activeEvent: null,
+              lastActionEvent: null,
+              activeNodeId: trans.nextMap?.currentNodeId ?? null,
+              activeNodeType: 'start',
+              campfireUsedByPlayerIds: [],
+            };
+          }
+        } else if (
+          phase === 'event_result' &&
+          (nextSync.pendingSpecialCombat ||
+            nextSync.activeEventState?.pendingSpecialCombat)
+        ) {
+          const spec =
+            nextSync.pendingSpecialCombat ??
+            nextSync.activeEventState?.pendingSpecialCombat ??
+            null;
+          nextSync = {
+            ...nextSync,
+            screenPhase: 'battle',
+            combatState: null,
+            activeEvent: null,
+            activeEventState: null,
+            pendingSpecialCombat: spec,
+            lastActionEvent: null,
+            activeNodeType: spec?.difficulty === 'elite' ? 'elite' : 'combat',
+            campfireUsedByPlayerIds: [],
+          };
+        } else {
+          // shop, campfire, event_result, levelup -> complete node & advance to 'map' (or 'area_cleared'/'campaign_victory' after Boss levelup)
+          const wasBossNode = nextSync.activeNodeType === 'boss';
+          const completedMap = markMapNodeCompleted(updatedRun.mapStateJson);
+          pendingRunUpdate = {
             mapStateJson: completedMap,
             updatedAt: new Date(),
-          })
-          .where(eq(runs.id, run.id))
-          .returning();
-        if (savedRun) updatedRun = savedRun;
+          };
 
-        if (phase === 'levelup' && wasBossNode) {
-          nextSync = {
-            ...nextSync,
-            screenPhase: 'area_cleared',
-            combatState: null,
-            activeEvent: null,
-            activeEventState: null,
-            pendingSpecialCombat: null,
-            campfireUsedByPlayerIds: [],
-          };
-          nextReady = { phase: 'area_cleared', readyPlayerIds: [] };
-        } else {
-          nextSync = {
-            ...nextSync,
-            screenPhase: 'map',
-            combatState: null,
-            activeEvent: null,
-            activeEventState: null,
-            pendingSpecialCombat: null,
-            evolutionEventState: null,
-            activeUnlockEventId: null,
-            unlockClassId: null,
-            lastActionEvent: null,
-            campfireUsedByPlayerIds: [],
-          };
+          if (phase === 'levelup' && wasBossNode && !forceAdvance) {
+            const currentBiomeId = resolveBiomeId(
+              updatedRun.currentBiome ||
+                updatedRun.mapStateJson?.biomeId ||
+                updatedRun.biome,
+              updatedRun.currentAct ?? 1
+            );
+            if (isCampaignFinalBiome(currentBiomeId)) {
+              const completedRoute = getCampaignRouteForBiome(currentBiomeId);
+              const victoryBossId = BIOMES[currentBiomeId].bossId;
+              pendingRunUpdate = {
+                mapStateJson: completedMap,
+                status: 'victory',
+                currentBiome: currentBiomeId,
+                campaignRoute: completedRoute,
+                victoryBossId,
+                storyFlagsJson: {
+                  ...(updatedRun.storyFlagsJson ?? {}),
+                  ...(completedRoute ? { campaign_route: completedRoute } : {}),
+                },
+                updatedAt: new Date(),
+              };
+              nextRoomStatus = 'finished';
+              needsFullMapSync = true;
+              nextSync = {
+                ...nextSync,
+                screenPhase: 'campaign_victory',
+                transitionMode: null,
+                combatState: null,
+                activeEvent: null,
+                activeEventState: null,
+                pendingSpecialCombat: null,
+                campfireUsedByPlayerIds: [],
+              };
+              nextReady = {};
+            } else {
+              const allowedNext = getNextBiomeChoices(currentBiomeId);
+              const isAct1Branch = allowedNext.length > 1;
+              nextSync = {
+                ...nextSync,
+                screenPhase: 'area_cleared',
+                transitionMode: isAct1Branch
+                  ? 'act2_branch_vote'
+                  : 'act3_advance',
+                combatState: null,
+                activeEvent: null,
+                activeEventState: null,
+                pendingSpecialCombat: null,
+                campfireUsedByPlayerIds: [],
+              };
+              nextReady = isAct1Branch
+                ? {}
+                : { phase: 'area_cleared', readyPlayerIds: [] };
+            }
+          } else {
+            nextSync = {
+              ...nextSync,
+              screenPhase: 'map',
+              transitionMode: null,
+              combatState: null,
+              activeEvent: null,
+              activeEventState: null,
+              pendingSpecialCombat: null,
+              evolutionEventState: null,
+              activeUnlockEventId: null,
+              unlockClassId: null,
+              lastActionEvent: null,
+              campfireUsedByPlayerIds: [],
+            };
+          }
         }
       }
+
+      const nextVersion = room.version + 1;
+      const [updatedRoom] = await db
+        .update(rooms)
+        .set({
+          version: nextVersion,
+          ...(nextRoomStatus ? { status: nextRoomStatus } : {}),
+          readyChecksJson: nextReady,
+          voteStateJson: nextVote,
+          syncStateJson: nextSync,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(rooms.id, room.id), eq(rooms.version, room.version)))
+        .returning();
+
+      if (!updatedRoom) {
+        // Concurrent update from another player -> retry cleanly against fresh DB state!
+        continue;
+      }
+
+      if (pendingRunUpdate) {
+        const [savedRun] = await db
+          .update(runs)
+          .set(pendingRunUpdate)
+          .where(eq(runs.id, updatedRun.id))
+          .returning();
+        if (savedRun) updatedRun = savedRun;
+      }
+
+      await notifyRoomUpdate(
+        updatedRoom.code,
+        buildRoomPusherPayload({
+          room: updatedRoom,
+          members: updatedMembersList,
+          party: updatedRun.statsJson.party,
+          reason: forceAdvance
+            ? `ready_forced:${phase}`
+            : allReady
+            ? `ready_resolved:${phase}`
+            : `ready_check:${phase}`,
+          actorUsername: authUser.username,
+          forceFullSync: needsFullMapSync,
+        })
+      );
+
+      res.json({
+        room: toRoomDTO(updatedRoom),
+        members: updatedMembersList.map(toMemberDTO),
+        run: toRunDTO(updatedRun),
+      });
+      return;
     }
 
-    const nextVersion = room.version + 1;
-    const [updatedRoom] = await db
-      .update(rooms)
-      .set({
-        version: nextVersion,
-        readyChecksJson: nextReady,
-        voteStateJson: nextVote,
-        syncStateJson: nextSync,
-        updatedAt: new Date(),
-      })
-      .where(eq(rooms.id, room.id))
-      .returning();
-
-    await notifyRoomUpdate(updatedRoom.code, {
-      version: updatedRoom.version,
-      reason: allReady ? `ready_resolved:${phase}` : `ready_check:${phase}`,
-      actorUsername: authUser.username,
-    });
-
-    res.json({
-      room: toRoomDTO(updatedRoom),
-      members: updatedMembersList.map(toMemberDTO),
-      run: toRunDTO(updatedRun),
+    res.status(503).json({
+      error: 'A sala está ocupada com outra confirmação. Tente novamente.',
     });
   } catch (err) {
     next(err);

@@ -247,7 +247,10 @@ export function ExpeditionMap() {
     closeMapModal();
 
     const actNum = run.currentAct ?? map.act ?? 1;
-    const areaCfg = getAreaConfig(actNum);
+    const areaCfg = getAreaConfig(
+      actNum,
+      map.biomeId ?? map.areaId ?? run.biome
+    );
     const winningNode = map.nodes.find(
       (n) => n.id === pendingMapTransition.toNodeId
     );
@@ -348,7 +351,10 @@ export function ExpeditionMap() {
   if (!run || !map || !currentNode) return null;
 
   const act = run.currentAct ?? map.act ?? 1;
-  const area = getAreaConfig(act);
+  const area = getAreaConfig(
+    act,
+    run.currentBiome ?? map.biomeId ?? map.areaId ?? run.biome
+  );
   const relics = isMultiplayer ? (myMember?.relicsJson ?? []) : (run.relicsJson ?? []);
   const displayGold = isMultiplayer ? (myMember?.gold ?? 0) : run.gold;
   const nextMods = run.nextCombatModifiersJson ?? {};
@@ -519,7 +525,14 @@ export function ExpeditionMap() {
       <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex flex-wrap items-start justify-between gap-2 p-3 sm:p-4">
         {/* Top-Left: Area, Depth, Relics & Pending Buff */}
         <div className="pointer-events-auto flex flex-col gap-1.5">
-          <div className="flex items-center gap-2.5 rounded-xl border border-amber-500/25 bg-slate-950/78 px-3 py-1.5 backdrop-blur-md shadow-xl">
+          <div
+            className="flex items-center gap-2.5 rounded-xl border bg-slate-950/82 px-3.5 py-1.5 backdrop-blur-md shadow-xl"
+            style={{
+              borderColor: `${area.accentColor}66`,
+              boxShadow: `0 0 18px ${area.accentColor}22`,
+            }}
+            title={area.subtitle}
+          >
             <Compass
               className="h-4 w-4 shrink-0"
               style={{ color: area.accentColor }}
@@ -527,7 +540,14 @@ export function ExpeditionMap() {
             <span className="font-display text-xs sm:text-sm font-extrabold tracking-wide text-amber-100">
               Ato {toRomanAct(act)} — {area.name}
             </span>
-            <span className="rounded-md border border-amber-400/35 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+            <span
+              className="rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-bold"
+              style={{
+                borderColor: `${area.accentColor}55`,
+                backgroundColor: `${area.accentColor}20`,
+                color: area.accentColor,
+              }}
+            >
               {currentNode.row}/{maxRow}
             </span>
           </div>

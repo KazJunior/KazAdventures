@@ -48,7 +48,14 @@ export type SharedStatusEffectType =
   | 'enfraquecido'
   | 'res_up'
   | 'armadilha'
-  | 'crit_up';
+  | 'crit_up'
+  // Campaign 3-Act / 5-Biome enemy & boss statuses
+  | 'enraizado'
+  | 'atordoado'
+  | 'vulneravel'
+  | 'subterraneo'
+  | 'enigma_sol'
+  | 'miragem';
 
 export type SharedSkillElement = 'fire' | 'ice' | 'lightning' | 'tri';
 

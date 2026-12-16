@@ -1,11 +1,18 @@
 import Pusher from 'pusher';
-import type { RoomClassUnlockedPayload } from '../../../shared/types/index.js';
+import type {
+  PartyMemberState,
+  RoomClassUnlockedPayload,
+  RoomMemberSummaryDTO,
+  RoomPusherUpdatePayload,
+  RoomReadyChecksState,
+  RoomStatus,
+  RoomSyncState,
+  RoomVoteState,
+} from '../../../shared/types/index.js';
 
-export interface RoomUpdatePayload {
-  version: number;
-  reason: string;
-  actorUsername?: string;
-}
+export type RoomUpdatePayload = RoomPusherUpdatePayload;
+
+const PUSHER_MAX_DIRECT_BYTES = 9000; // Pusher hard limit is 10 KB
 
 let cachedPusher: Pusher | null | undefined;
 let missingConfigWarned = false;
@@ -42,21 +49,94 @@ function getPusherClient(): Pusher | null {
   return cachedPusher;
 }
 
+export function buildRoomPusherPayload(opts: {
+  room: {
+    version: number;
+    status: RoomStatus;
+    syncStateJson: RoomSyncState | null;
+    voteStateJson: RoomVoteState | null;
+    readyChecksJson: RoomReadyChecksState;
+  };
+  members?: Array<{
+    id: string;
+    playerId: string;
+    username: string;
+    selectedClassesJson: RoomMemberSummaryDTO['selectedClassesJson'];
+    isReady: boolean;
+    gold: number;
+  }>;
+  party?: PartyMemberState[];
+  reason: string;
+  actorUsername?: string;
+  forceFullSync?: boolean;
+}): RoomPusherUpdatePayload {
+  if (opts.forceFullSync) {
+    return {
+      version: opts.room.version,
+      reason: opts.reason,
+      actorUsername: opts.actorUsername,
+      roomStatus: opts.room.status,
+      needsFullSync: true,
+    };
+  }
+
+  const membersSummary: RoomMemberSummaryDTO[] | undefined = opts.members?.map(
+    (m) => ({
+      id: m.id,
+      playerId: m.playerId,
+      username: m.username,
+      selectedClassesJson: m.selectedClassesJson ?? [],
+      isReady: Boolean(m.isReady),
+      gold: m.gold ?? 0,
+    })
+  );
+
+  return {
+    version: opts.room.version,
+    reason: opts.reason,
+    actorUsername: opts.actorUsername,
+    roomStatus: opts.room.status,
+    needsFullSync: false,
+    syncState: opts.room.syncStateJson,
+    voteState: opts.room.voteStateJson,
+    readyChecks: opts.room.readyChecksJson,
+    membersSummary,
+    ...(opts.party ? { partySummary: opts.party } : {}),
+  };
+}
+
 /**
- * Triggers a lightweight real-time notification on channel `room-<CODE>`
- * so connected clients fetch the latest state via GET /api/rooms/:code/sync.
- * Never throws when Pusher keys are absent or temporarily unreachable.
+ * Triggers a real-time notification on channel `room-<CODE>`.
+ * If the serialized payload fits under 9,000 bytes (Pusher's limit is 10 KB),
+ * sends the updated state DIRECTLY inside the Pusher event so clients apply it
+ * with ZERO extra GET /api/rooms/:code/sync round-trip!
+ * Falls back to `{ version, reason, needsFullSync: true }` only when > 9 KB.
  */
 export async function notifyRoomUpdate(
   roomCode: string,
-  payload: RoomUpdatePayload
+  payload: RoomPusherUpdatePayload
 ): Promise<void> {
   const client = getPusherClient();
   if (!client) return;
 
   const channel = `room-${roomCode.trim().toUpperCase()}`;
+
+  let finalPayload: RoomPusherUpdatePayload = payload;
+  if (!payload.needsFullSync) {
+    const byteLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+    if (byteLen >= PUSHER_MAX_DIRECT_BYTES) {
+      finalPayload = {
+        version: payload.version,
+        reason: payload.reason,
+        actorUsername: payload.actorUsername,
+        roomStatus: payload.roomStatus,
+        needsFullSync: true,
+      };
+    }
+  }
+
   try {
-    await client.trigger(channel, 'room_updated', payload);
+    await client.trigger(channel, 'room_updated', finalPayload);
   } catch (err) {
     console.warn(`[Pusher] Falha ao notificar canal ${channel}:`, err);
   }

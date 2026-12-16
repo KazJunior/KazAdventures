@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -8,10 +9,12 @@ import {
   Coins,
   Compass,
   Crosshair,
+  Crown,
   Flame,
   Home,
   Loader2,
   Lock,
+  Shield,
   Skull,
   Sparkles,
   Star,
@@ -30,6 +33,7 @@ import { getAreaConfig } from '@shared/data/areas';
 import { COMBAT_MODIFIER_LABELS } from '@shared/data/events';
 import { findEvolutionById } from '@shared/data/evolutions';
 import { getFullCoreSkillKit } from '@shared/utils/heroSkills';
+import { sound } from '../utils/sound';
 import { StatusBadge } from './CombatantModel';
 
 export function BattleHUD() {
@@ -51,6 +55,7 @@ export function BattleHUD() {
   const activeNodeDifficulty = useBattleStore((s) => s.activeNodeDifficulty);
   const eliteBannerVisible = useBattleStore((s) => s.eliteBannerVisible);
   const bossPhase = useBattleStore((s) => s.bossPhase);
+  const bossPhaseEvent = useBattleStore((s) => s.bossPhaseEvent);
   const bossChargingWarning = useBattleStore((s) => s.bossChargingWarning);
   const bossStoryNotes = useBattleStore((s) => s.bossStoryNotes);
 
@@ -69,6 +74,83 @@ export function BattleHUD() {
   const mpMembers = useMultiplayerStore((s) => s.members);
   const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
   const mpIsHost = useMultiplayerStore((s) => s.isHost);
+
+  const prevBossPhaseRef = useRef<1 | 2>(bossPhase);
+  const lastPhaseEventKeyRef = useRef<string | null>(null);
+  const [cinematicPhase2Banner, setCinematicPhase2Banner] = useState<{
+    title: string;
+    subtitle: string;
+    accentColor: string;
+  } | null>(null);
+
+  const activeBossUnit = enemies.find((e) => e.isBoss && e.hp > 0) ?? null;
+
+  useEffect(() => {
+    const eventKey = bossPhaseEvent
+      ? `${bossPhaseEvent.bossId}:${bossPhaseEvent.title}`
+      : null;
+    const transitionedToPhase2 =
+      prevBossPhaseRef.current === 1 && bossPhase === 2;
+    const hasNewEvent = Boolean(
+      eventKey && eventKey !== lastPhaseEventKeyRef.current
+    );
+
+    prevBossPhaseRef.current = bossPhase;
+
+    if (hasNewEvent && bossPhaseEvent) {
+      lastPhaseEventKeyRef.current = eventKey;
+      sound.playBossPhase2();
+      setCinematicPhase2Banner({
+        title: bossPhaseEvent.title,
+        subtitle: bossPhaseEvent.subtitle,
+        accentColor: bossPhaseEvent.accentColor,
+      });
+      const timer = window.setTimeout(() => {
+        setCinematicPhase2Banner(null);
+      }, 2200);
+      return () => window.clearTimeout(timer);
+    }
+
+    if (transitionedToPhase2 && activeBossUnit) {
+      sound.playBossPhase2();
+      const eid = activeBossUnit.enemyId ?? '';
+      const fallbackBanner =
+        eid === 'ignis_vulcao'
+          ? {
+              title: '🔥 ERUPÇÃO DO NÚCLEO',
+              subtitle: 'Ignis desperta sua fúria magmática!',
+              accentColor: '#f97316',
+            }
+          : eid === 'malakor_abismo'
+          ? {
+              title: '🕳 FORMA PRIMORDIAL',
+              subtitle: 'Malakor rasga o vazio e invoca Olhos Abissais!',
+              accentColor: '#c084fc',
+            }
+          : eid === 'esfinge_sol'
+          ? {
+              title: '☀ JULGAMENTO DO ZÊNITE',
+              subtitle: 'A Esfinge desperta o Raio do Obelisco!',
+              accentColor: '#f59e0b',
+            }
+          : eid === 'wyrm_profundezas'
+          ? {
+              title: '💎 FÚRIA SUBTERRÂNEA',
+              subtitle: 'O Wyrm das Profundezas abala a caverna!',
+              accentColor: '#22d3ee',
+            }
+          : {
+              title: '🌿 IRA ANCESTRAL',
+              subtitle: `${activeBossUnit.name} entra na Fase II!`,
+              accentColor: '#4ade80',
+            };
+      setCinematicPhase2Banner(fallbackBanner);
+      const timer = window.setTimeout(() => {
+        setCinematicPhase2Banner(null);
+      }, 2200);
+      return () => window.clearTimeout(timer);
+    }
+  }, [bossPhase, bossPhaseEvent, activeBossUnit]);
 
   if (!run) return null;
 
@@ -228,19 +310,219 @@ export function BattleHUD() {
       )}
 
       {/* ================================================================= */}
-      {/* ALERTA DE CARGA DO CHEFE FINAL (Topo Central)                     */}
+      {/* BARRA DE CHEFE DESTACADA NO TOPO CENTRAL (FASE I / II + 50% HP)   */}
       {/* ================================================================= */}
-      {bossChargingWarning && (
-        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-30">
-          <div className="inline-flex items-center gap-2 rounded-2xl border border-amber-300 bg-rose-950/92 px-5 py-2 text-xs md:text-sm font-extrabold text-amber-200 shadow-2xl shadow-rose-950/80 backdrop-blur-md animate-pulse">
-            <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0" />
-            <span>
-              {bossChargingWarning} — Use <strong>Foco</strong>,{' '}
-              <strong>Escudo</strong> ou <strong>Provocar</strong>!
+      {activeBossUnit && (() => {
+        const bHpPct = Math.max(
+          0,
+          Math.min(100, (activeBossUnit.hp / Math.max(1, activeBossUnit.maxHp)) * 100)
+        );
+        const bShieldPct = Math.max(
+          0,
+          Math.min(100, (activeBossUnit.shield / Math.max(1, activeBossUnit.maxHp)) * 100)
+        );
+        const effectiveBossPhase: 1 | 2 =
+          activeBossUnit.bossPhase === 2 || bossPhase === 2 ? 2 : 1;
+
+        return (
+          <div className="fixed top-3 left-1/2 -translate-x-1/2 z-30 w-[min(92vw,34rem)] px-3 pointer-events-none">
+            <div
+              className={`rounded-2xl border px-4 py-2.5 backdrop-blur-xl shadow-2xl transition-colors ${
+                effectiveBossPhase === 2
+                  ? 'border-orange-400/75 bg-gradient-to-b from-rose-950/92 via-slate-950/92 to-slate-950/92 shadow-orange-950/60'
+                  : 'border-amber-400/55 bg-slate-950/88 shadow-slate-950/70'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Crown
+                    className={`h-4 w-4 shrink-0 ${
+                      effectiveBossPhase === 2 ? 'text-orange-400 animate-pulse' : 'text-amber-300'
+                    }`}
+                  />
+                  <div className="truncate">
+                    <span className="font-display text-sm sm:text-base font-black text-amber-100">
+                      {activeBossUnit.name}
+                    </span>
+                    {activeBossUnit.title && (
+                      <span className="ml-2 hidden sm:inline text-[11px] font-semibold text-slate-400">
+                        {activeBossUnit.title}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeBossUnit.shield > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/60 bg-sky-950/80 px-2 py-0.5 font-mono text-[10px] font-bold text-sky-200">
+                      <Shield className="h-3 w-3 text-sky-300" />
+                      {activeBossUnit.shield}
+                    </span>
+                  )}
+                  <span
+                    className={`rounded-full border px-2.5 py-0.5 text-[10px] font-black uppercase tracking-widest ${
+                      effectiveBossPhase === 2
+                        ? 'border-orange-400 bg-orange-500/25 text-orange-200 shadow-[0_0_12px_rgba(249,115,22,0.5)]'
+                        : 'border-amber-300/60 bg-amber-500/15 text-amber-200'
+                    }`}
+                  >
+                    {effectiveBossPhase === 2 ? 'FASE II' : 'FASE I'}
+                  </span>
+                </div>
+              </div>
+
+              {/* Boss HP Bar with 50% Phase 2 trigger tick mark */}
+              <div className="relative h-3.5 w-full rounded-full bg-slate-900 border border-white/15 overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    effectiveBossPhase === 2
+                      ? 'bg-gradient-to-r from-red-600 via-orange-500 to-amber-400'
+                      : 'bg-gradient-to-r from-rose-700 via-rose-500 to-amber-500'
+                  }`}
+                  style={{ width: `${bHpPct}%` }}
+                />
+                {bShieldPct > 0 && (
+                  <div
+                    className="absolute inset-y-0 left-0 bg-sky-400/45 border-r border-sky-200 transition-all duration-300"
+                    style={{ width: `${bShieldPct}%` }}
+                  />
+                )}
+                {/* Visual 50% Phase II Threshold Marker */}
+                <div
+                  className="absolute inset-y-0 left-1/2 -translate-x-1/2 w-0.5 bg-amber-200/95 shadow-[0_0_8px_rgba(253,224,71,0.9)]"
+                  title="Gatilho de Fase II (50% HP)"
+                />
+                <div className="absolute inset-0 flex items-center justify-between px-2.5 text-[10px] font-mono font-black text-white drop-shadow">
+                  <span>
+                    {activeBossUnit.hp} / {activeBossUnit.maxHp} HP
+                  </span>
+                  <span className="text-[9px] text-amber-100/90">
+                    {effectiveBossPhase === 1 ? '50% → FASE II' : 'FÚRIA ATIVA'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ================================================================= */}
+      {/* BANNER CINEMATOGRÁFICO CENTRAL DE FASE 2 DO CHEFE (~2.2s)         */}
+      {/* ================================================================= */}
+      {cinematicPhase2Banner && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center pointer-events-none px-4">
+          <div
+            className="flex flex-col items-center rounded-3xl border-2 bg-slate-950/94 px-8 py-5 shadow-2xl backdrop-blur-xl animate-pulse text-center max-w-lg"
+            style={{
+              borderColor: cinematicPhase2Banner.accentColor,
+              boxShadow: `0 0 65px ${cinematicPhase2Banner.accentColor}88`,
+            }}
+          >
+            <span
+              className="text-[10px] font-black uppercase tracking-[0.28em] mb-1"
+              style={{ color: cinematicPhase2Banner.accentColor }}
+            >
+              TRANSIÇÃO DE CHEFE • FASE II
+            </span>
+            <div
+              className="inline-flex items-center gap-2 font-display text-xl sm:text-2xl font-black tracking-wide"
+              style={{ color: cinematicPhase2Banner.accentColor }}
+            >
+              <Flame className="h-6 w-6 shrink-0" />
+              {cinematicPhase2Banner.title}
+              <Flame className="h-6 w-6 shrink-0" />
+            </div>
+            <span className="mt-1.5 text-sm font-semibold text-slate-100">
+              {cinematicPhase2Banner.subtitle}
             </span>
           </div>
         </div>
       )}
+
+      {/* ================================================================= */}
+      {/* ALERTAS PULSANTES DE TELEGRAFIA & ENIGMA DO SOL                   */}
+      {/* ================================================================= */}
+      {(() => {
+        const telegraphEnemy = enemies.find(
+          (e) => e.hp > 0 && e.telegraphedAttack
+        );
+        const manaPunishedAllies = allies.filter(
+          (a) =>
+            a.hp > 0 &&
+            a.statuses.some((st) => st.type === 'enigma_sol' && st.turns > 0)
+        );
+        const warningText =
+          telegraphEnemy?.telegraphedAttack?.warningText ?? bossChargingWarning;
+        if (!warningText && manaPunishedAllies.length === 0) return null;
+
+        const tg = telegraphEnemy?.telegraphedAttack;
+        const hasInterrupt = Boolean(tg?.interruptDamageThreshold);
+        const acc = tg?.accumulatedDamage ?? 0;
+        const thresh = tg?.interruptDamageThreshold ?? 1;
+        const pct = Math.min(100, Math.round((acc / thresh) * 100));
+        const topOffsetClass = activeBossUnit ? 'top-24' : 'top-14';
+
+        return (
+          <div
+            className={`fixed ${topOffsetClass} left-1/2 -translate-x-1/2 z-30 flex flex-col items-center gap-1.5 max-w-xl px-4 w-full`}
+          >
+            {warningText && (
+              <div className="flex flex-col items-center gap-1.5 rounded-2xl border border-amber-300 bg-rose-950/92 px-5 py-2 text-xs md:text-sm font-extrabold text-amber-200 shadow-2xl shadow-rose-950/80 backdrop-blur-md">
+                <div className="inline-flex items-center gap-2 text-center">
+                  <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0 animate-pulse" />
+                  <span>
+                    {hasInterrupt && tg
+                      ? `⚠ Carregando ${tg.skillName}! Cause ${thresh} de dano neste turno para enfraquecer (${acc}/${thresh})`
+                      : `⚠ ${warningText}`}
+                    {!hasInterrupt && (
+                      <>
+                        {' '}
+                        — Use <strong>Foco</strong>, <strong>Escudo</strong> ou{' '}
+                        <strong>Provocar</strong>!
+                      </>
+                    )}
+                  </span>
+                </div>
+                {hasInterrupt && (
+                  <div className="w-full max-w-xs">
+                    <div className="flex justify-between text-[10px] font-mono text-amber-100 mb-0.5">
+                      <span>Contenção de Dano</span>
+                      <span>
+                        {acc}/{thresh} {acc >= thresh ? '✓ CONTIDA (-40%)' : ''}
+                      </span>
+                    </div>
+                    <div className="h-2 w-full rounded-full bg-slate-900 border border-amber-400/40 overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-300 ${
+                          acc >= thresh ? 'bg-emerald-400' : 'bg-amber-400'
+                        }`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {manaPunishedAllies.map((markedHero) => (
+              <div
+                key={`mana-mark-${markedHero.id}`}
+                className="inline-flex items-center gap-2 rounded-xl border border-amber-400/85 bg-amber-950/92 px-4 py-1.5 text-xs font-extrabold text-amber-100 shadow-lg animate-pulse backdrop-blur-md"
+              >
+                <AlertTriangle className="h-4 w-4 text-amber-300 shrink-0" />
+                <span>
+                  ⚠ Enigma do Sol ativo em{' '}
+                  <strong>
+                    {markedHero.ownerUsername
+                      ? `@${markedHero.ownerUsername}`
+                      : markedHero.name}
+                  </strong>{' '}
+                  — evitar gastar Mana!
+                </span>
+              </div>
+            ))}
+          </div>
+        );
+      })()}
 
       {/* ================================================================= */}
       {/* TOPO DIREITO: Bioma (Estágio/Max) + Modificador & Boss Phase      */}
@@ -364,8 +646,13 @@ export function BattleHUD() {
                   : 'border-rose-400/50 bg-slate-950/80 text-rose-200'
               }`}
             >
-              {getAreaConfig(run.currentAct ?? 1).boss.name} •{' '}
-              {bossPhase === 2 ? 'Fase 2 (+20% ATK/MAG)' : 'Fase 1'}
+              {
+                getAreaConfig(
+                  run.currentAct ?? 1,
+                  run.mapStateJson?.biomeId ?? run.biome
+                ).boss.name
+              }{' '}
+              • {bossPhase === 2 ? 'Fase 2 (Enfurecido)' : 'Fase 1'}
             </div>
             {bossStoryNotes.map((note, idx) => (
               <div

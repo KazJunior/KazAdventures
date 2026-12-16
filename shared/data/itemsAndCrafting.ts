@@ -9,6 +9,7 @@ import {
   type MaterialDefinition,
   type MaterialStack,
 } from '../types/crafting.js';
+import { getEnemyDef } from './enemies.js';
 
 // =========================================================================
 // 1. MATERIALS CATALOG (10 Core Materials + Forge Ash Byproduct)
@@ -101,6 +102,55 @@ export const MATERIALS_CATALOG: MaterialDefinition[] = [
     rarity: 'byproduct',
     accentColor: '#64748b',
     icon: 'ash',
+  },
+  // ----- MATERIAIS DE ATO 2 / ATO 3 -----
+  {
+    id: 'cristal_abissal',
+    name: 'Cristal Abissal',
+    description: 'Cristal luminescente extraído das Cavernas Cristalinas.',
+    rarity: 'rare',
+    accentColor: '#22d3ee',
+    icon: 'crystal',
+  },
+  {
+    id: 'escama_wyrm',
+    name: 'Escama de Wyrm',
+    description: 'Placa mineral impenetrável arrancada do Wyrm das Profundezas.',
+    rarity: 'epic',
+    accentColor: '#0ea5e9',
+    icon: 'scale',
+  },
+  {
+    id: 'areia_dourada',
+    name: 'Areia Dourada',
+    description: 'Pó mineral encantado colhido nas dunas do Deserto Solar.',
+    rarity: 'rare',
+    accentColor: '#f59e0b',
+    icon: 'sand',
+  },
+  {
+    id: 'fragmento_solar',
+    name: 'Fragmento Solar',
+    description: 'Lasca radiante condensada por guardiões do Deserto Solar.',
+    rarity: 'epic',
+    accentColor: '#fbbf24',
+    icon: 'sun',
+  },
+  {
+    id: 'essencia_vazio',
+    name: 'Essência do Vazio',
+    description: 'Matéria etérea instável condensada no Abismo do Vazio.',
+    rarity: 'epic',
+    accentColor: '#a855f7',
+    icon: 'void',
+  },
+  {
+    id: 'escama_magma',
+    name: 'Escama de Magma',
+    description: 'Escama incandescente forjada no calor extremo do Vulcão de Magma.',
+    rarity: 'epic',
+    accentColor: '#ef4444',
+    icon: 'magma',
   },
 ];
 
@@ -410,6 +460,67 @@ export const EQUIPMENT_CATALOG: EquipmentItemDefinition[] = [
     passiveDescription: '+10% de dano causado contra alvos afetados por qualquer debuff.',
     accentColor: '#e879f9',
     sourceHint: 'Recompensa exclusiva do Espelho das Almas ou Chefes.',
+  },
+  // ----- 4 ITENS EXCLUSIVOS DOS CHEFES DE ATO 2 / ATO 3 -----
+  {
+    id: 'elmo_geodo_vivo',
+    name: 'Elmo do Geodo Vivo',
+    slot: 'capacete',
+    tier: 3,
+    rarity: 'exclusive',
+    isCraftable: false,
+    description: 'Elmo cristalizado arrancado da carapaça do Wyrm das Profundezas.',
+    stats: { maxHp: 18, def: 3, res: 2 },
+    passiveId: 'elmo_geodo_reflete',
+    passiveName: 'Espinhos de Geodo',
+    passiveDescription: 'Reflete 12% do dano recebido de volta ao atacante.',
+    accentColor: '#0ea5e9',
+    sourceHint: 'Drop exclusivo do Wyrm das Profundezas (Chefe das Cavernas).',
+  },
+  {
+    id: 'sandalias_miragem',
+    name: 'Sandálias da Miragem',
+    slot: 'bota',
+    tier: 3,
+    rarity: 'exclusive',
+    isCraftable: false,
+    description: 'Calçado dourado tecido com brisas ilusórias da Esfinge do Sol.',
+    stats: { spd: 3, maxHp: 12, crit: 0.02 },
+    passiveId: 'sandalias_miragem_esquiva',
+    passiveName: 'Passo da Miragem',
+    passiveDescription: '+12% de esquiva contra ataques e +1 Mana no 1º turno de cada combate.',
+    accentColor: '#fbbf24',
+    sourceHint: 'Drop exclusivo da Esfinge do Sol (Chefe do Deserto).',
+  },
+  {
+    id: 'coracao_vazio',
+    name: 'Coração do Vazio',
+    slot: 'acessorio',
+    tier: 3,
+    rarity: 'exclusive',
+    isCraftable: false,
+    description: 'Núcleo abissal arrancado de Malakor que dobra o tempo das conjurações.',
+    stats: { mag: 6, maxMana: 2, crit: 0.04 },
+    passiveId: 'coracao_vazio_ult_cd',
+    passiveName: 'Singularidade',
+    passiveDescription: 'Reduz em 1 turno o cooldown da primeira ultimate usada em cada combate.',
+    accentColor: '#a855f7',
+    sourceHint: 'Drop exclusivo de Malakor do Abismo (Chefe do Abismo).',
+  },
+  {
+    id: 'presa_nucleo_ignis',
+    name: 'Presa do Núcleo de Ignis',
+    slot: 'arma',
+    tier: 3,
+    rarity: 'exclusive',
+    isCraftable: false,
+    description: 'Lâmina vulcânica forjada a partir da presa incandescente de Ignis.',
+    stats: { atk: 10, crit: 0.04 },
+    passiveId: 'presa_ignis_queimadura',
+    passiveName: 'Núcleo Incandescente',
+    passiveDescription: 'Ataques aplicam Queimadura (7%/t) e causam +15% de dano contra alvos queimando.',
+    accentColor: '#ef4444',
+    sourceHint: 'Drop exclusivo de Ignis do Vulcão (Chefe do Vulcão).',
   },
 ];
 
@@ -776,17 +887,57 @@ const EXCLUSIVE_BY_PATTERN: Record<string, string> = {
  */
 export function rollMonsterKillingBlowLoot(
   aiPattern: string | undefined,
-  opts: { isElite?: boolean; isBoss?: boolean; isMiniBoss?: boolean },
+  opts: { isElite?: boolean; isBoss?: boolean; isMiniBoss?: boolean; enemyId?: string },
   rng: () => number = Math.random
 ): MonsterLootResult {
+  const enemyDef = getEnemyDef(opts.enemyId);
+  const isElite = Boolean(opts.isElite);
+  const isBoss = Boolean(opts.isBoss || enemyDef?.tier === 'boss');
+  const isMiniBoss = Boolean(opts.isMiniBoss || enemyDef?.tier === 'elite');
+
+  // Bestiário completo da campanha: usa diretamente os drops definidos em shared/data/enemies.ts
+  if (enemyDef) {
+    const materials: MaterialStack[] = [];
+    for (const drop of enemyDef.materialDrops) {
+      if (rng() <= drop.chance) {
+        const minQ = drop.minQty ?? 1;
+        const maxQ = drop.maxQty ?? minQ;
+        const qty =
+          maxQ > minQ ? minQ + Math.floor(rng() * (maxQ - minQ + 1)) : minQ;
+        materials.push({ materialId: drop.materialId, quantity: qty });
+      }
+    }
+
+    const droppedRecipeScroll =
+      isElite || isBoss || isMiniBoss ? true : rng() < 0.15;
+
+    let exclusiveItemId: string | null = null;
+    if (isBoss && enemyDef.exclusiveItemId) {
+      exclusiveItemId = enemyDef.exclusiveItemId;
+    } else if (isMiniBoss && rng() < 0.35) {
+      const nonBossExclusives = [
+        'coroa_rei_bandido',
+        'lamina_espectro_ponte',
+        'botas_passo_fantasma',
+        'calca_cinzas_eternas',
+        'olho_do_oraculo',
+      ];
+      exclusiveItemId =
+        enemyDef.exclusiveItemId ??
+        nonBossExclusives[Math.floor(rng() * nonBossExclusives.length)];
+    }
+
+    return {
+      materials,
+      droppedRecipeScroll,
+      exclusiveItemId,
+    };
+  }
+
   const key = aiPattern ?? 'golem_tank';
   const commonPool = COMMON_MATS_BY_PATTERN[key] ?? ['couro_rustico', 'minerio_ferro'];
   const rarePool = RARE_MATS_BY_PATTERN[key] ?? ['fragmento_runico', 'essencia_arcana'];
   const materials: MaterialStack[] = [];
-
-  const isElite = Boolean(opts.isElite);
-  const isBoss = Boolean(opts.isBoss);
-  const isMiniBoss = Boolean(opts.isMiniBoss);
 
   if (isBoss) {
     materials.push({ materialId: 'coracao_floresta', quantity: 1 });

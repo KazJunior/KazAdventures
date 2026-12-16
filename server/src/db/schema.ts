@@ -11,6 +11,8 @@ import {
 } from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm';
 import type {
+  BiomeId,
+  CampaignRoute,
   CharacterStats,
   EquipmentInstance,
   HeroClassName,
@@ -58,7 +60,13 @@ export const runs = pgTable('runs', {
     .references(() => players.id, { onDelete: 'cascade' }),
   className: text('class_name').notNull(),
   currentAct: integer('current_act').notNull().default(1),
-  biome: text('biome').notNull().default('Floresta Sombria'),
+  biome: text('biome').notNull().default('Floresta Ancestral'),
+  currentBiome: text('current_biome')
+    .$type<BiomeId>()
+    .notNull()
+    .default('floresta'),
+  campaignRoute: text('campaign_route').$type<CampaignRoute | null>(),
+  victoryBossId: text('victory_boss_id'),
   currentStage: integer('current_stage').notNull().default(1),
   maxStages: integer('max_stages').notNull().default(8),
   status: runStatusEnum('status').notNull().default('active'),

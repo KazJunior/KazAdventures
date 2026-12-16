@@ -1,5 +1,6 @@
 export * from './events.js';
 export * from './crafting.js';
+export * from './campaign.js';
 
 export type RunStatus = 'active' | 'victory' | 'defeat';
 
@@ -42,7 +43,12 @@ export type HeroClassName =
 
 export type BiomeName =
   | 'Floresta'
+  | 'Floresta Ancestral'
   | 'Floresta Sombria'
+  | 'Cavernas Cristalinas'
+  | 'Deserto Solar'
+  | 'Abismo do Vazio'
+  | 'Vulcão de Magma'
   | 'Pântano das Cinzas'
   | 'Ruínas Antigas'
   | 'Cidadela Sombria'
@@ -79,6 +85,12 @@ export interface MapNode {
   difficulty?: MapNodeDifficulty;
   connections: string[]; // outgoing node IDs in row + 1
   label?: string;
+  /** Composições de inimigos sorteadas do pool do bioma para este nó */
+  encounterEnemyIds?: string[];
+  /** Mini-chefe sorteado para nós de Elite */
+  miniBossId?: string;
+  /** Chefe final fixo do bioma para o nó Boss */
+  bossId?: string;
 }
 
 export interface MapState {
@@ -86,6 +98,7 @@ export interface MapState {
   seed: number;
   areaId: string;
   areaName: string;
+  biomeId?: import('./campaign.js').BiomeId;
   totalRows?: number; // 13 for expanded maps (rows 0..12), inferred for legacy runs
   nodes: MapNode[];
   decorations?: MapDecoration[];
@@ -321,6 +334,9 @@ export interface RunDTO {
   className: HeroClassName | string;
   currentAct: number;
   biome: BiomeName | string;
+  currentBiome: import('./campaign.js').BiomeId;
+  campaignRoute?: import('./campaign.js').CampaignRoute | null;
+  victoryBossId?: string | null;
   currentStage: number;
   maxStages: number;
   status: RunStatus;
@@ -377,6 +393,9 @@ export interface ActiveRunResponse {
 export interface UpdateRunRequest {
   currentAct?: number;
   biome?: string;
+  currentBiome?: import('./campaign.js').BiomeId;
+  campaignRoute?: import('./campaign.js').CampaignRoute | null;
+  victoryBossId?: string | null;
   currentStage?: number;
   maxStages?: number;
   status?: RunStatus;
@@ -413,6 +432,12 @@ export interface LeaderboardEntryDTO {
   username: string;
   className: string;
   biome: string;
+  currentAct?: number;
+  currentBiome?: import('./campaign.js').BiomeId;
+  campaignRoute?: import('./campaign.js').CampaignRoute | null;
+  victoryBossId?: string | null;
+  routeBadge?: string | null;
+  score?: number;
   status: 'victory' | 'defeat';
   currentStage: number;
   maxStages: number;
@@ -428,7 +453,13 @@ export interface LeaderboardEntryDTO {
 
 export type RoomStatus = 'lobby' | 'in_progress' | 'finished';
 
-export type RoomVoteTopic = 'map_node' | 'event_choice' | 'area_advance';
+export type RoomVoteTopic =
+  | 'map_node'
+  | 'event_choice'
+  | 'area_advance'
+  | 'act_branch';
+
+export type AreaTransitionMode = 'act2_branch_vote' | 'act3_advance';
 
 export interface RoomVoteState {
   topic: RoomVoteTopic;
@@ -495,8 +526,10 @@ export interface RoomSyncState {
     | 'campfire'
     | 'levelup'
     | 'area_cleared'
+    | 'campaign_victory'
     | 'victory'
     | 'defeat';
+  transitionMode?: AreaTransitionMode | null;
   combatState?: Record<string, unknown> | null;
   activeEvent?: {
     eventId: string;
@@ -552,4 +585,26 @@ export interface RoomSyncResponse {
   room?: RoomDTO;
   members?: RoomMemberDTO[];
   run?: RunDTO | null;
+}
+
+export interface RoomMemberSummaryDTO {
+  id: string;
+  playerId: string;
+  username: string;
+  selectedClassesJson: HeroClassName[];
+  isReady: boolean;
+  gold: number;
+}
+
+export interface RoomPusherUpdatePayload {
+  version: number;
+  reason: string;
+  actorUsername?: string;
+  roomStatus?: RoomStatus;
+  needsFullSync?: boolean;
+  syncState?: RoomSyncState | null;
+  voteState?: RoomVoteState | null;
+  readyChecks?: RoomReadyChecksState;
+  membersSummary?: RoomMemberSummaryDTO[];
+  partySummary?: PartyMemberState[];
 }

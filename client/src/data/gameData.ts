@@ -40,8 +40,10 @@ export interface ActiveStatusEffect {
   label: string;
   turns: number;
   sourceId?: string; // e.g., Cavaleiro's ID for 'guardiao' redirect or Trovador Sombrio debuff source!
-  stacks?: number;   // e.g., Queimadura up to 2x with Pirotécnico passive
+  stacks?: number;   // e.g., Queimadura up to 2x with Pirotécnico passive or Ignis Lava Armor
   counterAtkMult?: number; // e.g., Lanceiro Postura de Lança (0.8x ATK) / Falange Real (0.95x ATK)
+  dotPct?: number; // Custom DoT % (e.g., 0.06 / 0.07 / 0.08)
+  healReductionPct?: number; // Custom Cura Reduzida % (e.g., 0.4 / 0.5)
 }
 
 export const NEGATIVE_STATUSES: StatusEffectType[] = [
@@ -58,6 +60,10 @@ export const NEGATIVE_STATUSES: StatusEffectType[] = [
   'def_down',
   'enfraquecido',
   'armadilha',
+  'enraizado',
+  'atordoado',
+  'vulneravel',
+  'enigma_sol',
 ];
 
 export const POSITIVE_STATUSES: StatusEffectType[] = [
@@ -75,6 +81,8 @@ export const POSITIVE_STATUSES: StatusEffectType[] = [
   'coragem',
   'res_up',
   'crit_up',
+  'subterraneo',
+  'miragem',
 ];
 
 export const DEFAULT_ALLOCATED_STATS: AllocatedStats = {

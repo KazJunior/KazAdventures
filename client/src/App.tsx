@@ -4,6 +4,7 @@ import { AuthModal } from './components/AuthModal';
 import { BattleScene, type BattleSceneMode } from './components/BattleScene';
 import { BattleHUD } from './components/BattleHUD';
 import { CampfireModal } from './components/CampfireModal';
+import { CampaignVictoryModal } from './components/CampaignVictoryModal';
 import { ClassUnlockedModal } from './components/ClassUnlockedModal';
 import { EventModal } from './components/EventModal';
 import { ExpeditionMap } from './components/ExpeditionMap';
@@ -78,7 +79,10 @@ export function App() {
       {/* Area Boss Cleared -> Next Act Transition */}
       {screenPhase === 'area_cleared' && <AreaClearedModal />}
 
-      {/* Victory / Defeat summary with NeonDB event timeline */}
+      {/* Act 3 Campaign Victory Commemorative Screen */}
+      {screenPhase === 'campaign_victory' && <CampaignVictoryModal />}
+
+      {/* Legacy Victory / Defeat summary with NeonDB event timeline */}
       {(screenPhase === 'victory' || screenPhase === 'defeat') && (
         <RunEndScreen />
       )}

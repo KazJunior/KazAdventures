@@ -10,7 +10,13 @@ import {
   Trophy,
 } from 'lucide-react';
 import { EVENTS_CATALOG } from '@shared/data/events';
-import type { HeroClassName } from '@shared/types';
+import {
+  getCampaignRouteForBiome,
+  getCampaignRouteLabel,
+  resolveBiomeId,
+} from '@shared/data/biomes';
+import { ENEMIES_CATALOG, getBiomeBoss } from '@shared/data/enemies';
+import type { CampaignRoute, HeroClassName } from '@shared/types';
 import { useAuthStore } from '../../store/authStore';
 import { useBattleStore } from '../../store/battleStore';
 import { useMultiplayerStore } from '../../store/multiplayerStore';
@@ -30,15 +36,42 @@ export function RunEndScreen() {
   const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
   const resetToSolo = useMultiplayerStore((s) => s.resetToSolo);
 
-  if (!run || (screen !== 'victory' && screen !== 'defeat')) return null;
+  if (
+    !run ||
+    (screen !== 'campaign_victory' &&
+      screen !== 'victory' &&
+      screen !== 'defeat')
+  ) {
+    return null;
+  }
 
   const isMultiplayer = mpMode === 'multiplayer';
   const myMember = isMultiplayer
     ? mpMembers.find((m) => m.playerId === myPlayerId) ?? null
     : null;
   const displayGold = isMultiplayer ? (myMember?.gold ?? run.gold) : run.gold;
-  const isVictory = screen === 'victory';
+  const isVictory = screen === 'campaign_victory' || screen === 'victory';
   const monstersDefeated = run.statsJson.monstersDefeated ?? 0;
+  const finalBiomeId = resolveBiomeId(
+    run.currentBiome ??
+      run.mapStateJson?.biomeId ??
+      run.mapStateJson?.areaId ??
+      run.biome,
+    run.currentAct ?? 1
+  );
+  const finalBoss =
+    (run.victoryBossId ? ENEMIES_CATALOG[run.victoryBossId] : undefined) ??
+    getBiomeBoss(finalBiomeId);
+  const completedRoute: CampaignRoute | null =
+    run.campaignRoute ??
+    (run.storyFlagsJson?.campaign_route as CampaignRoute | undefined) ??
+    getCampaignRouteForBiome(finalBiomeId);
+  const routeBadgeLabel =
+    completedRoute === 'cavernas_abismo'
+      ? 'Rota do Abismo'
+      : completedRoute === 'deserto_vulcao'
+      ? 'Rota do Vulcão'
+      : null;
 
   const getEventTitle = (eventId: string) =>
     EVENTS_CATALOG.find((e) => e.id === eventId)?.title ??
@@ -85,11 +118,29 @@ export function RunEndScreen() {
           </div>
 
           <h2 className="font-display text-3xl font-extrabold text-slate-100">
-            {isVictory ? 'Vitória na Floresta!' : 'Fim da Jornada'}
+            {isVictory ? 'Campanha Conquistada!' : 'Fim da Jornada'}
           </h2>
+          {isVictory && completedRoute && (
+            <div className="mt-1.5 flex flex-wrap items-center justify-center gap-2">
+              {routeBadgeLabel && (
+                <span
+                  className={`inline-block rounded-full border px-3 py-0.5 text-[11px] font-black uppercase tracking-wider ${
+                    completedRoute === 'cavernas_abismo'
+                      ? 'border-fuchsia-400/50 bg-fuchsia-500/20 text-fuchsia-200'
+                      : 'border-orange-400/50 bg-orange-500/20 text-orange-200'
+                  }`}
+                >
+                  {routeBadgeLabel}
+                </span>
+              )}
+              <span className="inline-block rounded-full border border-amber-400/45 bg-amber-500/15 px-3 py-0.5 text-[11px] font-bold text-amber-200">
+                {getCampaignRouteLabel(completedRoute)}
+              </span>
+            </div>
+          )}
           <p className="mt-1.5 text-sm text-slate-400">
             {isVictory
-              ? `Você derrotou o Guardião Ancião como ${run.className} Nível ${run.level}! Sua vitória foi eternizada no NeonDB.`
+              ? `Você derrotou ${finalBoss.name} como ${run.className} Nível ${run.level}! Sua vitória foi eternizada no NeonDB.`
               : `Sua jornada como ${run.className} terminou em ${run.biome} (${run.currentStage}/${run.maxStages}).`}
           </p>
         </div>

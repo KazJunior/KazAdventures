@@ -405,7 +405,7 @@ export const api = {
 
   sendRoomReadyCheck(
     code: string,
-    payload: { phase: RoomReadyPhase; ready?: boolean }
+    payload: { phase: RoomReadyPhase; ready?: boolean; forceAdvance?: boolean }
   ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
     return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
       `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/ready-check`,

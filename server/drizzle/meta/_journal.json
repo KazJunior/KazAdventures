@@ -43,6 +43,13 @@
       "when": 1797390120290,
       "tag": "0005_famous_zarek",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797424025328,
+      "tag": "0006_harsh_miracleman",
+      "breakpoints": true
     }
   ]
 }

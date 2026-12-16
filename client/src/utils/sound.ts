@@ -302,6 +302,15 @@ class SoundEngine {
     this.playTone(260, 140, 0.22, 'sawtooth', 0.07, 0.04);
     this.playTone(190, 110, 0.26, 'triangle', 0.08, 0.16);
   }
+
+  public playBossPhase2() {
+    // Deep dramatic boss phase 2 roar / war-horn + tectonic rumble
+    this.playNoiseBurst(0.45, 0.2, 420, 0);
+    this.playTone(110, 58, 0.65, 'sawtooth', 0.16, 0);
+    this.playTone(146.83, 73.42, 0.72, 'triangle', 0.14, 0.06);
+    this.playTone(220, 164.81, 0.55, 'sawtooth', 0.09, 0.18);
+    this.playNoiseBurst(0.25, 0.14, 1200, 0.34);
+  }
 }
 
 export const sound = new SoundEngine();

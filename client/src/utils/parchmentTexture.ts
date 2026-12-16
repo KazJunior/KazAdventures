@@ -313,7 +313,7 @@ export function buildParchmentCanvasTexture(
   const ctx = canvas.getContext('2d')!;
 
   const act = map.act ?? 1;
-  const area = getAreaConfig(act);
+  const area = getAreaConfig(act, map.biomeId ?? map.areaId ?? map.areaName);
   const theme = getThemeForAct(act);
   const maxRow = getMapMaxRow(map);
   const rng = seededRand((map.seed ?? 1337) ^ 0x51f15e);

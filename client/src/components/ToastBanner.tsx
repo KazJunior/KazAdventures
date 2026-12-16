@@ -3,8 +3,11 @@ import {
   BookOpen,
   CheckCircle2,
   Package,
+  RefreshCw,
   Sparkles,
   Star,
+  Wifi,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { useBattleStore } from '../store/battleStore';
@@ -17,6 +20,13 @@ export function ToastBanner() {
   const dismissLootToast = useBattleStore((s) => s.dismissLootToast);
   const screen = useBattleStore((s) => s.screen);
   const clearError = useBattleStore((s) => s.clearError);
+  const mpMode = useMultiplayerStore((s) => s.mode);
+  const mpRoomCode = useMultiplayerStore((s) => s.roomCode);
+  const mpConnectionStatus = useMultiplayerStore((s) => s.connectionStatus);
+  const mpPusherState = useMultiplayerStore((s) => s.pusherState);
+  const mpErrorMessage = useMultiplayerStore((s) => s.errorMessage);
+  const clearMpError = useMultiplayerStore((s) => s.clearError);
+  const manualSync = useMultiplayerStore((s) => s.manualSync);
   const lastUnlockedClassBanner = useMultiplayerStore(
     (s) => s.lastUnlockedClassBanner
   );
@@ -24,10 +34,58 @@ export function ToastBanner() {
     (s) => s.clearUnlockedClassBanner
   );
 
+  const activeError = errorMessage || (mpMode === 'multiplayer' ? mpErrorMessage : null);
+  const isRealtimeConnected = mpConnectionStatus === 'connected';
+  const isReconnecting = mpConnectionStatus === 'reconnecting';
+
   return (
     <>
-      {/* Top-center system / class unlock / error toasts */}
-      <div className="pointer-events-none fixed top-4 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2">
+      {/* Top-center system / Pusher realtime indicator / class unlock / error toasts */}
+      <div className="pointer-events-none fixed top-3 left-1/2 -translate-x-1/2 z-50 flex flex-col items-center gap-2">
+        {/* Live Pusher WebSocket Status Pill in Co-op Multiplayer */}
+        {mpMode === 'multiplayer' && mpRoomCode && (
+          <div
+            title={`Pusher WebSocket state: ${mpPusherState} • Sala ${mpRoomCode}`}
+            className={`pointer-events-auto inline-flex items-center gap-2 rounded-full border px-3 py-1 text-[11px] font-bold backdrop-blur-md shadow-lg ${
+              isRealtimeConnected
+                ? 'border-emerald-400/50 bg-emerald-950/85 text-emerald-200'
+                : 'border-amber-400/60 bg-amber-950/90 text-amber-200'
+            }`}
+          >
+            {isRealtimeConnected ? (
+              <Wifi className="h-3.5 w-3.5 text-emerald-400" />
+            ) : (
+              <WifiOff className="h-3.5 w-3.5 text-amber-400" />
+            )}
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  isRealtimeConnected
+                    ? 'bg-emerald-400 animate-pulse'
+                    : 'bg-amber-400'
+                }`}
+              />
+              {isRealtimeConnected
+                ? 'Tempo Real'
+                : isReconnecting
+                ? 'Reconectando...'
+                : 'Sem Pusher'}
+            </span>
+            <span className="font-mono text-[10px] opacity-75">
+              #{mpRoomCode}
+            </span>
+            {!isRealtimeConnected && (
+              <button
+                type="button"
+                onClick={() => void manualSync()}
+                title="Sincronizar sala manualmente"
+                className="ml-0.5 rounded-full bg-amber-400/20 p-1 text-amber-200 hover:bg-amber-400/35 transition"
+              >
+                <RefreshCw className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
         {/* Co-op Permanent Class Unlock Pusher Banner */}
         {lastUnlockedClassBanner && (
           <div className="pointer-events-auto inline-flex items-center gap-2.5 rounded-2xl border-2 border-amber-400/80 bg-slate-950/94 px-5 py-2.5 text-xs font-bold text-amber-100 backdrop-blur-xl shadow-[0_0_32px_rgba(251,191,36,0.35)]">
@@ -61,14 +119,17 @@ export function ToastBanner() {
           </div>
         )}
 
-        {/* Network / NeonDB error toast during active gameplay */}
-        {errorMessage && screen !== 'menu' && (
-          <div className="pointer-events-auto inline-flex items-center gap-2.5 rounded-xl border border-rose-500/45 bg-rose-950/92 px-4 py-2 text-xs font-medium text-rose-100 backdrop-blur-md shadow-2xl max-w-md">
+        {/* Network / NeonDB / Multiplayer error toast during active gameplay */}
+        {activeError && screen !== 'menu' && (
+          <div className="pointer-events-auto inline-flex items-center gap-2.5 rounded-xl border border-rose-500/55 bg-rose-950/94 px-4 py-2 text-xs font-semibold text-rose-100 backdrop-blur-md shadow-2xl max-w-md">
             <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
-            <span>{errorMessage}</span>
+            <span>{activeError}</span>
             <button
               type="button"
-              onClick={clearError}
+              onClick={() => {
+                clearError();
+                clearMpError();
+              }}
               className="rounded p-0.5 text-rose-300 hover:bg-white/10"
             >
               <X className="h-3.5 w-3.5" />
