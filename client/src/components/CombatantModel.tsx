@@ -395,7 +395,7 @@ function easeInOutQuad(t: number) {
   return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
 }
 
-class ModelFallbackBoundary extends Component<
+class ModelErrorBoundary extends Component<
   { fallback: ReactNode; resetKey: string; children: ReactNode },
   { hasError: boolean }
 > {
@@ -414,8 +414,11 @@ class ModelFallbackBoundary extends Component<
     }
   }
 
-  componentDidCatch() {
-    // Gracefully fall back to fallbackModel + tintColor without crashing the 3D scene
+  componentDidCatch(error: Error) {
+    console.warn(
+      `[ModelErrorBoundary] Falha ao carregar modelo 3D (${this.props.resetKey}), acionando fallback seguro:`,
+      error?.message ?? error
+    );
   }
 
   render() {
@@ -424,6 +427,111 @@ class ModelFallbackBoundary extends Component<
     }
     return this.props.children;
   }
+}
+
+/**
+ * Pure Three.js procedural low-poly emergency mesh (zero GLB network requests).
+ * Guarantees a missing/corrupt .glb can NEVER crash the <Canvas> to a black screen!
+ */
+function ProceduralEmergencyModel({
+  combatant,
+  isSelected,
+  isHovered,
+  canTarget,
+  hideFloatingBar,
+  onSelect,
+  onHoverChange,
+}: CombatantModelProps) {
+  const isDead = combatant.hp <= 0;
+  const scale = combatant.scale || 1;
+  const baseColor =
+    combatant.tintColor ??
+    (combatant.isBoss ? '#f59e0b' : combatant.team === 'ally' ? '#38bdf8' : '#ef4444');
+  const hpPct = Math.max(
+    0,
+    Math.min(100, (combatant.hp / Math.max(1, combatant.maxHp || 1)) * 100)
+  );
+  if (isDead) return null;
+
+  return (
+    <group position={combatant.position}>
+      <group
+        scale={combatant.isBoss ? scale * 1.45 : scale}
+        onClick={(e) => {
+          if (!canTarget) return;
+          e.stopPropagation();
+          onSelect?.(combatant.id);
+        }}
+        onPointerOver={(e) => {
+          if (!canTarget) return;
+          e.stopPropagation();
+          document.body.style.cursor = 'pointer';
+          onHoverChange?.(combatant.id);
+        }}
+        onPointerOut={(e) => {
+          if (!canTarget) return;
+          e.stopPropagation();
+          document.body.style.cursor = 'auto';
+          onHoverChange?.(null);
+        }}
+      >
+        {/* Stylized low-poly body */}
+        <mesh position={[0, 0.95, 0]} castShadow receiveShadow>
+          <dodecahedronGeometry args={[0.62, 0]} />
+          <meshStandardMaterial
+            color={baseColor}
+            emissive={baseColor}
+            emissiveIntensity={isHovered || isSelected ? 0.65 : 0.25}
+            roughness={0.55}
+            metalness={0.2}
+          />
+        </mesh>
+        {/* Head / Crown for bosses */}
+        <mesh position={[0, 1.72, 0]} castShadow>
+          <octahedronGeometry args={[combatant.isBoss ? 0.45 : 0.32, 0]} />
+          <meshStandardMaterial
+            color={baseColor}
+            emissive={baseColor}
+            emissiveIntensity={0.45}
+            roughness={0.35}
+          />
+        </mesh>
+        {combatant.isBoss && (
+          <mesh position={[0, 2.28, 0]} rotation={[0, Math.PI / 4, 0]}>
+            <torusGeometry args={[0.42, 0.06, 6, 12]} />
+            <meshStandardMaterial
+              color="#fbbf24"
+              emissive="#f59e0b"
+              emissiveIntensity={1.6}
+            />
+          </mesh>
+        )}
+      </group>
+      {!hideFloatingBar && (
+        <Html
+          position={[0, combatant.hudHeight || (combatant.isBoss ? 3.4 : 2.1), 0]}
+          center
+          distanceFactor={13.5}
+          style={{ pointerEvents: 'none' }}
+        >
+          <div className="w-[128px] rounded-md border border-amber-400/70 bg-slate-950/90 px-1.5 py-1 text-center">
+            <div className="truncate text-[9.5px] font-bold text-amber-100">
+              {combatant.name}
+            </div>
+            <div className="relative mt-0.5 h-[9px] w-full rounded-full bg-slate-900 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-red-600 to-rose-500"
+                style={{ width: `${hpPct}%` }}
+              />
+              <span className="absolute inset-0 flex items-center justify-center font-mono text-[7px] font-bold text-white">
+                {combatant.hp}/{combatant.maxHp}
+              </span>
+            </div>
+          </div>
+        </Html>
+      )}
+    </group>
+  );
 }
 
 function resolveSafeFallbackModelPath(combatant: BattleCombatant): string {
@@ -1136,26 +1244,34 @@ function CombatantModelInner({
 export function CombatantModel(props: CombatantModelProps) {
   const safeFallback = resolveSafeFallbackModelPath(props.combatant);
   const primaryPath = props.combatant.modelPath || safeFallback;
+  const proceduralEmergencyNode = <ProceduralEmergencyModel {...props} />;
   const fallbackNode = (
-    <Suspense fallback={null}>
-      <CombatantModelInner
-        {...props}
-        resolvedModelPath={safeFallback}
-        isFallbackModel={true}
-      />
-    </Suspense>
+    <ModelErrorBoundary
+      resetKey={`fallback:${safeFallback}`}
+      fallback={proceduralEmergencyNode}
+    >
+      <Suspense fallback={null}>
+        <CombatantModelInner
+          {...props}
+          resolvedModelPath={safeFallback}
+          isFallbackModel={true}
+        />
+      </Suspense>
+    </ModelErrorBoundary>
   );
 
   return (
-    <ModelFallbackBoundary resetKey={primaryPath} fallback={fallbackNode}>
+    <ModelErrorBoundary resetKey={primaryPath} fallback={fallbackNode}>
       <Suspense fallback={null}>
         <CombatantModelInner
           {...props}
           resolvedModelPath={primaryPath}
-          isFallbackModel={primaryPath === safeFallback && Boolean(props.combatant.tintColor)}
+          isFallbackModel={
+            primaryPath === safeFallback && Boolean(props.combatant.tintColor)
+          }
         />
       </Suspense>
-    </ModelFallbackBoundary>
+    </ModelErrorBoundary>
   );
 }
 

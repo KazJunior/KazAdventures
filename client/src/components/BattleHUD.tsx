@@ -69,11 +69,41 @@ export function BattleHUD() {
   const openProgressionModal = useBattleStore((s) => s.openProgressionModal);
   const openLeaderboard = useBattleStore((s) => s.openLeaderboard);
   const returnToMenu = useBattleStore((s) => s.returnToMenu);
+  const triggerHostEnemyTurnWatchdog = useBattleStore(
+    (s) => s.triggerHostEnemyTurnWatchdog
+  );
 
   const mpMode = useMultiplayerStore((s) => s.mode);
   const mpMembers = useMultiplayerStore((s) => s.members);
   const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
   const mpIsHost = useMultiplayerStore((s) => s.isHost);
+  const mpVersion = useMultiplayerStore((s) => s.version);
+  const manualSync = useMultiplayerStore((s) => s.manualSync);
+
+  // 5-second Host Watchdog: if an enemy turn stalls > 5s without progressing, unlock & execute!
+  useEffect(() => {
+    if (
+      mpMode !== 'multiplayer' ||
+      !mpIsHost ||
+      phase !== 'ENEMY_TURN' ||
+      enemies.length === 0
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      triggerHostEnemyTurnWatchdog();
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [
+    mpMode,
+    mpIsHost,
+    phase,
+    activeCombatantId,
+    roundNumber,
+    mpVersion,
+    enemies.length,
+    triggerHostEnemyTurnWatchdog,
+  ]);
 
   const prevBossPhaseRef = useRef<1 | 2>(bossPhase);
   const lastPhaseEventKeyRef = useRef<string | null>(null);
@@ -153,6 +183,34 @@ export function BattleHUD() {
   }, [bossPhase, bossPhaseEvent, activeBossUnit]);
 
   if (!run) return null;
+
+  // Clean loading state while battle/boss combatState is hydrating during sync
+  if (!Array.isArray(enemies) || enemies.length === 0) {
+    return (
+      <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-4">
+        <div className="flex flex-col items-center gap-3 rounded-2xl border border-amber-400/45 bg-slate-950/92 px-7 py-5 text-center shadow-2xl">
+          <Loader2 className="h-8 w-8 animate-spin text-amber-400" />
+          <div className="font-display text-base font-black text-amber-100">
+            {activeNodeType === 'boss'
+              ? '⚔ Invocando Chefe do Ato...'
+              : '⚔ Preparando Combate...'}
+          </div>
+          <p className="text-xs text-slate-400">
+            Sincronizando inimigos e ordem de iniciativa com o servidor.
+          </p>
+          {mpMode === 'multiplayer' && (
+            <button
+              type="button"
+              onClick={() => void manualSync()}
+              className="mt-1 rounded-lg border border-amber-400/50 bg-amber-500/15 px-4 py-1.5 text-xs font-bold text-amber-200 hover:bg-amber-500/25 transition"
+            >
+              ↻ Ressincronizar Sala
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   const isCoop = mpMode === 'multiplayer';
   const myMember = isCoop
@@ -313,16 +371,15 @@ export function BattleHUD() {
       {/* BARRA DE CHEFE DESTACADA NO TOPO CENTRAL (FASE I / II + 50% HP)   */}
       {/* ================================================================= */}
       {activeBossUnit && (() => {
-        const bHpPct = Math.max(
-          0,
-          Math.min(100, (activeBossUnit.hp / Math.max(1, activeBossUnit.maxHp)) * 100)
-        );
-        const bShieldPct = Math.max(
-          0,
-          Math.min(100, (activeBossUnit.shield / Math.max(1, activeBossUnit.maxHp)) * 100)
-        );
+        const bMaxHp = Math.max(1, activeBossUnit?.maxHp || 1);
+        const bHp = Math.max(0, activeBossUnit?.hp ?? 0);
+        const bShield = Math.max(0, activeBossUnit?.shield ?? 0);
+        const bHpPct = Math.max(0, Math.min(100, (bHp / bMaxHp) * 100));
+        const bShieldPct = Math.max(0, Math.min(100, (bShield / bMaxHp) * 100));
         const effectiveBossPhase: 1 | 2 =
-          activeBossUnit.bossPhase === 2 || bossPhase === 2 ? 2 : 1;
+          (activeBossUnit?.bossPhase ?? 1) === 2 || bossPhase === 2 ? 2 : 1;
+        const bossDisplayName = activeBossUnit?.name ?? 'Chefe do Ato';
+        const bossDisplayTitle = activeBossUnit?.title ?? bossDisplayName;
 
         return (
           <div className="fixed top-3 left-1/2 -translate-x-1/2 z-30 w-[min(92vw,34rem)] px-3 pointer-events-none">
@@ -342,20 +399,20 @@ export function BattleHUD() {
                   />
                   <div className="truncate">
                     <span className="font-display text-sm sm:text-base font-black text-amber-100">
-                      {activeBossUnit.name}
+                      {bossDisplayName}
                     </span>
-                    {activeBossUnit.title && (
+                    {bossDisplayTitle && bossDisplayTitle !== bossDisplayName && (
                       <span className="ml-2 hidden sm:inline text-[11px] font-semibold text-slate-400">
-                        {activeBossUnit.title}
+                        {bossDisplayTitle}
                       </span>
                     )}
                   </div>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
-                  {activeBossUnit.shield > 0 && (
+                  {bShield > 0 && (
                     <span className="inline-flex items-center gap-1 rounded-full border border-sky-400/60 bg-sky-950/80 px-2 py-0.5 font-mono text-[10px] font-bold text-sky-200">
                       <Shield className="h-3 w-3 text-sky-300" />
-                      {activeBossUnit.shield}
+                      {bShield}
                     </span>
                   )}
                   <span
@@ -393,7 +450,7 @@ export function BattleHUD() {
                 />
                 <div className="absolute inset-0 flex items-center justify-between px-2.5 text-[10px] font-mono font-black text-white drop-shadow">
                   <span>
-                    {activeBossUnit.hp} / {activeBossUnit.maxHp} HP
+                    {bHp} / {bMaxHp} HP
                   </span>
                   <span className="text-[9px] text-amber-100/90">
                     {effectiveBossPhase === 1 ? '50% → FASE II' : 'FÚRIA ATIVA'}
@@ -445,10 +502,10 @@ export function BattleHUD() {
         const telegraphEnemy = enemies.find(
           (e) => e.hp > 0 && e.telegraphedAttack
         );
-        const manaPunishedAllies = allies.filter(
+        const manaPunishedAllies = (allies ?? []).filter(
           (a) =>
-            a.hp > 0 &&
-            a.statuses.some((st) => st.type === 'enigma_sol' && st.turns > 0)
+            (a?.hp ?? 0) > 0 &&
+            (a?.statuses ?? []).some((st) => st?.type === 'enigma_sol' && (st?.turns ?? 0) > 0)
         );
         const warningText =
           telegraphEnemy?.telegraphedAttack?.warningText ?? bossChargingWarning;

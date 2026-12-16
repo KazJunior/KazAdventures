@@ -12,7 +12,7 @@ import type {
 
 export type RoomUpdatePayload = RoomPusherUpdatePayload;
 
-const PUSHER_MAX_DIRECT_BYTES = 9000; // Pusher hard limit is 10 KB
+const PUSHER_MAX_DIRECT_BYTES = 8500; // Safe margin below Pusher's 10 KB wire limit
 
 let cachedPusher: Pusher | null | undefined;
 let missingConfigWarned = false;

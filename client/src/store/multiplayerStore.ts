@@ -146,6 +146,14 @@ export interface MultiplayerStoreState {
   getMaxClassesAllowed: () => number;
 }
 
+function resolveRoomHostId(room: RoomDTO): string {
+  return (
+    room.hostPlayerId ??
+    (room as unknown as { host_player_id?: string }).host_player_id ??
+    ''
+  );
+}
+
 export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
   function applySyncedPayload(
     room: RoomDTO,
@@ -154,7 +162,8 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
   ) {
     const authUser = useAuthStore.getState().user;
     const myPlayerId = authUser?.id ?? get().myPlayerId;
-    const isHost = Boolean(myPlayerId && room.hostPlayerId === myPlayerId);
+    const hostId = resolveRoomHostId(room);
+    const isHost = Boolean(myPlayerId && hostId === myPlayerId);
     const prevScreenPhase = useBattleStore.getState().screenPhase;
     const prevMapNodeId =
       useBattleStore.getState().run?.mapStateJson?.currentNodeId ??
@@ -632,8 +641,8 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
           }
         }
 
-        // Only fallback to GET /sync when payload > 9 KB (needsFullSync) or large version gap / missing data
-        void syncFromServer(false);
+        // Fallback to full GET /sync whenever payload > 8.5 KB (needsFullSync) or large version gap
+        void syncFromServer(Boolean(payload?.needsFullSync));
       });
 
       channel.bind('class_unlocked', (payload: RoomClassUnlockedPayload) => {

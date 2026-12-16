@@ -1,4 +1,5 @@
 import type {
+  BiomeId,
   HeroClassId,
   PartyMemberState,
   StoryFlags,
@@ -7,8 +8,8 @@ import type {
 import type { BranchingEvent } from '../types/events.js';
 import { getClassIdFromName } from '../data/classes.js';
 import {
-  BRANCHING_EVENTS_CATALOG,
-} from '../data/branchingEvents.js';
+  ALL_BIOME_AND_UNIVERSAL_EVENTS,
+} from '../data/events/index.js';
 import {
   CLASS_UNLOCK_EVENTS,
   type ClassUnlockEventDefinition,
@@ -26,6 +27,7 @@ import {
 export interface EventDirectorInput {
   act: number;
   row: number;
+  currentBiome?: BiomeId;
   party: Array<
     Pick<PartyMemberState, 'className' | 'baseClassId' | 'evolutionId'>
   >;
@@ -55,6 +57,7 @@ export function pickNextEvent(input: EventDirectorInput): DirectedEventResult {
   const {
     act,
     row,
+    currentBiome,
     party,
     lockedClassesInRoom,
     visitedEventIds,
@@ -107,10 +110,24 @@ export function pickNextEvent(input: EventDirectorInput): DirectedEventResult {
   }
 
   // =========================================================================
-  // PRIORITY 3: Multi-Step Branching Events (65% weight) + Legacy Regular Events
+  // PRIORITY 3: Multi-Step Branching Events (Biome-Aware 65% biome / 35% universal)
+  //             + Legacy Regular Events
   // =========================================================================
-  const eligibleBranching = BRANCHING_EVENTS_CATALOG.filter(
-    (ev) => !visitedSet.has(ev.id) && (!ev.minAct || act >= ev.minAct)
+  const eligibleBranching = ALL_BIOME_AND_UNIVERSAL_EVENTS.filter((ev) => {
+    if (visitedSet.has(ev.id)) return false;
+    if (ev.minAct && act < ev.minAct) return false;
+    if (!ev.biomes || ev.biomes.length === 0) return true; // Universal event
+    if (!currentBiome) return true;
+    return ev.biomes.includes(currentBiome);
+  });
+
+  const biomeSpecificBranching = currentBiome
+    ? eligibleBranching.filter(
+        (ev) => ev.biomes && ev.biomes.length > 0 && ev.biomes.includes(currentBiome)
+      )
+    : [];
+  const universalBranching = eligibleBranching.filter(
+    (ev) => !ev.biomes || ev.biomes.length === 0
   );
 
   const regularCandidate = selectNextEvent({
@@ -119,9 +136,17 @@ export function pickNextEvent(input: EventDirectorInput): DirectedEventResult {
     visitedEventsJson: visitedEventIds,
   });
 
-  if (eligibleBranching.length > 0 && (rng() < 0.65 || !regularCandidate)) {
-    const picked =
-      eligibleBranching[Math.floor(rng() * eligibleBranching.length)];
+  if (eligibleBranching.length > 0 && (rng() < 0.85 || !regularCandidate)) {
+    let pool = eligibleBranching;
+    if (biomeSpecificBranching.length > 0 && universalBranching.length > 0) {
+      // 65% chance of biome-specific event, 35% chance of universal event
+      pool = rng() < 0.65 ? biomeSpecificBranching : universalBranching;
+    } else if (biomeSpecificBranching.length > 0) {
+      pool = biomeSpecificBranching;
+    } else if (universalBranching.length > 0) {
+      pool = universalBranching;
+    }
+    const picked = pool[Math.floor(rng() * pool.length)];
     return { kind: 'branching', event: picked };
   }
 

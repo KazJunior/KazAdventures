@@ -41,8 +41,18 @@ import {
 } from '../../../shared/data/classes.js';
 import { findEvolutionById } from '../../../shared/data/evolutions.js';
 import { findBranchingEventById } from '../../../shared/data/branchingEvents.js';
-import { findClassUnlockEventById } from '../../../shared/data/classUnlockEvents.js';
+import {
+  findClassUnlockEventById,
+  type ClassUnlockEventDefinition,
+} from '../../../shared/data/classUnlockEvents.js';
 import { findEvolutionEventById } from '../../../shared/data/evolutionEvents.js';
+import {
+  ENEMIES_CATALOG,
+  getBiomeBoss,
+  getEnemyDef,
+  resolveRenderableEnemyModelPath,
+  type EnemyDefinition,
+} from '../../../shared/data/enemies.js';
 import { pickNextEvent } from '../../../shared/utils/eventDirector.js';
 import {
   RELICS_CATALOG,
@@ -57,10 +67,14 @@ import {
   isValidBiomeId,
   resolveBiomeId,
 } from '../../../shared/data/biomes.js';
-import { getEquipmentDef } from '../../../shared/data/itemsAndCrafting.js';
+import {
+  getEquipmentDef,
+  pickRandomCraftableEquipment,
+} from '../../../shared/data/itemsAndCrafting.js';
 import {
   MAP_TOTAL_ROWS,
   generateAreaMap,
+  inferNodeDifficulty,
   normalizeMapState,
 } from '../../../shared/utils/mapGenerator.js';
 import {
@@ -86,13 +100,17 @@ import {
   type CampaignRoute,
   type EquipmentInstance,
   type EventEffect,
+  type EventSpecialCombatSpec,
   type HeroClassId,
   type HeroClassName,
   type InventoryItem,
+  type MapNodeDifficulty,
+  type MapNodeType,
   type MapState,
   type MaterialStack,
   type NextCombatModifiers,
   type PartyMemberState,
+  type PendingCombatRewards,
   type RelicDTO,
   type RoomDTO,
   type RoomEvolutionEventState,
@@ -158,51 +176,129 @@ async function applyBranchingEventEffectToRoom(
     return { nextParty: baseParty, nextFlags, nextMods, summaryTags: [] };
   }
 
-  let sampleGrantedRelicName: string | null = null;
   let sampleGrantedRecipeName: string | null = null;
   let grantedExclusiveItemName: string | null = null;
+  let grantedEquipmentName: string | null = null;
+  let transmutedEquipmentName: string | null = null;
 
-  // 1. Individual per-player rewards/costs on room_members (gold, items, relics, recipes, exclusive equipment)
-  if (
+  const hasPerMemberChanges = Boolean(
     (effect.goldDelta && effect.goldDelta !== 0) ||
-    effect.grantItemId ||
-    effect.grantRandomRelic ||
-    effect.grantRecipeId ||
-    effect.grantExclusiveItemId
-  ) {
+      effect.grantItemId ||
+      effect.grantConsumable ||
+      effect.costMaterial ||
+      effect.grantMaterial ||
+      (effect.grantMaterials && effect.grantMaterials.length > 0) ||
+      effect.grantEquipmentItemId ||
+      effect.grantRandomEquipment ||
+      effect.grantExclusiveItemId ||
+      effect.grantRecipeId ||
+      effect.transmuteBagEquipment
+  );
+
+  // 1. Individual per-player rewards/costs on room_members (NO permanent stat buffs or relics!)
+  if (hasPerMemberChanges) {
     const grantedItem = effect.grantItemId
       ? resolveEventItemById(effect.grantItemId)
       : null;
+    const grantedConsumable = effect.grantConsumable
+      ? resolveEventItemById(effect.grantConsumable.itemId)
+      : null;
+    const fixedEquipDef = effect.grantEquipmentItemId
+      ? getEquipmentDef(effect.grantEquipmentItemId)
+      : undefined;
     const exclusiveDef = effect.grantExclusiveItemId
       ? getEquipmentDef(effect.grantExclusiveItemId)
       : undefined;
-    if (exclusiveDef) {
-      grantedExclusiveItemName = exclusiveDef.name;
+    if (fixedEquipDef) grantedEquipmentName = fixedEquipDef.name;
+    if (exclusiveDef) grantedExclusiveItemName = exclusiveDef.name;
+
+    const materialsToGrant: MaterialStack[] = [];
+    if (effect.grantMaterial && effect.grantMaterial.quantity > 0) {
+      materialsToGrant.push(effect.grantMaterial);
+    }
+    if (effect.grantMaterials && effect.grantMaterials.length > 0) {
+      for (const mStack of effect.grantMaterials) {
+        if (mStack.quantity > 0) materialsToGrant.push(mStack);
+      }
     }
 
     for (const m of members) {
       const nextGold = Math.max(0, m.gold + (effect.goldDelta ?? 0));
       const nextInv: InventoryItem[] = [...(m.inventoryJson ?? [])];
-      const nextRelics: RelicDTO[] = [...(m.relicsJson ?? [])];
+      let nextMaterials: MaterialStack[] = [...(m.materialsJson ?? [])];
       const nextBag: EquipmentInstance[] = [...(m.equipmentBagJson ?? [])];
 
-      if (grantedItem) {
-        const idx = nextInv.findIndex((i) => i.id === grantedItem.id);
+      const pushConsumable = (item: InventoryItem, qty: number) => {
+        const idx = nextInv.findIndex((i) => i.id === item.id);
         if (idx >= 0) {
           nextInv[idx] = {
             ...nextInv[idx],
-            quantity: nextInv[idx].quantity + grantedItem.quantity,
+            quantity: nextInv[idx].quantity + qty,
           };
         } else {
-          nextInv.push({ ...grantedItem });
+          nextInv.push({ ...item, quantity: qty });
+        }
+      };
+
+      if (grantedItem) {
+        pushConsumable(grantedItem, grantedItem.quantity);
+      }
+      if (grantedConsumable && effect.grantConsumable) {
+        pushConsumable(
+          grantedConsumable,
+          Math.max(1, effect.grantConsumable.quantity)
+        );
+      }
+
+      if (effect.costMaterial && effect.costMaterial.quantity > 0) {
+        const cm = effect.costMaterial;
+        nextMaterials = nextMaterials
+          .map((s) =>
+            s.materialId === cm.materialId
+              ? { ...s, quantity: Math.max(0, s.quantity - cm.quantity) }
+              : s
+          )
+          .filter((s) => s.quantity > 0);
+      }
+
+      if (materialsToGrant.length > 0) {
+        nextMaterials = mergeMaterialStacks(nextMaterials, materialsToGrant);
+      }
+
+      if (fixedEquipDef) {
+        nextBag.push({
+          instanceId: crypto.randomUUID(),
+          itemId: fixedEquipDef.id,
+        });
+      }
+
+      if (effect.grantRandomEquipment) {
+        const rolledEq = pickRandomCraftableEquipment(
+          effect.grantRandomEquipment.tier,
+          { slot: effect.grantRandomEquipment.slot }
+        );
+        if (rolledEq) {
+          nextBag.push({
+            instanceId: crypto.randomUUID(),
+            itemId: rolledEq.id,
+          });
+          if (!grantedEquipmentName) grantedEquipmentName = rolledEq.name;
         }
       }
 
-      if (effect.grantRandomRelic) {
-        const picked = pickRandomRelic(nextRelics.map((r) => r.id), false);
-        if (picked) {
-          nextRelics.push(picked);
-          if (!sampleGrantedRelicName) sampleGrantedRelicName = picked.name;
+      if (effect.transmuteBagEquipment && nextBag.length > 0) {
+        const removed = nextBag.shift()!;
+        const removedDef = getEquipmentDef(removed.itemId);
+        const transmuted = pickRandomCraftableEquipment(
+          effect.transmuteBagEquipment.targetTier,
+          { excludeSlot: removedDef?.slot }
+        );
+        if (transmuted) {
+          nextBag.push({
+            instanceId: crypto.randomUUID(),
+            itemId: transmuted.id,
+          });
+          if (!transmutedEquipmentName) transmutedEquipmentName = transmuted.name;
         }
       }
 
@@ -228,14 +324,14 @@ async function applyBranchingEventEffectToRoom(
         .set({
           gold: nextGold,
           inventoryJson: nextInv,
-          relicsJson: nextRelics,
+          materialsJson: nextMaterials,
           equipmentBagJson: nextBag,
         })
         .where(eq(roomMembers.id, m.id));
     }
   }
 
-  // 2. Hero-level updates (HP %, Mana %, XP with level-up loop, Stat Points)
+  // 2. Hero-level updates (HP %, Mana %, XP with level-up loop — ZERO permanent event stat points!)
   const nextParty = baseParty.map((h) => {
     let hp = h.hp;
     let mana = h.mana;
@@ -243,7 +339,7 @@ async function applyBranchingEventEffectToRoom(
     let level = h.level;
     let xp = h.xp;
     let xpToNext = h.xpToNext || getServerXpToNext(level);
-    let unspentStatPoints = h.unspentStatPoints + (effect.grantStatPoint ?? 0);
+    let unspentStatPoints = h.unspentStatPoints;
     const pendingSkillMilestones = [...(h.pendingSkillMilestones ?? [])];
     let pendingClassSkillPicks = Math.max(0, h.pendingClassSkillPicks ?? 0);
 
@@ -350,9 +446,11 @@ async function applyBranchingEventEffectToRoom(
     nextMods.sourceNote = effect.nextCombatModifier.label;
   }
 
-  const summaryTags = summarizeEventEffect(effect, sampleGrantedRelicName, {
+  const summaryTags = summarizeEventEffect(effect, {
     recipeName: sampleGrantedRecipeName,
     exclusiveItemName: grantedExclusiveItemName,
+    equipmentName: grantedEquipmentName,
+    transmutedName: transmutedEquipmentName,
   });
   return { nextParty, nextFlags, nextMods, summaryTags };
 }
@@ -467,6 +565,375 @@ function markMapNodeCompleted(
   return {
     ...map,
     completedNodeIds: [...map.completedNodeIds, targetId],
+  };
+}
+
+function getServerBiomeFallbackEnemy(biomeId: BiomeId): EnemyDefinition {
+  const pool = BIOMES[biomeId]?.commonEncounterPools?.easy?.[0];
+  const fallbackId = pool?.[0] ?? 'rato_clareira';
+  return (
+    getEnemyDef(fallbackId) ??
+    ENEMIES_CATALOG.rato_clareira ??
+    Object.values(ENEMIES_CATALOG)[0]
+  );
+}
+
+const SERVER_ENEMY_SLOTS: Record<number, Array<[number, number, number]>> = {
+  1: [[4.2, 0, 0.0]],
+  2: [
+    [3.8, 0, -2.2],
+    [4.6, 0, 2.2],
+  ],
+  3: [
+    [4.5, 0, -3.1],
+    [2.7, 0, 0.1],
+    [4.9, 0, 3.0],
+  ],
+};
+
+function buildServerEnemyInstance(
+  def: EnemyDefinition,
+  opts: {
+    id: string;
+    position: [number, number, number];
+    act: number;
+    row: number;
+    hpMult?: number;
+    dmgMult?: number;
+    isEliteNode?: boolean;
+    isMiniBoss?: boolean;
+    customName?: string;
+    customTitle?: string;
+    bonusGold?: number;
+    bonusXp?: number;
+    xpMult?: number;
+  }
+): Record<string, unknown> {
+  const safeRow = Math.max(1, opts.row);
+  const rowHpScale = 1 + Math.max(0, safeRow - 1) * 0.03;
+  const rowDmgScale = 1 + Math.max(0, safeRow - 1) * 0.025;
+  const isBoss = def.tier === 'boss';
+  const isElite = Boolean(opts.isEliteNode || opts.isMiniBoss || def.tier === 'elite');
+  const hpMult = (opts.hpMult ?? 1) * rowHpScale;
+  const dmgMult = (opts.dmgMult ?? 1) * rowDmgScale;
+
+  const maxHp = Math.max(12, Math.round(def.maxHp * hpMult));
+  const atk = Math.max(4, Math.round(def.atk * dmgMult));
+  const mag = Math.max(4, Math.round(def.mag * dmgMult));
+  const defStat = Math.max(2, Math.round(def.def));
+  const resStat = Math.max(2, Math.round(def.res));
+  const spd = Math.max(5, Math.round(def.spd));
+  const xpBase = Math.max(
+    10,
+    Math.round(def.baseXp * (1 + (opts.act - 1) * 0.25) * (opts.xpMult ?? 1))
+  );
+  const goldBase = Math.max(
+    5,
+    Math.round(def.goldReward * (1 + (opts.act - 1) * 0.2))
+  );
+  const safeSkills =
+    Array.isArray(def.skills) && def.skills.length > 0
+      ? def.skills
+      : [
+          {
+            id: `ataque_basico_${def.id}`,
+            name: 'Golpe Hostil',
+            description: 'Ataque básico (1.0x ATK).',
+            damageType: 'physical',
+            targetMode: 'single_tactical',
+            animationType: 'melee_slash',
+            vfxColor: '#f87171',
+            powerMultiplier: 1.0,
+            cooldown: 0,
+          },
+        ];
+
+  return {
+    id: opts.id,
+    enemyId: def.id,
+    name: opts.customName ?? def.name,
+    className: def.title,
+    title: opts.customTitle ?? def.title,
+    team: 'enemy',
+    isEnemy: true,
+    modelPath: resolveRenderableEnemyModelPath(def.modelFile, def.fallbackModel),
+    position: opts.position,
+    evolutionId: null,
+    evolutionName: null,
+    evolutionPassiveId: null,
+    evolutionPassiveDesc: null,
+    level: safeRow + (opts.act - 1) * 5 + (isBoss ? 3 : isElite ? 1 : 0),
+    xp: 0,
+    xpToNext: 1,
+    unspentStatPoints: 0,
+    allocatedStats: { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
+    learnedClassSkillIds: [],
+    pendingClassSkillPicks: 0,
+    unlockedSkillIds: [],
+    masterySkillIds: [],
+    upgradedSkillIds: [],
+    pendingSkillMilestones: [],
+    eventBonuses: {},
+    hp: maxHp,
+    maxHp,
+    mana: Math.max(0, def.maxMana),
+    maxMana: Math.max(0, def.maxMana),
+    shield: 0,
+    atk,
+    mag,
+    def: defStat,
+    res: resStat,
+    spd,
+    crit: def.crit,
+    xpReward: xpBase + (opts.bonusXp ?? 0),
+    xpAwarded: false,
+    goldReward: goldBase + (opts.bonusGold ?? 0),
+    floating: Boolean(def.floating),
+    isBoss,
+    isElite,
+    isMiniBoss: Boolean(opts.isMiniBoss || def.tier === 'elite'),
+    bossPhase: isBoss ? 1 : undefined,
+    telegraphedAttack: null,
+    tintColor: def.tintColor ?? null,
+    aiTurnCount: 0,
+    isCharging: false,
+    tookDamageSinceLastTurn: false,
+    skills: safeSkills.map((sk) => ({
+      id: sk.id,
+      name: sk.name,
+      description: sk.description,
+      manaCost: 0,
+      cooldown: sk.cooldown ?? 0,
+      damageType: sk.damageType,
+      multiplier: sk.powerMultiplier,
+      targetType: sk.targetMode,
+      animationType: sk.animationType,
+      vfxColor: sk.vfxColor,
+    })),
+    skillCooldowns: {},
+    hudHeight: def.hudHeight || (isBoss ? 3.4 : 2.1),
+    scale: def.scale || 1.0,
+    anim: 'idle',
+    motion: null,
+    lastHitAt: 0,
+    statuses: [],
+  };
+}
+
+/**
+ * Authoritatively builds a complete initial combatState on the server for ANY battle entry
+ * (regular map node, Elite, Act Boss, Branching Event special combat, or Class Unlock event).
+ * Guarantees non-empty valid enemies (never enemies: []), sorted turnOrder, bossPhase: 1,
+ * telegraphedAttack: null, pendingCombatRewards, and unlockClassId.
+ */
+function buildServerInitialCombatState(opts: {
+  run: RunRow;
+  nodeType: MapNodeType;
+  row: number;
+  difficulty?: MapNodeDifficulty;
+  encounterEnemyIds?: string[];
+  unlockEvent?: ClassUnlockEventDefinition | null;
+  specialCombat?: EventSpecialCombatSpec | null;
+  pendingCombatRewards?: PendingCombatRewards | null;
+}): Record<string, unknown> {
+  const act = opts.run.currentAct ?? 1;
+  const biomeId = resolveBiomeId(
+    opts.run.currentBiome || opts.run.mapStateJson?.biomeId || opts.run.biome,
+    act
+  );
+  const safeRow = Math.max(1, opts.row);
+  const fallbackDef = getServerBiomeFallbackEnemy(biomeId);
+  const enemies: Array<Record<string, unknown>> = [];
+
+  if (opts.unlockEvent) {
+    const specs = opts.unlockEvent.combatMetadata.enemies.slice(0, 3);
+    const slots = SERVER_ENEMY_SLOTS[specs.length] ?? SERVER_ENEMY_SLOTS[3];
+    specs.forEach((spec, idx) => {
+      const def = getEnemyDef(spec.archetypeKey);
+      if (!def) {
+        console.error(
+          `[CombatInit] Enemy ID inválido '${spec.archetypeKey}' no evento de desbloqueio '${opts.unlockEvent!.id}'. Usando fallback '${fallbackDef.id}'.`
+        );
+      }
+      const resolvedDef = def ?? fallbackDef;
+      enemies.push(
+        buildServerEnemyInstance(resolvedDef, {
+          id: `enemy-unlock-${opts.unlockEvent!.unlockClassId}-${idx}-${resolvedDef.id}`,
+          position: slots[idx] ?? slots[0],
+          act,
+          row: safeRow,
+          hpMult: spec.hpMult ?? 1.15,
+          dmgMult: spec.dmgMult ?? 1.12,
+          isEliteNode: Boolean(spec.isMiniBoss),
+          isMiniBoss: Boolean(spec.isMiniBoss),
+          customName: spec.customName ?? resolvedDef.name,
+          customTitle: spec.isMiniBoss
+            ? `Mini-Chefe • ${opts.unlockEvent!.unlockClassName}`
+            : resolvedDef.title,
+          bonusGold: idx === 0 ? opts.unlockEvent!.combatMetadata.goldBonus : 0,
+          xpMult: opts.unlockEvent!.combatMetadata.xpMult / 1.5,
+        })
+      );
+    });
+  } else if (opts.specialCombat) {
+    const spec = opts.specialCombat;
+    const isElite = spec.difficulty === 'elite';
+    const rawIds = (spec.enemies && spec.enemies.length > 0 ? spec.enemies : [fallbackDef.id]).slice(
+      0,
+      3
+    );
+    const slots = SERVER_ENEMY_SLOTS[rawIds.length] ?? SERVER_ENEMY_SLOTS[3];
+    rawIds.forEach((rawId, idx) => {
+      const def = getEnemyDef(rawId);
+      if (!def) {
+        console.error(
+          `[CombatInit] Enemy ID inválido '${rawId}' no combate especial '${spec.title}'. Usando fallback '${fallbackDef.id}'.`
+        );
+      }
+      const resolvedDef = def ?? fallbackDef;
+      enemies.push(
+        buildServerEnemyInstance(resolvedDef, {
+          id: `enemy-special-${idx}-${resolvedDef.id}`,
+          position: slots[idx] ?? slots[0],
+          act,
+          row: safeRow,
+          hpMult: isElite ? 1.25 : 1.1,
+          dmgMult: isElite ? 1.14 : 1.06,
+          isEliteNode: isElite && idx === 0,
+          isMiniBoss: isElite && idx === 0,
+          customName:
+            idx === 0 && rawIds.length === 1 ? spec.title : resolvedDef.name,
+          customTitle: isElite ? `Elite • ${spec.title}` : spec.title,
+          bonusGold: idx === 0 ? spec.bonusGold : 0,
+          bonusXp: idx === 0 ? spec.bonusXp : 0,
+        })
+      );
+    });
+  } else if (opts.nodeType === 'boss' || opts.difficulty === 'boss') {
+    const bossDef =
+      (opts.encounterEnemyIds?.[0] ? getEnemyDef(opts.encounterEnemyIds[0]) : undefined) ??
+      getBiomeBoss(biomeId);
+    enemies.push(
+      buildServerEnemyInstance(bossDef, {
+        id: `enemy-act${act}-${biomeId}-boss-${bossDef.id}`,
+        position: SERVER_ENEMY_SLOTS[1][0],
+        act,
+        row: safeRow,
+        hpMult: 1.0,
+        dmgMult: 1.0,
+      })
+    );
+  } else {
+    const isElite = opts.nodeType === 'elite' || opts.difficulty === 'elite';
+    const isHard = opts.difficulty === 'hard';
+    let ids = (opts.encounterEnemyIds ?? []).slice(0, 3);
+    if (ids.length === 0) {
+      if (isElite) {
+        const mbId = BIOMES[biomeId].miniBossIds[0] ?? fallbackDef.id;
+        const mbDef = getEnemyDef(mbId) ?? fallbackDef;
+        const escorts = mbDef.escortVariants?.[0] ?? [];
+        ids = [mbDef.id, ...escorts].slice(0, 3);
+      } else {
+        const pool = isHard
+          ? BIOMES[biomeId].commonEncounterPools.hard
+          : BIOMES[biomeId].commonEncounterPools.easy;
+        ids = (pool[0] ?? [fallbackDef.id]).slice(0, 3);
+      }
+    }
+    const slots = SERVER_ENEMY_SLOTS[ids.length] ?? SERVER_ENEMY_SLOTS[3];
+    const counts = new Map<string, number>();
+    for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
+    const seen = new Map<string, number>();
+
+    ids.forEach((rawId, idx) => {
+      const def = getEnemyDef(rawId);
+      if (!def) {
+        console.error(
+          `[CombatInit] Enemy ID inválido '${rawId}' no bioma '${biomeId}'. Usando fallback '${fallbackDef.id}'.`
+        );
+      }
+      const resolvedDef = def ?? fallbackDef;
+      const totalOfType = counts.get(rawId) ?? 1;
+      const nextNum = (seen.get(rawId) ?? 0) + 1;
+      seen.set(rawId, nextNum);
+      enemies.push(
+        buildServerEnemyInstance(resolvedDef, {
+          id: isElite
+            ? `enemy-a${act}-r${safeRow}-elite-${idx}-${resolvedDef.id}`
+            : `enemy-a${act}-r${safeRow}-${idx}-${resolvedDef.id}`,
+          position: slots[idx] ?? slots[0],
+          act,
+          row: safeRow,
+          hpMult: isHard ? 1.12 : 1.0,
+          dmgMult: isHard ? 1.1 : 1.0,
+          isEliteNode: isElite && idx === 0,
+          isMiniBoss: isElite && idx === 0,
+          customName:
+            totalOfType > 1
+              ? `${resolvedDef.name} ${nextNum}`
+              : resolvedDef.name,
+        })
+      );
+    });
+  }
+
+  // Final hard safety net: NEVER allow enemies: []
+  if (enemies.length === 0) {
+    enemies.push(
+      buildServerEnemyInstance(fallbackDef, {
+        id: `enemy-fallback-0-${fallbackDef.id}`,
+        position: SERVER_ENEMY_SLOTS[1][0],
+        act,
+        row: safeRow,
+      })
+    );
+  }
+
+  // Build authoritative initiativeOrder sorted by SPD (matching client ally IDs!)
+  const party = opts.run.statsJson.party ?? [];
+  const participants: Array<{ id: string; spd: number; isAlly: boolean }> = [];
+  party.slice(0, 4).forEach((member, idx) => {
+    if (member.hp > 0) {
+      participants.push({
+        id: idx === 0 ? 'ally-main' : `ally-member-${idx}`,
+        spd: member.spd ?? 10,
+        isAlly: true,
+      });
+    }
+  });
+  for (const e of enemies) {
+    participants.push({
+      id: String(e.id),
+      spd: Number(e.spd ?? 10),
+      isAlly: false,
+    });
+  }
+  participants.sort((a, b) => {
+    if (b.spd !== a.spd) return b.spd - a.spd;
+    return a.isAlly === b.isAlly ? 0 : a.isAlly ? -1 : 1;
+  });
+
+  const initiativeOrder = participants.map((p) => p.id);
+  const activeCombatantId = initiativeOrder[0] ?? String(enemies[0].id);
+  const firstIsEnemy = participants[0] ? !participants[0].isAlly : false;
+
+  return {
+    enemies,
+    initiativeOrder,
+    turnOrder: initiativeOrder,
+    currentTurnIndex: 0,
+    activeTurnIndex: 0,
+    activeCombatantId,
+    phase: firstIsEnemy ? 'ENEMY_TURN' : 'PLAYER_TURN',
+    roundNumber: 1,
+    battleOutcome: 'NONE',
+    bossPhase: 1,
+    bossChargingWarning: null,
+    pendingCombatRewards: opts.pendingCombatRewards ?? null,
+    unlockClassId:
+      opts.unlockEvent?.unlockClassId ??
+      opts.pendingCombatRewards?.unlockClassId ??
+      null,
   };
 }
 
@@ -1591,7 +2058,12 @@ router.post('/:code/combat-action', async (req, res, next) => {
       (nextCombatState as { battleOutcome?: string } | null)?.battleOutcome ===
       'VICTORY';
     const pendingUnlockClassId =
-      combatVictory && prevSync.unlockClassId ? prevSync.unlockClassId : null;
+      combatVictory
+        ? prevSync.unlockClassId ?? prevSync.pendingCombatRewards?.unlockClassId ?? null
+        : null;
+    const pendingVictoryRewards = combatVictory
+      ? prevSync.pendingCombatRewards ?? null
+      : null;
 
     const resolvedScreenPhase = screenPhase ?? prevSync.screenPhase ?? 'battle';
     const currentRunBiomeId = resolveBiomeId(
@@ -1625,6 +2097,7 @@ router.post('/:code/combat-action', async (req, res, next) => {
             unlockClassId: null,
             activeUnlockEventId: null,
             pendingSpecialCombat: null,
+            pendingCombatRewards: null,
           }
         : {}),
     };
@@ -1773,8 +2246,15 @@ router.post('/:code/combat-action', async (req, res, next) => {
           },
           storyFlagsJson: runPatch?.storyFlagsJson ?? run.storyFlagsJson,
           nextCombatModifiersJson:
-            (runPatch?.nextCombatModifiersJson as RunRow['nextCombatModifiersJson']) ??
-            run.nextCombatModifiersJson,
+            combatVictory ||
+            nextSync.screenPhase === 'defeat' ||
+            nextSync.screenPhase === 'victory' ||
+            nextSync.screenPhase === 'levelup' ||
+            nextSync.screenPhase === 'area_cleared' ||
+            nextSync.screenPhase === 'campaign_victory'
+              ? {}
+              : (runPatch?.nextCombatModifiersJson as RunRow['nextCombatModifiersJson']) ??
+                run.nextCombatModifiersJson,
           mapStateJson: nextMap,
           updatedAt: new Date(),
         })
@@ -1784,19 +2264,43 @@ router.post('/:code/combat-action', async (req, res, next) => {
       if (savedRun) updatedRun = savedRun;
     }
 
-    // 6. Grant Special Combat Victory Relic to every member if pendingSpecialCombat had grantRelicOnVictory
+    // 6. Grant Special Combat Victory Equipment & Deferred Exclusive Item ONLY after actual combat victory!
     let finalMembers = updatedMembers;
-    if (combatVictory && prevSync.pendingSpecialCombat?.grantRelicOnVictory) {
+    const grantVictoryEqSpec = combatVictory
+      ? prevSync.pendingSpecialCombat?.grantRandomEquipmentOnVictory ??
+        pendingVictoryRewards?.grantRandomEquipmentOnVictory ??
+        null
+      : null;
+    const deferredExclusiveId = combatVictory
+      ? pendingVictoryRewards?.grantExclusiveItemId ?? null
+      : null;
+
+    if (grantVictoryEqSpec || (deferredExclusiveId && getEquipmentDef(deferredExclusiveId))) {
       for (const m of updatedMembers) {
-        const nextRelics: RelicDTO[] = [...(m.relicsJson ?? [])];
-        const picked = pickRandomRelic(nextRelics.map((r) => r.id), false);
-        if (picked) {
-          nextRelics.push(picked);
-          await db
-            .update(roomMembers)
-            .set({ relicsJson: nextRelics })
-            .where(eq(roomMembers.id, m.id));
+        const nextBag: EquipmentInstance[] = [...(m.equipmentBagJson ?? [])];
+        if (grantVictoryEqSpec) {
+          const rolled = pickRandomCraftableEquipment(grantVictoryEqSpec.tier, {
+            slot: grantVictoryEqSpec.slot,
+          });
+          if (rolled) {
+            nextBag.push({
+              instanceId: crypto.randomUUID(),
+              itemId: rolled.id,
+            });
+          }
         }
+        if (deferredExclusiveId && getEquipmentDef(deferredExclusiveId)) {
+          nextBag.push({
+            instanceId: crypto.randomUUID(),
+            itemId: deferredExclusiveId,
+          });
+        }
+        await db
+          .update(roomMembers)
+          .set({
+            equipmentBagJson: nextBag,
+          })
+          .where(eq(roomMembers.id, m.id));
       }
       finalMembers = await db
         .select()
@@ -2316,6 +2820,9 @@ router.post('/:code/vote', async (req, res, next) => {
           party: run.statsJson.party ?? [],
           gold: Math.max(votingMember?.gold ?? 0, avgGold),
           storyFlags: run.storyFlagsJson ?? {},
+          materials: votingMember?.materialsJson ?? [],
+          inventory: votingMember?.inventoryJson ?? [],
+          equipmentBag: votingMember?.equipmentBagJson ?? [],
         });
         if (!condCheck.allowed) {
           res.status(400).json({
@@ -2402,11 +2909,21 @@ router.post('/:code/vote', async (req, res, next) => {
             targetNode.type === 'elite' ||
             targetNode.type === 'boss'
           ) {
+            const initialCombat = buildServerInitialCombatState({
+              run: updatedRun,
+              nodeType: targetNode.type,
+              row: targetNode.row,
+              difficulty: inferNodeDifficulty(targetNode),
+              encounterEnemyIds: targetNode.encounterEnemyIds,
+            });
             nextSync = {
               ...nextSync,
               screenPhase: 'battle',
-              combatState: null,
+              combatState: initialCombat,
               activeEvent: null,
+              activeEventState: null,
+              pendingSpecialCombat: null,
+              pendingCombatRewards: null,
               lastActionEvent: null,
               activeNodeId: targetNode.id,
               activeNodeType: targetNode.type,
@@ -2418,9 +2935,16 @@ router.post('/:code/vote', async (req, res, next) => {
             const eventsSinceLastEvo = Number(
               updatedRun.storyFlagsJson?.events_since_last_evolution ?? 0
             );
+            const currentBiomeId = resolveBiomeId(
+              updatedRun.currentBiome ||
+                updatedRun.mapStateJson?.biomeId ||
+                updatedRun.biome,
+              updatedRun.currentAct ?? 1
+            );
             const directed = pickNextEvent({
               act: updatedRun.currentAct ?? 1,
               row: targetNode.row,
+              currentBiome: currentBiomeId,
               party: updatedRun.statsJson.party ?? [],
               lockedClassesInRoom: lockedInRoom,
               visitedEventIds: updatedRun.visitedEventsJson ?? [],
@@ -2713,6 +3237,31 @@ router.post('/:code/vote', async (req, res, next) => {
                 finalEffect = rolled.effects;
               }
 
+              const pendingCombat = finalEffect?.triggerSpecialCombat ?? null;
+              // CRITICAL: If this dialogue triggers a special combat, DO NOT award combat-victory
+              // rewards (exclusive item / bonus gold / bonus xp / relic) before the battle is won!
+              const deferredRewards: PendingCombatRewards | null = pendingCombat
+                ? {
+                    bonusGold: pendingCombat.bonusGold,
+                    bonusXp: pendingCombat.bonusXp,
+                    grantRandomEquipmentOnVictory:
+                      pendingCombat.grantRandomEquipmentOnVictory,
+                    grantExclusiveItemId: finalEffect?.grantExclusiveItemId ?? null,
+                  }
+                : null;
+              const preCombatEffect: EventEffect | undefined =
+                pendingCombat && finalEffect
+                  ? {
+                      ...finalEffect,
+                      grantExclusiveItemId: undefined,
+                      goldDelta:
+                        (finalEffect.goldDelta ?? 0) > 0
+                          ? undefined
+                          : finalEffect.goldDelta,
+                      xpDelta: undefined,
+                    }
+                  : finalEffect;
+
               let finalTags: string[] = [];
               const freshMembers = await db
                 .select()
@@ -2721,11 +3270,17 @@ router.post('/:code/vote', async (req, res, next) => {
                 .orderBy(asc(roomMembers.joinedAt));
 
               const applied = await applyBranchingEventEffectToRoom(
-                finalEffect,
+                preCombatEffect,
                 workRun,
                 freshMembers
               );
               finalTags = applied.summaryTags;
+              if (pendingCombat) {
+                finalTags.push(`⚔ Combate Especial: ${pendingCombat.title}`);
+                if (deferredRewards?.grantExclusiveItemId) {
+                  finalTags.push('🎁 Item Exclusivo ao vencer o combate');
+                }
+              }
 
               const visitedEvents = Array.from(
                 new Set([...(workRun.visitedEventsJson ?? []), branchingEv.id])
@@ -2766,7 +3321,6 @@ router.post('/:code/vote', async (req, res, next) => {
                 ...stepTags,
                 ...finalTags,
               ];
-              const pendingCombat = finalEffect?.triggerSpecialCombat ?? null;
 
               const finishedState: ActiveBranchingEventState = {
                 ...prevState,
@@ -2791,6 +3345,7 @@ router.post('/:code/vote', async (req, res, next) => {
                 },
                 activeEventState: finishedState,
                 pendingSpecialCombat: pendingCombat,
+                pendingCombatRewards: deferredRewards,
               };
               nextReady = { phase: 'event_result', readyPlayerIds: [] };
             }
@@ -2815,11 +3370,32 @@ router.post('/:code/vote', async (req, res, next) => {
               .returning();
             if (savedRun) updatedRun = savedRun;
 
+            const unlockPendingRewards: PendingCombatRewards = {
+              bonusGold: unlockEv.combatMetadata.goldBonus,
+              unlockClassId: unlockEv.unlockClassId,
+              unlockEventId: unlockEv.id,
+            };
+            const curRow =
+              updatedRun.mapStateJson?.nodes.find(
+                (n) => n.id === updatedRun.mapStateJson?.currentNodeId
+              )?.row ?? Math.max(1, updatedRun.currentStage - 1);
+            const initialUnlockCombat = buildServerInitialCombatState({
+              run: updatedRun,
+              nodeType: 'elite',
+              row: curRow,
+              difficulty: 'elite',
+              unlockEvent: unlockEv,
+              pendingCombatRewards: unlockPendingRewards,
+            });
+
             nextSync = {
               ...nextSync,
               screenPhase: 'battle',
-              combatState: null,
+              combatState: initialUnlockCombat,
               activeEvent: null,
+              activeEventState: null,
+              pendingSpecialCombat: null,
+              pendingCombatRewards: unlockPendingRewards,
               lastActionEvent: null,
               activeUnlockEventId: unlockEv.id,
               unlockClassId: unlockEv.unlockClassId,
@@ -2891,66 +3467,22 @@ router.post('/:code/vote', async (req, res, next) => {
             outcomeText: resolution.outcomeText,
           });
 
-          // Apply event deltas to party & individual members' gold
-          const nextParty = (run.statsJson.party ?? []).map((h) => {
-            const bonusMaxHp = (h.bonusMaxHp ?? 0) + (resolution.permanentBuffs?.maxHp ?? 0);
-            const bonusMaxMana =
-              (h.bonusMaxMana ?? 0) + (resolution.permanentBuffs?.maxMana ?? 0);
-            const bonusAtk = (h.bonusAtk ?? 0) + (resolution.permanentBuffs?.attack ?? 0);
-            const bonusMag = (h.bonusMag ?? 0) + (resolution.permanentBuffs?.magic ?? 0);
-            const bonusDef = (h.bonusDef ?? 0) + (resolution.permanentBuffs?.defense ?? 0);
-            const bonusRes = (h.bonusRes ?? 0) + (resolution.permanentBuffs?.defense ?? 0);
-            const bonusSpd = (h.bonusSpd ?? 0) + (resolution.permanentBuffs?.speed ?? 0);
-
-            const className = normalizeClassName(h.className);
-            const computed = recalculateServerHeroStats(
-              className,
-              h.level,
-              h.allocatedStats ?? { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
-              {
-                maxHp: bonusMaxHp,
-                maxMana: bonusMaxMana,
-                atk: bonusAtk,
-                mag: bonusMag,
-                def: bonusDef,
-                res: bonusRes,
-                spd: bonusSpd,
-                crit: h.bonusCrit,
-              },
-              h.evolutionId
-            );
-
-            return {
-              ...h,
-              bonusMaxHp,
-              bonusMaxMana,
-              bonusAtk,
-              bonusMag,
-              bonusDef,
-              bonusRes,
-              bonusSpd,
-              maxHp: computed.maxHp,
-              maxMana: computed.maxMana,
-              hp: Math.max(
-                1,
-                Math.min(computed.maxHp, h.hp + (resolution.hpDelta ?? 0))
-              ),
-              mana: Math.max(
-                0,
-                Math.min(computed.maxMana, h.mana + (resolution.manaDelta ?? 0))
-              ),
-              atk: computed.atk,
-              mag: computed.mag,
-              def: computed.def,
-              res: computed.res,
-              spd: computed.spd,
-              crit: computed.crit,
-            };
-          });
+          // Apply event HP/Mana deltas (NO permanent stat buffs from events!)
+          const nextParty = (run.statsJson.party ?? []).map((h) => ({
+            ...h,
+            hp: Math.max(1, Math.min(h.maxHp, h.hp + (resolution.hpDelta ?? 0))),
+            mana: Math.max(
+              0,
+              Math.min(h.maxMana, h.mana + (resolution.manaDelta ?? 0))
+            ),
+          }));
 
           if (
             (resolution.goldDelta && resolution.goldDelta !== 0) ||
-            (resolution.addItems && resolution.addItems.length > 0)
+            (resolution.addItems && resolution.addItems.length > 0) ||
+            (resolution.grantMaterials && resolution.grantMaterials.length > 0) ||
+            resolution.grantRandomEquipment ||
+            resolution.grantRecipeId
           ) {
             for (const m of members) {
               const nextInv: InventoryItem[] = [...(m.inventoryJson ?? [])];
@@ -2967,11 +3499,36 @@ router.post('/:code/vote', async (req, res, next) => {
                   }
                 }
               }
+              const nextMaterials: MaterialStack[] =
+                resolution.grantMaterials && resolution.grantMaterials.length > 0
+                  ? mergeMaterialStacks(
+                      m.materialsJson ?? [],
+                      resolution.grantMaterials
+                    )
+                  : m.materialsJson ?? [];
+              const nextBag: EquipmentInstance[] = [...(m.equipmentBagJson ?? [])];
+              if (resolution.grantRandomEquipment) {
+                const rolled = pickRandomCraftableEquipment(
+                  resolution.grantRandomEquipment.tier,
+                  { slot: resolution.grantRandomEquipment.slot }
+                );
+                if (rolled) {
+                  nextBag.push({
+                    instanceId: crypto.randomUUID(),
+                    itemId: rolled.id,
+                  });
+                }
+              }
+              if (resolution.grantRecipeId) {
+                await unlockRecipeForPlayer(m.playerId, resolution.grantRecipeId);
+              }
               await db
                 .update(roomMembers)
                 .set({
                   gold: Math.max(0, m.gold + (resolution.goldDelta ?? 0)),
                   inventoryJson: nextInv,
+                  materialsJson: nextMaterials,
+                  equipmentBagJson: nextBag,
                 })
                 .where(eq(roomMembers.id, m.id));
             }
@@ -3129,7 +3686,10 @@ router.post('/:code/vote', async (req, res, next) => {
 
     const needsFullMapSync =
       allVoted &&
-      (topic === 'act_branch' || topic === 'area_advance' || topic === 'event_choice');
+      (topic === 'act_branch' ||
+        topic === 'area_advance' ||
+        topic === 'event_choice' ||
+        (topic === 'map_node' && nextSync.screenPhase === 'battle'));
     await notifyRoomUpdate(
       updatedRoom.code,
       buildRoomPusherPayload({
@@ -3888,13 +4448,34 @@ router.post('/:code/ready-check', async (req, res, next) => {
             nextSync.pendingSpecialCombat ??
             nextSync.activeEventState?.pendingSpecialCombat ??
             null;
+          const curRow =
+            updatedRun.mapStateJson?.nodes.find(
+              (n) => n.id === updatedRun.mapStateJson?.currentNodeId
+            )?.row ?? Math.max(1, updatedRun.currentStage - 1);
+          const rewardsForCombat: PendingCombatRewards =
+            nextSync.pendingCombatRewards ?? {
+              bonusGold: spec?.bonusGold,
+              bonusXp: spec?.bonusXp,
+              grantRandomEquipmentOnVictory:
+                spec?.grantRandomEquipmentOnVictory,
+            };
+          const initialSpecialCombat = buildServerInitialCombatState({
+            run: updatedRun,
+            nodeType: spec?.difficulty === 'elite' ? 'elite' : 'combat',
+            row: curRow,
+            difficulty: spec?.difficulty ?? 'hard',
+            specialCombat: spec,
+            pendingCombatRewards: rewardsForCombat,
+          });
+          needsFullMapSync = true;
           nextSync = {
             ...nextSync,
             screenPhase: 'battle',
-            combatState: null,
+            combatState: initialSpecialCombat,
             activeEvent: null,
             activeEventState: null,
             pendingSpecialCombat: spec,
+            pendingCombatRewards: rewardsForCombat,
             lastActionEvent: null,
             activeNodeType: spec?.difficulty === 'elite' ? 'elite' : 'combat',
             campfireUsedByPlayerIds: [],

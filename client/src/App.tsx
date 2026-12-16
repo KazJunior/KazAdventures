@@ -1,6 +1,7 @@
 import { useEffect } from 'react';
 import { AreaClearedModal } from './components/AreaClearedModal';
 import { AuthModal } from './components/AuthModal';
+import { BattleErrorBoundary } from './components/BattleErrorBoundary';
 import { BattleScene, type BattleSceneMode } from './components/BattleScene';
 import { BattleHUD } from './components/BattleHUD';
 import { CampfireModal } from './components/CampfireModal';
@@ -45,8 +46,11 @@ export function App() {
 
   return (
     <main className="relative min-h-screen w-full overflow-x-hidden bg-obsidian text-slate-100">
-      {/* Persistent 3D Three.js Arena (unmounted during 'map' so the 3D War Table runs alone at 60 FPS) */}
-      {screenPhase !== 'map' && <BattleScene mode={sceneMode} />}
+      {/* Persistent 3D Three.js Arena + Battle HUD wrapped in BattleErrorBoundary (never silent black screen!) */}
+      <BattleErrorBoundary resetKey={screenPhase}>
+        {screenPhase !== 'map' && <BattleScene mode={sceneMode} />}
+        {screenPhase === 'battle' && <BattleHUD />}
+      </BattleErrorBoundary>
 
       {/* Stage 1: Cinematic Fullscreen Title Screen */}
       {screenPhase === 'title' && <TitleScreen />}
@@ -63,9 +67,6 @@ export function App() {
       {/* Map-Exclusive Inventory (6-Slot Equipment + Private/Public Chest) & Forge */}
       {screenPhase === 'map' && <InventoryModal />}
       {screenPhase === 'map' && <ForgeModal />}
-
-      {/* Minimalist translucent turn-based Battle HUD */}
-      {screenPhase === 'battle' && <BattleHUD />}
 
       {/* Random narrative event node */}
       {screenPhase === 'event' && <EventModal />}

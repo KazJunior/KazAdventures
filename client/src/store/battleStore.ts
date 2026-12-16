@@ -29,6 +29,7 @@ import {
   type MaterialStack,
   type NextCombatModifiers,
   type PartyMemberState,
+  type PendingCombatRewards,
   type PlayerDTO,
   type RelicDTO,
   type RoomActionEvent,
@@ -64,6 +65,7 @@ import {
   getEquipmentDef,
   getHeroEquipmentPassives,
   getMaterialDef,
+  pickRandomCraftableEquipment,
   pickRandomUnknownRecipe,
   rollMonsterKillingBlowLoot,
 } from '@shared/data/itemsAndCrafting';
@@ -1226,6 +1228,9 @@ function spawnUnlockEventEnemies(
   row: number
 ): BattleCombatant[] {
   const area = getAreaConfig(act);
+  const biomeFallback =
+    getEnemyDef(BIOMES[area.biomeId]?.commonEncounterPools?.easy?.[0]?.[0]) ??
+    ENEMIES_CATALOG.rato_clareira;
   const effectiveRow = Math.max(1, row);
   const rowScale = 1 + Math.max(0, effectiveRow - 1) * 0.085;
   const totalScale = area.statMultiplier * rowScale;
@@ -1233,25 +1238,39 @@ function spawnUnlockEventEnemies(
   const slots = ENEMY_SLOTS[specs.length] ?? ENEMY_SLOTS[3];
 
   return specs.map((spec, idx) => {
+    const def = getEnemyDef(spec.archetypeKey);
+    if (!def) {
+      console.error(
+        `[CombatInit] ID '${spec.archetypeKey}' ausente no catálogo para evento '${unlockEv.id}'. Usando fallback '${biomeFallback.id}'.`
+      );
+    }
+    const resolvedDef = def ?? biomeFallback;
     const arch = ENEMY_ARCHETYPES[spec.archetypeKey] ?? ENEMY_ARCHETYPES.pedrinha;
     const hpMult = totalScale * (spec.hpMult ?? 1.15);
     const dmgMult = totalScale * (spec.dmgMult ?? 1.12);
-    const maxHp = Math.round(arch.maxHp * hpMult);
-    const spdScaled = Math.round(
-      arch.spd * (1 + (act - 1) * 0.08 + Math.max(0, effectiveRow - 1) * 0.02)
+    const maxHp = Math.max(12, Math.round(resolvedDef.maxHp * hpMult));
+    const spdScaled = Math.max(
+      5,
+      Math.round(
+        resolvedDef.spd * (1 + (act - 1) * 0.08 + Math.max(0, effectiveRow - 1) * 0.02)
+      )
     );
     const xpReward = Math.round(
-      getMonsterXpReward(arch.baseXp, effectiveRow, false, act, 'elite') *
+      getMonsterXpReward(resolvedDef.baseXp, effectiveRow, false, act, 'elite') *
         (unlockEv.combatMetadata.xpMult / 1.5)
     );
 
     return {
-      id: `enemy-unlock-${unlockEv.unlockClassId}-${idx}-${arch.id}`,
-      name: spec.customName ?? arch.name,
-      className: arch.title,
-      title: spec.isMiniBoss ? `Mini-Chefe • ${unlockEv.unlockClassName}` : arch.title,
+      id: `enemy-unlock-${unlockEv.unlockClassId}-${idx}-${resolvedDef.id}`,
+      enemyId: resolvedDef.id,
+      name: spec.customName ?? resolvedDef.name,
+      className: resolvedDef.title,
+      title: spec.isMiniBoss ? `Mini-Chefe • ${unlockEv.unlockClassName}` : resolvedDef.title,
       team: 'enemy',
-      modelPath: arch.modelPath,
+      modelPath: resolveRenderableEnemyModelPath(
+        resolvedDef.modelFile,
+        resolvedDef.fallbackModel
+      ),
       position: slots[idx] ?? slots[0],
       evolutionId: null,
       evolutionName: null,
@@ -1271,32 +1290,34 @@ function spawnUnlockEventEnemies(
       eventBonuses: {},
       hp: maxHp,
       maxHp,
-      mana: arch.maxMana,
-      maxMana: arch.maxMana,
+      mana: resolvedDef.maxMana,
+      maxMana: resolvedDef.maxMana,
       shield: 0,
-      atk: Math.round(arch.atk * dmgMult),
-      mag: Math.round(arch.mag * dmgMult),
-      def: Math.round(arch.def * Math.pow(totalScale, 0.7)),
-      res: Math.round(arch.res * Math.pow(totalScale, 0.7)),
+      atk: Math.max(4, Math.round(resolvedDef.atk * dmgMult)),
+      mag: Math.max(4, Math.round(resolvedDef.mag * dmgMult)),
+      def: Math.max(2, Math.round(resolvedDef.def * Math.pow(totalScale, 0.7))),
+      res: Math.max(2, Math.round(resolvedDef.res * Math.pow(totalScale, 0.7))),
       spd: spdScaled,
-      crit: arch.crit,
+      crit: resolvedDef.crit,
       xpReward,
       xpAwarded: false,
       goldReward:
-        Math.round(arch.goldReward * totalScale) +
+        Math.round(resolvedDef.goldReward * totalScale) +
         (idx === 0 ? unlockEv.combatMetadata.goldBonus : 0),
-      floating: Boolean(arch.floating),
+      floating: Boolean(resolvedDef.floating),
       isBoss: false,
       isElite: Boolean(spec.isMiniBoss),
       isMiniBoss: Boolean(spec.isMiniBoss),
+      tintColor: resolvedDef.tintColor ?? null,
       aiPattern: arch.aiPattern,
       aiTurnCount: 0,
       isCharging: false,
       tookDamageSinceLastTurn: false,
+      telegraphedAttack: null,
       skills: [],
       skillCooldowns: {},
-      hudHeight: arch.hudHeight,
-      scale: arch.scale ?? 1.0,
+      hudHeight: resolvedDef.hudHeight,
+      scale: resolvedDef.scale ?? 1.0,
       anim: 'idle',
       motion: null,
       lastHitAt: 0,
@@ -1311,28 +1332,41 @@ function spawnSpecialCombatEnemies(
   row: number
 ): BattleCombatant[] {
   const area = getAreaConfig(act);
+  const biomeFallback =
+    getEnemyDef(BIOMES[area.biomeId]?.commonEncounterPools?.easy?.[0]?.[0]) ??
+    ENEMIES_CATALOG.rato_clareira;
   const effectiveRow = Math.max(1, row);
   const rowScale = 1 + Math.max(0, effectiveRow - 1) * 0.085;
   const totalScale = area.statMultiplier * rowScale;
   const isElite = spec.difficulty === 'elite';
   const hpBoost = isElite ? 1.28 : 1.12;
   const dmgBoost = isElite ? 1.16 : 1.08;
-  const enemyKeys = (spec.enemies.length > 0 ? spec.enemies : ['pedrinha', 'fada']).slice(
+  const enemyKeys = (spec.enemies.length > 0 ? spec.enemies : [biomeFallback.id]).slice(
     0,
     3
   );
   const slots = ENEMY_SLOTS[enemyKeys.length] ?? ENEMY_SLOTS[3];
 
   return enemyKeys.map((key, idx) => {
+    const def = getEnemyDef(key);
+    if (!def) {
+      console.error(
+        `[CombatInit] ID '${key}' ausente no catálogo para combate especial '${spec.title}'. Usando fallback '${biomeFallback.id}'.`
+      );
+    }
+    const resolvedDef = def ?? biomeFallback;
     const arch =
       ENEMY_ARCHETYPES[key as keyof typeof ENEMY_ARCHETYPES] ??
       ENEMY_ARCHETYPES.pedrinha;
-    const maxHp = Math.round(arch.maxHp * totalScale * hpBoost);
-    const spdScaled = Math.round(
-      arch.spd * (1 + (act - 1) * 0.08 + Math.max(0, effectiveRow - 1) * 0.02)
+    const maxHp = Math.max(12, Math.round(resolvedDef.maxHp * totalScale * hpBoost));
+    const spdScaled = Math.max(
+      5,
+      Math.round(
+        resolvedDef.spd * (1 + (act - 1) * 0.08 + Math.max(0, effectiveRow - 1) * 0.02)
+      )
     );
     const baseXp = getMonsterXpReward(
-      arch.baseXp,
+      resolvedDef.baseXp,
       effectiveRow,
       false,
       act,
@@ -1342,12 +1376,16 @@ function spawnSpecialCombatEnemies(
     const bonusGoldShare = idx === 0 ? spec.bonusGold : 0;
 
     return {
-      id: `enemy-special-${idx}-${arch.id}`,
-      name: idx === 0 && enemyKeys.length === 1 ? spec.title : arch.name,
-      className: arch.title,
+      id: `enemy-special-${idx}-${resolvedDef.id}`,
+      enemyId: resolvedDef.id,
+      name: idx === 0 && enemyKeys.length === 1 ? spec.title : resolvedDef.name,
+      className: resolvedDef.title,
       title: isElite ? `Elite • ${spec.title}` : spec.title,
       team: 'enemy',
-      modelPath: arch.modelPath,
+      modelPath: resolveRenderableEnemyModelPath(
+        resolvedDef.modelFile,
+        resolvedDef.fallbackModel
+      ),
       position: slots[idx] ?? slots[0],
       evolutionId: null,
       evolutionName: null,
@@ -1367,30 +1405,32 @@ function spawnSpecialCombatEnemies(
       eventBonuses: {},
       hp: maxHp,
       maxHp,
-      mana: arch.maxMana,
-      maxMana: arch.maxMana,
+      mana: resolvedDef.maxMana,
+      maxMana: resolvedDef.maxMana,
       shield: 0,
-      atk: Math.round(arch.atk * totalScale * dmgBoost),
-      mag: Math.round(arch.mag * totalScale * dmgBoost),
-      def: Math.round(arch.def * Math.pow(totalScale, 0.7)),
-      res: Math.round(arch.res * Math.pow(totalScale, 0.7)),
+      atk: Math.max(4, Math.round(resolvedDef.atk * totalScale * dmgBoost)),
+      mag: Math.max(4, Math.round(resolvedDef.mag * totalScale * dmgBoost)),
+      def: Math.max(2, Math.round(resolvedDef.def * Math.pow(totalScale, 0.7))),
+      res: Math.max(2, Math.round(resolvedDef.res * Math.pow(totalScale, 0.7))),
       spd: spdScaled,
-      crit: arch.crit,
+      crit: resolvedDef.crit,
       xpReward: baseXp + bonusXpShare,
       xpAwarded: false,
-      goldReward: Math.round(arch.goldReward * totalScale) + bonusGoldShare,
-      floating: Boolean(arch.floating),
+      goldReward: Math.round(resolvedDef.goldReward * totalScale) + bonusGoldShare,
+      floating: Boolean(resolvedDef.floating),
       isBoss: false,
       isElite: isElite && idx === 0,
       isMiniBoss: isElite && idx === 0,
+      tintColor: resolvedDef.tintColor ?? null,
       aiPattern: arch.aiPattern,
       aiTurnCount: 0,
       isCharging: false,
       tookDamageSinceLastTurn: false,
+      telegraphedAttack: null,
       skills: [],
       skillCooldowns: {},
-      hudHeight: arch.hudHeight,
-      scale: arch.scale ?? 1.0,
+      hudHeight: resolvedDef.hudHeight,
+      scale: resolvedDef.scale ?? 1.0,
       anim: 'idle',
       motion: null,
       lastHitAt: 0,
@@ -1950,6 +1990,7 @@ export interface BattleStoreState {
   currentBranchingEvent: BranchingEvent | null;
   activeEventState: ActiveBranchingEventState | null;
   activeSpecialCombat: EventSpecialCombatSpec | null;
+  pendingCombatRewards: PendingCombatRewards | null;
   currentUnlockEvent: ClassUnlockEventDefinition | null;
   currentEvolutionEvent: ClassEvolutionEventDefinition | null;
   activeUnlockClassId: UnlockableClassId | null;
@@ -1991,6 +2032,7 @@ export interface BattleStoreState {
     run: RunDTO | null,
     lastPlayedActionId: string | null
   ) => string | null;
+  triggerHostEnemyTurnWatchdog: () => void;
   checkActiveRun: (username: string) => Promise<RunDTO | null>;
   startNewRun: (
     username: string,
@@ -2190,17 +2232,40 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       mp.acceptServerUpdate(res.room, res.members, res.run, actionEvent?.id ?? null);
       return true;
     } catch (err) {
+      const wasEnemyTurn =
+        hostAiLoopBusy ||
+        get().phase === 'ENEMY_TURN' ||
+        Boolean(actionEvent?.actorId?.startsWith('enemy-'));
+
+      // CRITICAL: Release Host AI lock BEFORE resyncing so applyMultiplayerRoomState / retry can act!
+      if (wasEnemyTurn) {
+        hostAiLoopBusy = false;
+      }
+
       if (err instanceof ApiError && err.status === 409) {
-        // Optimistic lock conflict -> resync authoritative state cleanly
+        // Optimistic lock conflict -> resync authoritative state cleanly & schedule retry if still enemy turn
         await mp.forceResync();
+        if (wasEnemyTurn && mp.isHost()) {
+          window.setTimeout(() => {
+            get().triggerHostEnemyTurnWatchdog();
+          }, 500);
+        }
         return false;
       }
+
       set({
         errorMessage:
           err instanceof Error
             ? err.message
             : 'Erro ao sincronizar jogada cooperativa.',
       });
+
+      if (wasEnemyTurn && mp.isHost()) {
+        await mp.forceResync();
+        window.setTimeout(() => {
+          get().triggerHostEnemyTurnWatchdog();
+        }, 500);
+      }
       return false;
     }
   }
@@ -4006,6 +4071,17 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
   }
 
   async function checkOutcomeAndContinue() {
+    const preState = get();
+    // SAFETY GUARD: NEVER declare combat victory if enemies is empty or state is still hydrating!
+    if (
+      preState.screenPhase !== 'battle' ||
+      !Array.isArray(preState.enemies) ||
+      preState.enemies.length === 0
+    ) {
+      set({ isBusy: false });
+      return;
+    }
+
     set({
       phase: 'CHECK_OUTCOME',
       pendingSkillId: null,
@@ -4272,24 +4348,49 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
       await delay(700);
 
-      // Grant Solo Special Combat Relic if activeSpecialCombat had grantRelicOnVictory
+      // Grant Solo Special Combat Equipment & deferred Exclusive Item ONLY after winning the combat!
       const wonSpecialCombat = get().activeSpecialCombat;
-      if (wonSpecialCombat?.grantRelicOnVictory) {
-        const currentRelics = updatedRun.relicsJson ?? [];
-        const pickedRelic = pickRandomRelic(
-          currentRelics.map((r) => r.id),
-          false
-        );
-        if (pickedRelic) {
+      const deferredRewards = get().pendingCombatRewards;
+      const victoryEqSpec =
+        wonSpecialCombat?.grantRandomEquipmentOnVictory ??
+        deferredRewards?.grantRandomEquipmentOnVictory ??
+        null;
+      if (victoryEqSpec) {
+        const rolledEq = pickRandomCraftableEquipment(victoryEqSpec.tier, {
+          slot: victoryEqSpec.slot,
+        });
+        if (rolledEq) {
           updatedRun = {
             ...updatedRun,
-            relicsJson: [...currentRelics, pickedRelic],
+            equipmentBagJson: [
+              ...(updatedRun.equipmentBagJson ?? []),
+              {
+                instanceId: `eq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                itemId: rolledEq.id,
+              },
+            ],
           };
-          showSaveToast(`Relíquia conquistada: ${pickedRelic.name}!`);
+          showSaveToast(`Equipamento conquistado: ${rolledEq.name}!`);
         }
-        set({ activeSpecialCombat: null });
-      } else if (wonSpecialCombat) {
-        set({ activeSpecialCombat: null });
+      }
+      if (deferredRewards?.grantExclusiveItemId) {
+        const eqDef = getEquipmentDef(deferredRewards.grantExclusiveItemId);
+        if (eqDef) {
+          updatedRun = {
+            ...updatedRun,
+            equipmentBagJson: [
+              ...(updatedRun.equipmentBagJson ?? []),
+              {
+                instanceId: `eq-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+                itemId: eqDef.id,
+              },
+            ],
+          };
+          showSaveToast(`Item Exclusivo obtido: ${eqDef.name}!`);
+        }
+      }
+      if (wonSpecialCombat || deferredRewards) {
+        set({ activeSpecialCombat: null, pendingCombatRewards: null });
       }
 
       // Permanent Class Unlock upon winning a Special Unlock Mini-Boss combat in Solo mode!
@@ -5698,6 +5799,35 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
   }
 
   async function runEnemyAiTurn(enemy: BattleCombatant) {
+    try {
+      await runEnemyAiTurnInner(enemy);
+    } catch (err) {
+      console.error(`[EnemyAI] Erro no turno de '${enemy.name}' (${enemy.id}). Executando ataque básico de segurança:`, err);
+      try {
+        const aliveAllies = get().allies.filter((a) => a.hp > 0);
+        const target = aliveAllies[0];
+        if (target) {
+          const useMagic = enemy.mag > enemy.atk;
+          const power = getEffectiveAttackerPower(enemy, useMagic);
+          const dmg = calculateDamage(power, 1.0, useMagic, target, false);
+          sound.playHit(false);
+          applyEnemyHitToHero(target, dmg, false, enemy);
+          set((s) => ({
+            combatLog: [
+              ...s.combatLog,
+              makeLog(`${enemy.name} atacou ${target.name} (-${dmg}).`, 'enemy'),
+            ].slice(-30),
+          }));
+        }
+      } catch (fallbackErr) {
+        console.error('[EnemyAI] Falha no fallback de ataque básico:', fallbackErr);
+      }
+      finalizeTurnCooldowns(enemy.id);
+      await checkOutcomeAndContinue();
+    }
+  }
+
+  async function runEnemyAiTurnInner(enemy: BattleCombatant) {
     await delay(260);
     set({ phase: 'EXECUTING_ANIMATION' });
 
@@ -7368,6 +7498,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     currentBranchingEvent: null,
     activeEventState: null,
     activeSpecialCombat: null,
+    pendingCombatRewards: null,
     currentUnlockEvent: null,
     currentEvolutionEvent: null,
     activeUnlockClassId: null,
@@ -7565,6 +7696,12 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         | null
         | undefined;
 
+      const prevScreenPhase = get().screenPhase;
+      // CRITICAL: Always reset stale local animation / Host AI locks when entering battle or leaving battle!
+      if (sync.screenPhase !== 'battle' || prevScreenPhase !== 'battle') {
+        hostAiLoopBusy = false;
+      }
+
       // CRITICAL: Only prefer combatState.allies during active 'battle'!
       // In 'levelup', 'map', 'shop', 'campfire', 'event', 'area_cleared', ALWAYS use hydratedAllies
       // from run.statsJson.party so hero-progression updates are never overwritten by stale combat allies!
@@ -7572,7 +7709,23 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         sync.screenPhase === 'battle' && Array.isArray(cs?.allies) && cs.allies.length > 0
           ? cs.allies
           : hydratedAllies;
-      let nextEnemies = cs?.enemies ?? get().enemies;
+      let nextEnemies: BattleCombatant[] =
+        Array.isArray(cs?.enemies) && cs.enemies.length > 0
+          ? cs.enemies.map((e) => ({
+              ...e,
+              hp: Math.max(0, Number(e.hp ?? e.maxHp ?? 1)),
+              maxHp: Math.max(1, Number(e.maxHp ?? 1)),
+              statuses: Array.isArray(e.statuses) ? e.statuses : [],
+              skills: Array.isArray(e.skills) ? e.skills : [],
+              skillCooldowns: e.skillCooldowns ?? {},
+              telegraphedAttack: e.telegraphedAttack ?? null,
+              bossPhase: e.isBoss ? (e.bossPhase ?? 1) : e.bossPhase,
+              hudHeight: e.hudHeight || (e.isBoss ? 3.4 : 2.1),
+              scale: e.scale || 1.0,
+            }))
+          : sync.screenPhase === 'battle'
+          ? []
+          : get().enemies;
       let nextOrder = cs?.initiativeOrder ?? get().initiativeOrder;
       let nextTurnIdx = cs?.currentTurnIndex ?? get().currentTurnIndex;
       let nextActiveId =
@@ -7854,6 +8007,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         activeUnlockClassId: sync.unlockClassId ?? null,
         activeUnlockEventId: sync.activeUnlockEventId ?? null,
         activeSpecialCombat: sync.pendingSpecialCombat ?? null,
+        pendingCombatRewards: sync.pendingCombatRewards ?? null,
+        isBusy: false,
         currentEvent: matchedEvent,
         currentBranchingEvent: matchedBranchingEvent,
         activeEventState: sync.activeEventState ?? null,
@@ -7921,6 +8076,43 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
 
       return nextPlayedId;
+    },
+
+    triggerHostEnemyTurnWatchdog: () => {
+      const mp = getMpBridge();
+      const s = get();
+      if (
+        !mp.isMultiplayer() ||
+        !mp.isHost() ||
+        s.screenPhase !== 'battle' ||
+        s.phase !== 'ENEMY_TURN' ||
+        s.enemies.length === 0
+      ) {
+        return;
+      }
+      const activeEnemy =
+        s.enemies.find((e) => e.id === s.activeCombatantId && e.hp > 0) ??
+        s.enemies.find((e) => e.hp > 0);
+      if (!activeEnemy) return;
+
+      console.warn(
+        `[HostWatchdog] Destravando turno inimigo parado: ${activeEnemy.name} (${activeEnemy.id})`
+      );
+      hostAiLoopBusy = true;
+      void (async () => {
+        try {
+          const liveEnemy = findCombatant(activeEnemy.id);
+          if (
+            liveEnemy &&
+            liveEnemy.hp > 0 &&
+            get().screenPhase === 'battle'
+          ) {
+            await runEnemyAiTurn(liveEnemy);
+          }
+        } finally {
+          hostAiLoopBusy = false;
+        }
+      })();
     },
 
     openProgressionModal: () => {
@@ -8886,6 +9078,12 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           const directed = pickNextEvent({
             act: hydratedRun.currentAct ?? 1,
             row: currentNode.row,
+            currentBiome: resolveBiomeId(
+              hydratedRun.currentBiome ??
+                hydratedRun.mapStateJson?.biomeId ??
+                hydratedRun.biome,
+              hydratedRun.currentAct ?? 1
+            ),
             party: hydratedRun.statsJson.party ?? [],
             lockedClassesInRoom: lockedForMe,
             visitedEventIds: hydratedRun.visitedEventsJson ?? [],
@@ -9033,6 +9231,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         const directed = pickNextEvent({
           act: saved.currentAct ?? 1,
           row: targetNode.row,
+          currentBiome: resolveBiomeId(
+            saved.currentBiome ?? saved.mapStateJson?.biomeId ?? saved.biome,
+            saved.currentAct ?? 1
+          ),
           party: saved.statsJson.party ?? [],
           lockedClassesInRoom: lockedForMe,
           visitedEventIds: saved.visitedEventsJson ?? [],
@@ -9594,7 +9796,6 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       set({ isBusy: true, errorMessage: null, syncState: 'saving' });
 
       const resolution = choice.resolve(run);
-      const buffs = resolution.permanentBuffs ?? {};
 
       const nextInventory = [...run.inventoryJson];
       for (const added of resolution.addItems ?? []) {
@@ -9612,57 +9813,51 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         }
       }
 
-      const prevParty = ensurePartyInRun(run, run.username);
-      const nextParty: PartyMemberState[] = prevParty.map((m) => {
-        const bonusMaxHp = (m.bonusMaxHp ?? 0) + (buffs.maxHp ?? 0);
-        const bonusMaxMana = (m.bonusMaxMana ?? 0) + (buffs.maxMana ?? 0);
-        const bonusAtk = (m.bonusAtk ?? 0) + (buffs.attack ?? 0);
-        const bonusMag = (m.bonusMag ?? 0) + (buffs.magic ?? 0);
-        const bonusDef = (m.bonusDef ?? 0) + (buffs.defense ?? 0);
-        const bonusRes = (m.bonusRes ?? 0) + (buffs.defense ?? 0);
-        const bonusSpd = (m.bonusSpd ?? 0) + (buffs.speed ?? 0);
-
-        const computed = recalculateHeroStats(
-          m.className,
-          m.level,
-          m.allocatedStats,
-          {
-            maxHp: bonusMaxHp,
-            maxMana: bonusMaxMana,
-            atk: bonusAtk,
-            mag: bonusMag,
-            def: bonusDef,
-            res: bonusRes,
-            spd: bonusSpd,
-            crit: m.bonusCrit ?? 0,
-          },
-          m.evolutionId
+      const nextMaterials: MaterialStack[] =
+        resolution.grantMaterials && resolution.grantMaterials.length > 0
+          ? mergeMaterialStacks(
+              run.materialsJson ?? [],
+              resolution.grantMaterials
+            )
+          : [...(run.materialsJson ?? [])];
+      const nextEquipmentBag: EquipmentInstance[] = [
+        ...(run.equipmentBagJson ?? []),
+      ];
+      if (resolution.grantRandomEquipment) {
+        const rolledEq = pickRandomCraftableEquipment(
+          resolution.grantRandomEquipment.tier,
+          { slot: resolution.grantRandomEquipment.slot }
         );
+        if (rolledEq) {
+          nextEquipmentBag.push({ instanceId: uid('eq'), itemId: rolledEq.id });
+        }
+      }
+      if (resolution.grantRecipeId) {
+        const authState = useAuthStore.getState();
+        const pickedRec =
+          resolution.grantRecipeId === 'random_unknown'
+            ? pickRandomUnknownRecipe(authState.discoveredRecipes ?? [])
+            : null;
+        const targetRecId =
+          resolution.grantRecipeId === 'random_unknown'
+            ? pickedRec?.id ?? null
+            : resolution.grantRecipeId;
+        if (targetRecId) {
+          authState.addDiscoveredRecipe(targetRecId);
+          void api.discoverPlayerRecipe(targetRecId).catch(() => {});
+        }
+      }
 
-        return {
-          ...m,
-          hp: Math.max(1, Math.min(computed.maxHp, m.hp + (resolution.hpDelta ?? 0))),
-          maxHp: computed.maxHp,
-          mana: Math.max(
-            0,
-            Math.min(computed.maxMana, m.mana + (resolution.manaDelta ?? 0))
-          ),
-          maxMana: computed.maxMana,
-          atk: computed.atk,
-          mag: computed.mag,
-          def: computed.def,
-          res: computed.res,
-          spd: computed.spd,
-          crit: computed.crit,
-          bonusMaxHp,
-          bonusMaxMana,
-          bonusAtk,
-          bonusMag,
-          bonusDef,
-          bonusRes,
-          bonusSpd,
-        };
-      });
+      // NO permanent stat buffs from events — only HP/Mana recovery/costs!
+      const prevParty = ensurePartyInRun(run, run.username);
+      const nextParty: PartyMemberState[] = prevParty.map((m) => ({
+        ...m,
+        hp: Math.max(1, Math.min(m.maxHp, m.hp + (resolution.hpDelta ?? 0))),
+        mana: Math.max(
+          0,
+          Math.min(m.maxMana, m.mana + (resolution.manaDelta ?? 0))
+        ),
+      }));
 
       const leader = nextParty[0];
       const nextGold = Math.max(0, run.gold + (resolution.goldDelta ?? 0));
@@ -9729,6 +9924,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             party: nextParty,
           },
           inventoryJson: nextInventory,
+          materialsJson: nextMaterials,
+          equipmentBagJson: nextEquipmentBag,
           storyFlagsJson: mergedFlags,
           visitedEventsJson: Array.from(visitedSet),
           nextCombatModifiersJson: nextModifiers,
@@ -9960,33 +10157,102 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         let nextEquipmentBag: EquipmentInstance[] = [
           ...(workRun.equipmentBagJson ?? []),
         ];
-        let grantedRelicName: string | null = null;
+        let nextMaterials: MaterialStack[] = [...(workRun.materialsJson ?? [])];
         let grantedRecipeName: string | null = null;
         let grantedExclusiveItemName: string | null = null;
+        let grantedEquipmentName: string | null = null;
+        let transmutedEquipmentName: string | null = null;
+
+        const addConsumable = (item: InventoryItem, qty: number) => {
+          const idx = nextInv.findIndex((i) => i.id === item.id);
+          if (idx >= 0) {
+            nextInv[idx] = {
+              ...nextInv[idx],
+              quantity: nextInv[idx].quantity + qty,
+            };
+          } else {
+            nextInv.push({ ...item, quantity: qty });
+          }
+        };
 
         if (eff.grantItemId) {
           const item = resolveEventItemById(eff.grantItemId);
+          if (item) addConsumable(item, item.quantity);
+        }
+
+        if (eff.grantConsumable) {
+          const item = resolveEventItemById(eff.grantConsumable.itemId);
           if (item) {
-            const idx = nextInv.findIndex((i) => i.id === item.id);
-            if (idx >= 0) {
-              nextInv[idx] = {
-                ...nextInv[idx],
-                quantity: nextInv[idx].quantity + item.quantity,
-              };
-            } else {
-              nextInv.push({ ...item });
-            }
+            addConsumable(item, Math.max(1, eff.grantConsumable.quantity));
           }
         }
 
-        if (eff.grantRandomRelic) {
-          const picked = pickRandomRelic(
-            nextRelics.map((r) => r.id),
-            false
+        if (eff.costMaterial && eff.costMaterial.quantity > 0) {
+          const cm = eff.costMaterial;
+          nextMaterials = nextMaterials
+            .map((s) =>
+              s.materialId === cm.materialId
+                ? { ...s, quantity: Math.max(0, s.quantity - cm.quantity) }
+                : s
+            )
+            .filter((s) => s.quantity > 0);
+        }
+
+        const matsToGrant: MaterialStack[] = [];
+        if (eff.grantMaterial && eff.grantMaterial.quantity > 0) {
+          matsToGrant.push(eff.grantMaterial);
+        }
+        if (eff.grantMaterials && eff.grantMaterials.length > 0) {
+          for (const mStack of eff.grantMaterials) {
+            if (mStack.quantity > 0) matsToGrant.push(mStack);
+          }
+        }
+        if (matsToGrant.length > 0) {
+          nextMaterials = mergeMaterialStacks(nextMaterials, matsToGrant);
+        }
+
+        if (eff.grantEquipmentItemId) {
+          const eqDef = getEquipmentDef(eff.grantEquipmentItemId);
+          if (eqDef) {
+            nextEquipmentBag = [
+              ...nextEquipmentBag,
+              { instanceId: uid('eq'), itemId: eqDef.id },
+            ];
+            grantedEquipmentName = eqDef.name;
+            set((s) => ({ unseenLootCount: s.unseenLootCount + 1 }));
+          }
+        }
+
+        if (eff.grantRandomEquipment) {
+          const rolledEq = pickRandomCraftableEquipment(
+            eff.grantRandomEquipment.tier,
+            { slot: eff.grantRandomEquipment.slot }
           );
-          if (picked) {
-            nextRelics = [...nextRelics, picked];
-            grantedRelicName = picked.name;
+          if (rolledEq) {
+            nextEquipmentBag = [
+              ...nextEquipmentBag,
+              { instanceId: uid('eq'), itemId: rolledEq.id },
+            ];
+            grantedEquipmentName = rolledEq.name;
+            set((s) => ({ unseenLootCount: s.unseenLootCount + 1 }));
+          }
+        }
+
+        if (eff.transmuteBagEquipment && nextEquipmentBag.length > 0) {
+          const removed = nextEquipmentBag[0];
+          const remainingBag = nextEquipmentBag.slice(1);
+          const removedDef = getEquipmentDef(removed.itemId);
+          const transmuted = pickRandomCraftableEquipment(
+            eff.transmuteBagEquipment.targetTier,
+            { excludeSlot: removedDef?.slot }
+          );
+          if (transmuted) {
+            nextEquipmentBag = [
+              ...remainingBag,
+              { instanceId: uid('eq'), itemId: transmuted.id },
+            ];
+            transmutedEquipmentName = transmuted.name;
+            set((s) => ({ unseenLootCount: s.unseenLootCount + 1 }));
           }
         }
 
@@ -10043,9 +10309,6 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           if (eff.manaPercentDelta) {
             const delta = Math.round(h.maxMana * eff.manaPercentDelta);
             h.mana = Math.max(0, Math.min(h.maxMana, h.mana + delta));
-          }
-          if (eff.grantStatPoint && eff.grantStatPoint > 0) {
-            h.unspentStatPoints += eff.grantStatPoint;
           }
           if (eff.xpDelta && eff.xpDelta > 0) {
             let xp = h.xp + eff.xpDelta;
@@ -10145,6 +10408,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           maxMana: leader?.maxMana ?? workRun.maxMana,
           inventoryJson: nextInv,
           relicsJson: nextRelics,
+          materialsJson: nextMaterials,
           equipmentBagJson: nextEquipmentBag,
           storyFlagsJson: nextFlags,
           nextCombatModifiersJson: nextMods,
@@ -10154,9 +10418,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           },
         };
 
-        const tags = summarizeEventEffect(eff, grantedRelicName, {
+        const tags = summarizeEventEffect(eff, {
           recipeName: grantedRecipeName,
           exclusiveItemName: grantedExclusiveItemName,
+          equipmentName: grantedEquipmentName,
+          transmutedName: transmutedEquipmentName,
         });
         return { nextRun, nextAllies, tags };
       };
@@ -10212,7 +10478,30 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         finalEffect = rolled.effects;
       }
 
-      const finRes = applySoloEffect(finalEffect, workRun, workAllies);
+      const pendingSpecial = finalEffect?.triggerSpecialCombat ?? null;
+      const deferredSoloRewards: PendingCombatRewards | null = pendingSpecial
+        ? {
+            bonusGold: pendingSpecial.bonusGold,
+            bonusXp: pendingSpecial.bonusXp,
+            grantRandomEquipmentOnVictory:
+              pendingSpecial.grantRandomEquipmentOnVictory,
+            grantExclusiveItemId: finalEffect?.grantExclusiveItemId ?? null,
+          }
+        : null;
+      const preCombatSoloEffect: EventEffect | undefined =
+        pendingSpecial && finalEffect
+          ? {
+              ...finalEffect,
+              grantExclusiveItemId: undefined,
+              goldDelta:
+                (finalEffect.goldDelta ?? 0) > 0
+                  ? undefined
+                  : finalEffect.goldDelta,
+              xpDelta: undefined,
+            }
+          : finalEffect;
+
+      const finRes = applySoloEffect(preCombatSoloEffect, workRun, workAllies);
       workRun = {
         ...finRes.nextRun,
         visitedEventsJson: Array.from(
@@ -10228,6 +10517,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         ...activeEventState.accumulatedEffectsSummary,
         ...stepTags,
         ...finRes.tags,
+        ...(pendingSpecial ? [`⚔ Combate Especial: ${pendingSpecial.title}`] : []),
+        ...(deferredSoloRewards?.grantExclusiveItemId
+          ? ['🎁 Item Exclusivo ao vencer o combate']
+          : []),
       ];
 
       const pathTrail = nextHistory.map((h) => h.choiceId).join(' -> ');
@@ -10248,13 +10541,14 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       set({
         run: workRun,
         allies: workAllies,
+        pendingCombatRewards: deferredSoloRewards,
         activeEventState: {
           ...activeEventState,
           dialogueHistory: nextHistory,
           accumulatedEffectsSummary: allSummary,
           isFinished: true,
           finalOutcomeText,
-          pendingSpecialCombat: finalEffect?.triggerSpecialCombat ?? null,
+          pendingSpecialCombat: pendingSpecial,
           lastResolvedChoiceId: chosen.id,
         },
         lastEventResolution: {

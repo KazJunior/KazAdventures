@@ -4,6 +4,7 @@ import {
   type CraftingRecipeDefinition,
   type EquipmentItemDefinition,
   type EquipmentPassiveId,
+  type EquipmentSlot,
   type EquipmentStats,
   type HeroEquipmentSlots,
   type MaterialDefinition,
@@ -989,4 +990,33 @@ export function rollMonsterKillingBlowLoot(
     droppedRecipeScroll,
     exclusiveItemId,
   };
+}
+
+/**
+ * Picks a random craftable equipment from the 6-slot catalog by tier and optional slot filter
+ * (or excluding a slot, used by transmuteBagEquipment).
+ */
+export function pickRandomCraftableEquipment(
+  tier: 1 | 2,
+  opts?: {
+    slot?: EquipmentSlot;
+    excludeSlot?: EquipmentSlot;
+    rng?: () => number;
+  }
+): EquipmentItemDefinition | null {
+  const rng = opts?.rng ?? Math.random;
+  let pool = EQUIPMENT_CATALOG.filter((e) => e.isCraftable && e.tier === tier);
+  if (opts?.slot) {
+    const bySlot = pool.filter((e) => e.slot === opts.slot);
+    if (bySlot.length > 0) pool = bySlot;
+  }
+  if (opts?.excludeSlot) {
+    const otherSlots = pool.filter((e) => e.slot !== opts.excludeSlot);
+    if (otherSlots.length > 0) pool = otherSlots;
+  }
+  if (pool.length === 0) {
+    pool = EQUIPMENT_CATALOG.filter((e) => e.isCraftable);
+  }
+  if (pool.length === 0) return null;
+  return pool[Math.floor(rng() * pool.length)];
 }

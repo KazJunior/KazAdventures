@@ -1,4 +1,9 @@
-import type { InventoryItem, RunDTO, StoryFlags } from '../types/index.js';
+import type {
+  EquipmentSlot,
+  InventoryItem,
+  RunDTO,
+  StoryFlags,
+} from '../types/index.js';
 
 export type NextCombatModifier =
   | 'emboscada'
@@ -31,23 +36,16 @@ export interface EventCondition {
   priority?: 'high' | 'normal';
 }
 
-export interface EventPermanentBuffs {
-  attack?: number;
-  defense?: number;
-  magic?: number;
-  speed?: number;
-  maxHp?: number;
-  maxMana?: number;
-}
-
 export interface EventResolution {
   outcomeText: string;
   summaryTags: string[];
   hpDelta?: number;
   manaDelta?: number;
   goldDelta?: number;
-  permanentBuffs?: EventPermanentBuffs;
   addItems?: InventoryItem[];
+  grantMaterials?: Array<{ materialId: string; quantity: number }>;
+  grantRandomEquipment?: { tier: 1 | 2; slot?: EquipmentSlot };
+  grantRecipeId?: string | 'random_unknown';
   nextCombatModifier?: NextCombatModifier;
   startNextCombatWithCurse?: 'hex' | 'veneno';
   storyFlagsPatch?: StoryFlags;
@@ -163,10 +161,10 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
         requiresGold: 15,
         resolve: () => ({
           outcomeText:
-            'As moedas afundam emitindo um acorde cristalino. Um véu prateado envolve sua equipe, fortalecendo sua magia e protegendo vocês no próximo combate.',
-          summaryTags: ['-15 Ouro', '+3 Magia', 'Próx. Combate: Guarda da Clareira'],
+            'As moedas afundam emitindo um acorde cristalino. Um véu prateado envolve sua equipe com Escudo no próximo combate e revela Essências Arcanas na margem.',
+          summaryTags: ['-15 Ouro', '+2 Essência Arcana', 'Próx. Combate: Guarda da Clareira'],
           goldDelta: -15,
-          permanentBuffs: { magic: 3 },
+          grantMaterials: [{ materialId: 'essencia_arcana', quantity: 2 }],
           nextCombatModifier: 'bencao_escudo',
           storyFlagsPatch: { oferenda_lunar: true },
         }),
@@ -174,15 +172,15 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'canalizar_runa_lua',
         label: 'Usar Magia para absorver o selo',
-        riskTag: 'Usar 3 Mana • +2 Velocidade e Inimigos Enfraquecidos',
+        riskTag: 'Usar 3 Mana • +2 Pó Feérico e Inimigos Enfraquecidos',
         riskTone: 'magic',
         requiresMana: 3,
         resolve: () => ({
           outcomeText:
-            'Você entoa um cântico arcano e absorve o selo lunar. Os monstros à frente ficam desorientados pela claridade súbita.',
-          summaryTags: ['-3 Mana', '+2 Velocidade', 'Próx. Combate: Inimigos Enfraquecidos'],
+            'Você entoa um cântico arcano e recolhe Pó Feérico luminoso. Os monstros à frente ficam desorientados pela claridade súbita.',
+          summaryTags: ['-3 Mana', '+2 Pó Feérico', 'Próx. Combate: Inimigos Enfraquecidos'],
           manaDelta: -3,
-          permanentBuffs: { speed: 2 },
+          grantMaterials: [{ materialId: 'po_feerico', quantity: 2 }],
           nextCombatModifier: 'inimigos_enfraquecidos',
         }),
       },
@@ -211,10 +209,10 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
         requiresGold: 20,
         resolve: () => ({
           outcomeText:
-            'O mercador inclina a cabeça em respeito e entrega um frasco raro junto de uma pedra de amolar encantada. "Nos veremos novamente antes da Cidadela."',
-          summaryTags: ['-20 Ouro', '+2 ATQ', '+1 Poção de Vida', 'Flag: mercador_aliado'],
+            'O mercador inclina a cabeça em respeito e entrega uma Poção de Vida e um Equipamento Tier 1 bem forjado. "Nos veremos novamente antes da Cidadela."',
+          summaryTags: ['-20 Ouro', '+1 Equipamento Tier 1', '+1 Poção de Vida', 'Flag: mercador_aliado'],
           goldDelta: -20,
-          permanentBuffs: { attack: 2 },
+          grantRandomEquipment: { tier: 1 },
           addItems: [{ ...ITEM_HEALTH_POTION }],
           storyFlagsPatch: { mercador_aliado: true },
         }),
@@ -298,13 +296,14 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'absorver_essencia_fada',
         label: 'Drenar a essência azul da fada',
-        riskTag: 'Sombrio • +4 Magia permanente, mas Emboscada à frente',
+        riskTag: 'Sombrio • +3 Essência Arcana e +1 Receita, mas Emboscada à frente',
         riskTone: 'danger',
         resolve: () => ({
           outcomeText:
-            'Você absorve o núcleo luminoso para fortalecer sua magia (+4 MAG). A floresta inteira ruge em desaprovação e criaturas furiosas correm para emboscar seu grupo!',
-          summaryTags: ['+4 Magia', 'Próx. Combate: Emboscada', 'Flag: fada_absorvida'],
-          permanentBuffs: { magic: 4 },
+            'Você extrai o núcleo luminoso em 3 Essências Arcanas e uma Receita antiga. A floresta inteira ruge em desaprovação e criaturas furiosas correm para emboscar seu grupo!',
+          summaryTags: ['+3 Essência Arcana', '📜 Nova Receita', 'Próx. Combate: Emboscada', 'Flag: fada_absorvida'],
+          grantMaterials: [{ materialId: 'essencia_arcana', quantity: 3 }],
+          grantRecipeId: 'random_unknown',
           nextCombatModifier: 'emboscada',
           storyFlagsPatch: { fada_absorvida: true },
         }),
@@ -335,19 +334,19 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
           if (lucky) {
             return {
               outcomeText:
-                'O sabor terroso explode em calor revitalizante! Sua resistência física cresce permanentemente (+15 HP Máx e +25 HP).',
-              summaryTags: ['+15 HP Máx', '+25 HP'],
-              hpDelta: 25,
-              permanentBuffs: { maxHp: 15 },
+                'O sabor terroso explode em calor revitalizante! Seu vigor é restaurado (+30 HP) e você colhe 1 Poção de Vida natural.',
+              summaryTags: ['+30 HP', '+1 Poção de Vida'],
+              hpDelta: 30,
+              addItems: [{ ...ITEM_HEALTH_POTION }],
               storyFlagsPatch: { cogumelo_tolerancia: true },
             };
           }
           return {
             outcomeText:
-              'Os esporos queimam sua garganta (-8 HP e Veneno no próximo combate), mas o choque metabólico fortalece seu vigor (+10 HP Máx)!',
-            summaryTags: ['-8 HP', '+10 HP Máx', 'Maldição: Veneno próx. combate'],
+              'Os esporos queimam sua garganta (-8 HP e Veneno no próximo combate), mas você consegue extrair 2 Essências Arcanas do fungo!',
+            summaryTags: ['-8 HP', '+2 Essência Arcana', 'Maldição: Veneno próx. combate'],
             hpDelta: -8,
-            permanentBuffs: { maxHp: 10 },
+            grantMaterials: [{ materialId: 'essencia_arcana', quantity: 2 }],
             startNextCombatWithCurse: 'veneno',
           };
         },
@@ -399,26 +398,26 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
         riskTone: 'danger',
         resolve: () => ({
           outcomeText:
-            'O mímico abocanha seu braço (-14 HP), mas você enfia a arma na dobradiça e saqueia 55 de ouro junto de uma gema afiada (+2 ATQ)!',
-          summaryTags: ['-14 HP', '+55 Ouro', '+2 ATQ'],
+            'O mímico abocanha seu braço (-14 HP), mas você enfia a arma na dobradiça e saqueia 55 de ouro junto de um Equipamento Tier 1!',
+          summaryTags: ['-14 HP', '+55 Ouro', '+1 Equipamento Tier 1'],
           hpDelta: -14,
           goldDelta: 55,
-          permanentBuffs: { attack: 2 },
+          grantRandomEquipment: { tier: 1 },
           storyFlagsPatch: { bau_domado: true },
         }),
       },
       {
         id: 'alimentar_bau_ouro',
         label: 'Jogar moedas como distração',
-        riskTag: 'Pagar 10 de Ouro • +1 Bomba de Fumaça e +3 Defesa',
+        riskTag: 'Pagar 10 de Ouro • +1 Bomba de Fumaça e +2 Minério de Ferro',
         riskTone: 'cost',
         requiresGold: 10,
         resolve: () => ({
           outcomeText:
-            'Enquanto o baú mastiga as moedas satisfeito, você recolhe um amuleto blindado (+3 DEF) e uma Bomba de Fumaça ao lado dele.',
-          summaryTags: ['-10 Ouro', '+3 Defesa', '+1 Bomba de Fumaça'],
+            'Enquanto o baú mastiga as moedas satisfeito, você recolhe 2 Minérios de Ferro e uma Bomba de Fumaça ao lado dele.',
+          summaryTags: ['-10 Ouro', '+2 Minério de Ferro', '+1 Bomba de Fumaça'],
           goldDelta: -10,
-          permanentBuffs: { defense: 3 },
+          grantMaterials: [{ materialId: 'minerio_ferro', quantity: 2 }],
           addItems: [{ ...ITEM_SMOKE_BOMB }],
         }),
       },
@@ -480,13 +479,13 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'seguir_mapa_elite',
         label: 'Seguir o atalho do mapa marcado',
-        riskTag: 'Combate Elite (2x XP e Ouro) + +2 Velocidade',
+        riskTag: 'Combate Elite (2x XP e Ouro) + +2 Presa Afiada',
         riskTone: 'danger',
         resolve: () => ({
           outcomeText:
-            'O mapa leva a um ninho de criaturas de elite guardando espólios raros. Sua agilidade aumenta ao atravessar a mata fechada (+2 VEL).',
-          summaryTags: ['+2 Velocidade', 'Próx. Combate: Elite (2x Recompensa)'],
-          permanentBuffs: { speed: 2 },
+            'O mapa leva a um ninho de criaturas de elite guardando espólios raros. No caminho você recolhe 2 Presas Afiadas para a forja.',
+          summaryTags: ['+2 Presa Afiada', 'Próx. Combate: Elite (2x Recompensa)'],
+          grantMaterials: [{ materialId: 'presa_afiada', quantity: 2 }],
           nextCombatModifier: 'elite_recompensa_dobrada',
         }),
       },
@@ -509,14 +508,14 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'saltar_pilares',
         label: 'Saltar pelos pilares partidos',
-        riskTag: 'Arriscar -10 HP • +3 Velocidade permanente',
+        riskTag: 'Arriscar -10 HP • +1 Bota Tier 1',
         riskTone: 'danger',
         resolve: () => ({
           outcomeText:
-            'Uma pedra despenca sob seu pé e você se arranha ao agarrar a borda (-10 HP), mas seus reflexos ficam ainda mais afiados (+3 VEL)!',
-          summaryTags: ['-10 HP', '+3 Velocidade'],
+            'Uma pedra despenca sob seu pé e você se arranha ao agarrar a borda (-10 HP), mas alcança uma Bota Tier 1 esquecida no pilar!',
+          summaryTags: ['-10 HP', '+1 Bota Tier 1'],
           hpDelta: -10,
-          permanentBuffs: { speed: 3 },
+          grantRandomEquipment: { tier: 1, slot: 'bota' },
         }),
       },
       {
@@ -536,16 +535,16 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'ponte_arcana',
         label: 'Usar Magia para erguer uma ponte de luz',
-        riskTag: 'Usar 2 Mana • +2 Magia e +15 Ouro no outro lado',
+        riskTag: 'Usar 2 Mana • +2 Fragmento Rúnico e +15 Ouro no outro lado',
         riskTone: 'magic',
         requiresMana: 2,
         resolve: () => ({
           outcomeText:
-            'Degraus luminosos se formam sob seus passos. Do outro lado, você alcança um nicho inacessível com 15 de ouro e ressonância arcana (+2 MAG).',
-          summaryTags: ['-2 Mana', '+2 Magia', '+15 Ouro'],
+            'Degraus luminosos se formam sob seus passos. Do outro lado, você alcança um nicho inacessível com 15 de ouro e 2 Fragmentos Rúnicos.',
+          summaryTags: ['-2 Mana', '+2 Fragmento Rúnico', '+15 Ouro'],
           manaDelta: -2,
           goldDelta: 15,
-          permanentBuffs: { magic: 2 },
+          grantMaterials: [{ materialId: 'fragmento_runico', quantity: 2 }],
         }),
       },
     ],
@@ -568,30 +567,30 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'profanar_altar',
         label: 'Profanar o Altar pelo poder proibido',
-        riskTag: 'Arriscar -12 HP • +5 ATQ e +4 MAG, mas Estágio 6 mais difícil!',
+        riskTag: 'Arriscar -12 HP • +1 Arma Tier 2, mas Estágio 6 mais difícil!',
         riskTone: 'danger',
         resolve: () => ({
           outcomeText:
-            'Você estilhaça o selo de proteção. Chamas carmesim envolvem suas armas (+5 ATQ, +4 MAG), enquanto um eco sombrio desperta a fúria das criaturas no Estágio 6!',
-          summaryTags: ['-12 HP', '+5 ATQ', '+4 MAG', 'Flag: altar_profanado'],
+            'Você estilhaça o selo de proteção e arranca uma Arma Tier 2 do altar, enquanto um eco sombrio desperta a fúria das criaturas no Estágio 6!',
+          summaryTags: ['-12 HP', '+1 Arma Tier 2', 'Flag: altar_profanado'],
           hpDelta: -12,
-          permanentBuffs: { attack: 5, magic: 4 },
+          grantRandomEquipment: { tier: 2, slot: 'arma' },
           storyFlagsPatch: { altar_profanado: true },
         }),
       },
       {
         id: 'purificar_altar',
         label: 'Usar Magia para purificar o monólito',
-        riskTag: 'Usar 3 Mana • +3 Defesa e +20 HP (benção no Estágio 6)',
+        riskTag: 'Usar 3 Mana • +20 HP, +1 Peitoral Tier 1 e benção no Estágio 6',
         riskTone: 'magic',
         requiresMana: 3,
         resolve: () => ({
           outcomeText:
-            'As veias rubras se transformam em luz dourada. A floresta agradece com vigor (+20 HP, +3 DEF) e enfraquecerá as sombras do Estágio 6.',
-          summaryTags: ['-3 Mana', '+20 HP', '+3 Defesa', 'Flag: altar_purificado'],
+            'As veias rubras se transformam em luz dourada. A floresta agradece com vigor (+20 HP), um Peitoral Tier 1 e enfraquecerá as sombras do Estágio 6.',
+          summaryTags: ['-3 Mana', '+20 HP', '+1 Peitoral Tier 1', 'Flag: altar_purificado'],
           manaDelta: -3,
           hpDelta: 20,
-          permanentBuffs: { defense: 3 },
+          grantRandomEquipment: { tier: 1, slot: 'peitoral' },
           storyFlagsPatch: { altar_purificado: true },
         }),
       },
@@ -626,14 +625,14 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'expandir_mana',
         label: 'Meditar sob a cascata',
-        riskTag: 'Buff Permanente • +2 Mana Máxima e restaura Mana total',
+        riskTag: 'Restaura Mana total + 2 Essência Arcana',
         riskTone: 'reward',
         resolve: (run) => ({
           outcomeText:
-            'Sua conexão arcana se expande permanentemente (+2 Mana Máxima) e sua reserva é restaurada.',
-          summaryTags: ['+2 Mana Máx', 'Mana Restaurada'],
-          manaDelta: run.maxMana + 2,
-          permanentBuffs: { maxMana: 2 },
+            'Sua reserva arcana é totalmente restaurada e você coleta 2 Essências Arcanas condensadas na cascata.',
+          summaryTags: ['Mana Restaurada', '+2 Essência Arcana'],
+          manaDelta: run.maxMana,
+          grantMaterials: [{ materialId: 'essencia_arcana', quantity: 2 }],
         }),
       },
       {
@@ -679,13 +678,13 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'aceitar_cacada_elite',
         label: 'Aceitar o desafio da Caçada Elite',
-        riskTag: 'Combate Elite (2x XP e Ouro) + +3 Ataque',
+        riskTag: 'Combate Elite (2x XP e Ouro) + +1 Arma Tier 1',
         riskTone: 'danger',
         resolve: () => ({
           outcomeText:
-            'O espírito sorri e abençoa sua pontaria (+3 ATQ). Criaturas de elite surgem na trilha, guardando tesouros em dobro!',
-          summaryTags: ['+3 ATQ', 'Próx. Combate: Elite (2x Recompensa)'],
-          permanentBuffs: { attack: 3 },
+            'O espírito sorri e oferece uma Arma Tier 1 para a caçada. Criaturas de elite surgem na trilha, guardando tesouros em dobro!',
+          summaryTags: ['+1 Arma Tier 1', 'Próx. Combate: Elite (2x Recompensa)'],
+          grantRandomEquipment: { tier: 1, slot: 'arma' },
           nextCombatModifier: 'elite_recompensa_dobrada',
         }),
       },
@@ -723,28 +722,29 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'ler_pergaminho_corvo',
         label: 'Decifrar o pergaminho arcano',
-        riskTag: 'Usar 2 Mana • +3 Magia e +20 Ouro',
+        riskTag: 'Usar 2 Mana • +1 Receita de Forja e +20 Ouro',
         riskTone: 'magic',
         requiresMana: 2,
         resolve: () => ({
           outcomeText:
-            'Os glifos revelam uma fórmula antiga (+3 MAG) e a localização de 20 moedas escondidas sob as raízes.',
-          summaryTags: ['-2 Mana', '+3 Magia', '+20 Ouro'],
+            'Os glifos revelam uma Receita de Forja antiga e a localização de 20 moedas escondidas sob as raízes.',
+          summaryTags: ['-2 Mana', '📜 Nova Receita', '+20 Ouro'],
           manaDelta: -2,
           goldDelta: 20,
-          permanentBuffs: { magic: 3 },
+          grantRecipeId: 'random_unknown',
         }),
       },
       {
         id: 'espantar_corvo',
         label: 'Espantar a ave e seguir alerta',
-        riskTag: 'Seguro • +1 Velocidade permanente',
+        riskTag: 'Seguro • +1 Couro Rústico e +10 Ouro',
         riskTone: 'neutral',
         resolve: () => ({
           outcomeText:
-            'Você não confia em presságios sombrios e acelera o passo pela clareira (+1 VEL).',
-          summaryTags: ['+1 Velocidade'],
-          permanentBuffs: { speed: 1 },
+            'Você não confia em presságios sombrios e recolhe 10 moedas e Couro Rústico pelo caminho.',
+          summaryTags: ['+10 Ouro', '+1 Couro Rústico'],
+          goldDelta: 10,
+          grantMaterials: [{ materialId: 'couro_rustico', quantity: 1 }],
         }),
       },
     ],
@@ -766,40 +766,41 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'temperar_arma',
         label: 'Temperar sua arma nas brasas',
-        riskTag: 'Buff Permanente • +4 Ataque',
+        riskTag: 'Forja • +1 Arma Tier 2',
         riskTone: 'reward',
         resolve: () => ({
           outcomeText:
-            'O aço canta sob o martelo e ganha um fio dourado incandescente (+4 ATQ).',
-          summaryTags: ['+4 Ataque'],
-          permanentBuffs: { attack: 4 },
+            'O aço canta sob o martelo e ganha forma em uma Arma Tier 2 impecável!',
+          summaryTags: ['+1 Arma Tier 2'],
+          grantRandomEquipment: { tier: 2, slot: 'arma' },
         }),
       },
       {
         id: 'reforcar_armadura',
         label: 'Forjar placas na armadura',
-        riskTag: 'Buff Permanente • +3 Defesa e +15 HP',
+        riskTag: 'Forja • +1 Peitoral Tier 1 e +15 HP',
         riskTone: 'reward',
         resolve: () => ({
           outcomeText:
-            'Placas rúnicas reforçam seu equipamento e restauram parte do seu vigor (+3 DEF, +15 HP).',
-          summaryTags: ['+3 Defesa', '+15 HP'],
+            'Placas rúnicas formam um Peitoral Tier 1 e o calor restaura parte do seu vigor (+15 HP).',
+          summaryTags: ['+1 Peitoral Tier 1', '+15 HP'],
           hpDelta: 15,
-          permanentBuffs: { defense: 3 },
+          grantRandomEquipment: { tier: 1, slot: 'peitoral' },
         }),
       },
       {
         id: 'forjar_amuleto_risco',
         label: 'Pegar a brasa viva com as mãos',
-        riskTag: 'Arriscar -10 HP • +3 ATQ, +3 MAG e +20 Ouro',
+        riskTag: 'Arriscar -10 HP • +2 Fragmento Rúnico, +1 Receita e +20 Ouro',
         riskTone: 'danger',
         resolve: () => ({
           outcomeText:
-            'O calor queima sua palma (-10 HP), mas a brasa solidifica em um cristal de poder puro (+3 ATQ, +3 MAG, +20 Ouro)!',
-          summaryTags: ['-10 HP', '+3 ATQ', '+3 MAG', '+20 Ouro'],
+            'O calor queima sua palma (-10 HP), mas a brasa revela 2 Fragmentos Rúnicos, 1 Receita de Forja e 20 moedas!',
+          summaryTags: ['-10 HP', '+2 Fragmento Rúnico', '📜 Nova Receita', '+20 Ouro'],
           hpDelta: -10,
           goldDelta: 20,
-          permanentBuffs: { attack: 3, magic: 3 },
+          grantMaterials: [{ materialId: 'fragmento_runico', quantity: 2 }],
+          grantRecipeId: 'random_unknown',
         }),
       },
     ],
@@ -833,13 +834,13 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
             'Um coro luminoso envolve sua equipe! Seu HP e Mana são totalmente restaurados, seus golpes ganham brilho feérico (+4 ATQ, +4 MAG) e um Escudo ancestral protegerá vocês contra o Chefe Final!',
           summaryTags: [
             'HP & Mana 100%',
-            '+4 ATQ & +4 MAG',
+            '+1 Equipamento Tier 2',
             'Próx. Combate: Guarda da Clareira',
             'Flag: bencao_chefe_final',
           ],
           hpDelta: run.maxHp,
           manaDelta: run.maxMana,
-          permanentBuffs: { attack: 4, magic: 4 },
+          grantRandomEquipment: { tier: 2 },
           nextCombatModifier: 'bencao_escudo',
           storyFlagsPatch: { bencao_chefe_final: true },
         }),
@@ -884,13 +885,13 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
       {
         id: 'abracar_furia_elite',
         label: 'Abraçar a fúria do Altar',
-        riskTag: 'Estágio 6 Elite (2x Recompensa) • +3 ATQ extra',
+        riskTag: 'Estágio 6 Elite (2x Recompensa) • +1 Equipamento Tier 2',
         riskTone: 'danger',
         resolve: () => ({
           outcomeText:
-            'Você aceita o desafio sangrento! Seu poder cresce ainda mais (+3 ATQ), mas o Estágio 6 será um brutal Combate Elite com recompensas dobradas.',
-          summaryTags: ['+3 ATQ', 'Próx. Combate: Elite (2x Recompensa)'],
-          permanentBuffs: { attack: 3 },
+            'Você aceita o desafio sangrento e conquista um Equipamento Tier 2 forjado em fúria, mas o próximo combate será um brutal Combate Elite com recompensas dobradas.',
+          summaryTags: ['+1 Equipamento Tier 2', 'Próx. Combate: Elite (2x Recompensa)'],
+          grantRandomEquipment: { tier: 2 },
           nextCombatModifier: 'elite_recompensa_dobrada',
           storyFlagsPatch: { furia_estagio_6_ativa: true },
         }),
@@ -938,10 +939,10 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
         requiresGold: 20,
         resolve: () => ({
           outcomeText:
-            'O mercador entrega uma relíquia rara por uma fração do preço real (+4 ATQ, +3 DEF e +1 Poção de Vida)!',
-          summaryTags: ['-20 Ouro', '+4 ATQ', '+3 DEF', '+1 Poção de Vida'],
+            'O mercador entrega um Equipamento Tier 2 raro por uma fração do preço real e ainda inclui 1 Poção de Vida!',
+          summaryTags: ['-20 Ouro', '+1 Equipamento Tier 2', '+1 Poção de Vida'],
           goldDelta: -20,
-          permanentBuffs: { attack: 4, defense: 3 },
+          grantRandomEquipment: { tier: 2 },
           addItems: [{ ...ITEM_HEALTH_POTION }],
           storyFlagsPatch: { reliquia_mercador: true },
         }),

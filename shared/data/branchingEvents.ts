@@ -1,6 +1,21 @@
 import type { BranchingEvent } from '../types/events.js';
+import { UNIVERSAL_EVENTS } from './events/universalEvents.js';
+import { FOREST_EVENTS } from './events/forestEvents.js';
+import { CAVE_EVENTS } from './events/caveEvents.js';
+import { DESERT_EVENTS } from './events/desertEvents.js';
+import { ABYSS_EVENTS } from './events/abyssEvents.js';
+import { VOLCANO_EVENTS } from './events/volcanoEvents.js';
 
-export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
+export {
+  UNIVERSAL_EVENTS,
+  FOREST_EVENTS,
+  CAVE_EVENTS,
+  DESERT_EVENTS,
+  ABYSS_EVENTS,
+  VOLCANO_EVENTS,
+};
+
+export const CORE_BRANCHING_EVENTS: BranchingEvent[] = [
   // =========================================================================
   // 1. O VELHO DA PONTE (3 camadas ricas, charada, segredos, ermitão, combate)
   // =========================================================================
@@ -120,9 +135,9 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
             tone: 'class',
             condition: { requiredClasses: ['mago', 'bardo'] },
             outcomeText:
-              'O velho aplaude com admiração genuína! "Rara é a mente que não apenas acerta, mas compreende a alma da resposta." Ele retira do manto uma relíquia antiga e uma bolsa de moedas douradas.',
+              'O velho aplaude com admiração genuína! "Rara é a mente que não apenas acerta, mas compreende a alma da resposta." Ele retira do manto um equipamento forjado de alta qualidade e uma bolsa de moedas douradas.',
             finalEffects: {
-              grantRandomRelic: true,
+              grantRandomEquipment: { tier: 2 },
               goldDelta: 30,
               xpDelta: 45,
               setStoryFlag: { key: 'velho_charada_mestre', value: true },
@@ -134,9 +149,9 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
             sublabel: 'Responder o enigma',
             tone: 'neutral',
             outcomeText:
-              '"Correto!" O ancião gargalha satisfeito e estende a mão enrugada. Uma relíquia envolta em pano de linho surge diante de vocês, acompanhada de valiosa sabedoria (+45 XP).',
+              '"Correto!" O ancião gargalha satisfeito e estende a mão enrugada. Um equipamento bem conservado envolto em pano de linho surge diante de vocês, acompanhado de valiosa sabedoria (+45 XP).',
             finalEffects: {
-              grantRandomRelic: true,
+              grantRandomEquipment: { tier: 1 },
               xpDelta: 45,
               setStoryFlag: { key: 'velho_charada_acertou', value: true },
             },
@@ -247,9 +262,15 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
             sublabel: 'Raro • +1 Ponto de Status permanente para cada herói',
             tone: 'reward',
             outcomeText:
-              'O ermitão toca a testa de cada aventureiro, despertando clareza tática imediata. Todos os heróis ganham +1 Ponto de Status para distribuir!',
+              'O ermitão entrega um pergaminho antigo e frascos de energia arcana: vocês aprendem uma nova Receita de Forja e ganham +15% ATK/MAG no próximo combate!',
             finalEffects: {
-              grantStatPoint: 1,
+              grantRecipeId: 'random_unknown',
+              grantConsumable: { itemId: 'mana_potion', quantity: 1 },
+              nextCombatModifier: {
+                id: 'clareza_ermitao',
+                label: 'Clareza Tática (+15% ATK/MAG)',
+                playerAtkMult: 1.15,
+              },
               setStoryFlag: { key: 'ermitao_abencoado', value: 'mente' },
             },
           },
@@ -302,7 +323,7 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
                 difficulty: 'elite',
                 bonusGold: 75,
                 bonusXp: 70,
-                grantRelicOnVictory: true,
+                grantRandomEquipmentOnVictory: { tier: 2 },
               },
             },
           },
@@ -481,10 +502,11 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
             sublabel: 'Sacrifício (-15% HP) • Garante 1 Relíquia Aleatória + 30 XP',
             tone: 'reward',
             outcomeText:
-              'As runas queimam suas mãos ao ceder (-15% HP), mas atrás da porta repousa um pedestal intocado contendo uma Relíquia de outra era (+30 XP)!',
+              'As runas queimam suas mãos ao ceder (-15% HP), mas atrás da porta repousa um baú intocado contendo um Equipamento Tier 2 e materiais raros (+30 XP)!',
             finalEffects: {
               hpPercentDelta: -0.15,
-              grantRandomRelic: true,
+              grantRandomEquipment: { tier: 2 },
+              grantMaterial: { materialId: 'fragmento_runico', quantity: 2 },
               xpDelta: 30,
               setStoryFlag: { key: 'taverna_porta_runica', value: true },
             },
@@ -568,25 +590,27 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
             sublabel: '-25% HP • +1 Ponto de Status para cada herói e +25 XP',
             tone: 'risk',
             outcomeText:
-              'Um fio prateado se desprende de cada herói e entra no frasco (-25% HP). Em troca, décadas de instinto de combate inundam o grupo (+1 Ponto de Status e +25 XP)!',
+              'Um fio prateado se desprende de cada herói e entra no frasco (-25% HP). Em troca, o colecionador entrega um Equipamento Tier 2 e 1 Receita de Forja (+35 XP)!',
             finalEffects: {
               hpPercentDelta: -0.25,
-              grantStatPoint: 1,
-              xpDelta: 25,
+              grantRandomEquipment: { tier: 2 },
+              grantRecipeId: 'random_unknown',
+              xpDelta: 35,
             },
           },
           {
             id: 'status_pechincha',
             label: 'Contraproposta: -15% HP e 20 Ouro',
-            sublabel: '-15% HP e -20 Ouro • +1 Ponto de Status para cada herói',
+            sublabel: '-15% HP e -20 Ouro • +1 Equipamento Tier 1 e +2 Essências Arcanas',
             tone: 'reward',
             condition: { minGold: 20 },
             outcomeText:
-              '"Ah, negociadores pragmáticos!" O preço em vitalidade é menor (-15% HP, -20 Ouro) e o grupo conquista +1 Ponto de Status permanente!',
+              '"Ah, negociadores pragmáticos!" O preço em vitalidade é menor (-15% HP, -20 Ouro) e o grupo conquista um Equipamento Tier 1 e 2 Essências Arcanas!',
             finalEffects: {
               hpPercentDelta: -0.15,
               goldDelta: -20,
-              grantStatPoint: 1,
+              grantRandomEquipment: { tier: 1 },
+              grantMaterial: { materialId: 'essencia_arcana', quantity: 2 },
             },
           },
           {
@@ -623,24 +647,24 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
             tone: 'reward',
             condition: { minGold: 40 },
             outcomeText:
-              'As moedas tilintam no balcão e a relíquia se vincula instantaneamente à sua jornada!',
+              'As moedas tilintam no balcão e o mercador entrega um Equipamento Tier 2 impecável!',
             finalEffects: {
               goldDelta: -40,
-              grantRandomRelic: true,
+              grantRandomEquipment: { tier: 2 },
             },
           },
           {
             id: 'reliquia_mana_ouro',
             label: 'Contraproposta: 20 Ouro e -50% Mana',
-            sublabel: '-20 Ouro e -50% Mana • +1 Relíquia Aleatória',
+            sublabel: '-20 Ouro e -50% Mana • +1 Equipamento Tier 2',
             tone: 'risk',
             condition: { minGold: 20 },
             outcomeText:
-              'As lamparinas brilham em azul intenso drenando sua energia arcana (-50% Mana, -20 Ouro), mas a Relíquia agora pertence a vocês!',
+              'As lamparinas brilham em azul intenso drenando sua energia arcana (-50% Mana, -20 Ouro), mas o Equipamento Tier 2 agora pertence a vocês!',
             finalEffects: {
               goldDelta: -20,
               manaPercentDelta: -0.5,
-              grantRandomRelic: true,
+              grantRandomEquipment: { tier: 2 },
             },
           },
           {
@@ -670,6 +694,7 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
     accentColor: '#10b981',
     backdropClass: 'from-emerald-950/90 via-slate-950/95 to-teal-950/95',
     isBranching: true,
+    biomes: ['floresta'],
     startNodeId: 'pergunta_1',
     nodes: {
       pergunta_1: {
@@ -749,14 +774,14 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
           {
             id: 'aceitar_tributo',
             label: 'Aceitar o Tributo Sombrio (-20% HP)',
-            sublabel: '-20% HP • +50 Ouro, +1 Relíquia Aleatória e +20% ATK próx. combate',
+            sublabel: '-20% HP • +50 Ouro, +1 Equipamento Tier 2 e +20% ATK próx. combate',
             tone: 'risk',
             outcomeText:
-              'Espinhos negros drenam parte da sua vitalidade (-20% HP), mas das raízes brotam 50 moedas antigas e uma Relíquia impregnada de fúria selvagem (+20% ATK no próximo combate)!',
+              'Espinhos negros drenam parte da sua vitalidade (-20% HP), mas das raízes brotam 50 moedas antigas e um Equipamento Tier 2 impregnado de fúria selvagem (+20% ATK no próximo combate)!',
             finalEffects: {
               hpPercentDelta: -0.2,
               goldDelta: 50,
-              grantRandomRelic: true,
+              grantRandomEquipment: { tier: 2 },
               setStoryFlag: { key: 'arvore_tributo_sombrio', value: true },
               nextCombatModifier: {
                 id: 'tributo_sombrio',
@@ -779,7 +804,7 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
                 difficulty: 'elite',
                 bonusGold: 70,
                 bonusXp: 75,
-                grantRelicOnVictory: true,
+                grantRandomEquipmentOnVictory: { tier: 2 },
               },
             },
           },
@@ -843,9 +868,9 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
             sublabel: '+1 Relíquia Aleatória e +25 XP',
             tone: 'reward',
             outcomeText:
-              '"Que ele proteja vocês como me protegeram hoje!" O amuleto brilha em suas mãos (+1 Relíquia e +25 XP).',
+              '"Que este equipamento proteja vocês como me protegeram hoje!" O mercador entrega um Equipamento Tier 1 e +25 XP.',
             finalEffects: {
-              grantRandomRelic: true,
+              grantRandomEquipment: { tier: 1 },
               xpDelta: 25,
               setStoryFlag: { key: 'caravana_salvou_mercador', value: true },
             },
@@ -1026,9 +1051,9 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
               {
                 weight: 60,
                 outcomeText:
-                  'A chama azul envolve a bigorna em perfeição absoluta! Cada herói ganha +1 Ponto de Status permanente, +30% ATK/MAG no próximo combate e o segredo de 1 Receita de Forja!',
+                  'A chama azul envolve a bigorna em perfeição absoluta! Vocês forjam uma Arma Tier 2, ganham +30% ATK/MAG no próximo combate e o segredo de 1 Receita de Forja!',
                 effects: {
-                  grantStatPoint: 1,
+                  grantRandomEquipment: { tier: 2, slot: 'arma' },
                   grantRecipeId: 'random_unknown',
                   nextCombatModifier: {
                     id: 'forja_obra_prima',
@@ -1082,9 +1107,9 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
               {
                 weight: 60,
                 outcomeText:
-                  'O espírito gargalha triunfante! Do metal incandescente nasce uma Relíquia Rúnica, além de +25% DEF/RES no próximo combate!',
+                  'O espírito gargalha triunfante! Do metal incandescente nasce um Peitoral Tier 2, além de +25% DEF/RES no próximo combate!',
                 effects: {
-                  grantRandomRelic: true,
+                  grantRandomEquipment: { tier: 2, slot: 'peitoral' },
                   nextCombatModifier: {
                     id: 'forja_muralha_runica',
                     label: 'Muralha Rúnica (+25% DEF/RES)',
@@ -1132,9 +1157,9 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
               {
                 weight: 55,
                 outcomeText:
-                  'OURO ALQUÍMICO PERFEITO! Vocês retiram uma Relíquia Aleatória e 55 moedas resplandecentes da forja!',
+                  'OURO ALQUÍMICO PERFEITO! Vocês retiram um Equipamento Tier 2 e 55 moedas resplandecentes da forja!',
                 effects: {
-                  grantRandomRelic: true,
+                  grantRandomEquipment: { tier: 2 },
                   goldDelta: 55,
                 },
               },
@@ -1212,7 +1237,7 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
                 difficulty: 'elite',
                 bonusGold: 60,
                 bonusXp: 95,
-                grantRelicOnVictory: true,
+                grantRandomEquipmentOnVictory: { tier: 2 },
               },
             },
           },
@@ -1231,11 +1256,12 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
             sublabel: '-40% Mana • +1 Ponto de Status para cada herói e +35 XP',
             tone: 'reward',
             outcomeText:
-              'O reflexo encosta a palma no vidro gelado. Sua Mana escoa (-40% Mana), mas memórias de mil combates despertam em cada herói (+1 Ponto de Status e +35 XP)!',
+              'O reflexo encosta a palma no vidro gelado. Sua Mana escoa (-40% Mana), mas vocês recebem um Acessório Tier 2, +2 Essências Arcanas e +40 XP!',
             finalEffects: {
               manaPercentDelta: -0.4,
-              grantStatPoint: 1,
-              xpDelta: 35,
+              grantRandomEquipment: { tier: 2, slot: 'acessorio' },
+              grantMaterial: { materialId: 'essencia_arcana', quantity: 2 },
+              xpDelta: 40,
             },
           },
           {
@@ -1416,7 +1442,7 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
                 difficulty: 'hard',
                 bonusGold: 75,
                 bonusXp: 65,
-                grantRelicOnVictory: true,
+                grantRandomEquipmentOnVictory: { tier: 1 },
               },
             },
           },
@@ -1424,6 +1450,16 @@ export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
       },
     },
   },
+];
+
+export const BRANCHING_EVENTS_CATALOG: BranchingEvent[] = [
+  ...CORE_BRANCHING_EVENTS,
+  ...UNIVERSAL_EVENTS,
+  ...FOREST_EVENTS,
+  ...CAVE_EVENTS,
+  ...DESERT_EVENTS,
+  ...ABYSS_EVENTS,
+  ...VOLCANO_EVENTS,
 ];
 
 export function findBranchingEventById(

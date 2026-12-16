@@ -514,6 +514,18 @@ export interface RoomClassUnlockedPayload {
   unlockedForUsernames: string[];
 }
 
+export interface PendingCombatRewards {
+  bonusGold?: number;
+  bonusXp?: number;
+  grantRandomEquipmentOnVictory?: {
+    tier: 1 | 2;
+    slot?: import('./crafting.js').EquipmentSlot;
+  };
+  grantExclusiveItemId?: string | null;
+  unlockClassId?: UnlockableClassId | null;
+  unlockEventId?: string | null;
+}
+
 export interface RoomSyncState {
   screenPhase:
     | 'lobby'
@@ -540,6 +552,7 @@ export interface RoomSyncState {
   } | null;
   activeEventState?: import('./events.js').ActiveBranchingEventState | null;
   pendingSpecialCombat?: import('./events.js').EventSpecialCombatSpec | null;
+  pendingCombatRewards?: PendingCombatRewards | null;
   activeUnlockEventId?: string | null;
   unlockClassId?: UnlockableClassId | null;
   evolutionEventState?: RoomEvolutionEventState | null;

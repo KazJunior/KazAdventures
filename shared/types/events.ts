@@ -1,6 +1,10 @@
 import type {
+  BiomeId,
+  EquipmentInstance,
+  EquipmentSlot,
   HeroClassId,
   InventoryItem,
+  MaterialStack,
   StoryFlags,
 } from './index.js';
 import type { NarrativeEvent } from '../data/events.js';
@@ -10,6 +14,9 @@ export interface EventCondition {
   minGold?: number;
   requiredFlag?: string;
   requireMissingHp?: boolean;
+  requiredMaterial?: { materialId: string; quantity: number };
+  requiredConsumableId?: string;
+  requireAnyBagEquipment?: boolean;
 }
 
 export interface EventCustomCombatModifier {
@@ -28,7 +35,7 @@ export interface EventSpecialCombatSpec {
   difficulty: 'hard' | 'elite';
   bonusGold: number;
   bonusXp: number;
-  grantRelicOnVictory?: boolean;
+  grantRandomEquipmentOnVictory?: { tier: 1 | 2; slot?: EquipmentSlot };
 }
 
 export interface EventEffect {
@@ -37,13 +44,22 @@ export interface EventEffect {
   hpPercentDelta?: number; // e.g., +0.4 = +40% Max HP, -0.15 = -15% Max HP
   manaPercentDelta?: number; // e.g., +0.4 = +40% Max Mana, -0.2 = -20% Max Mana
   grantItemId?: string;
-  grantRandomRelic?: boolean;
-  grantStatPoint?: number;
-  /** Recipe ID to unlock permanently for player(s), or 'random_unknown' */
-  grantRecipeId?: string;
+  grantConsumable?: { itemId: string; quantity: number };
+  grantMaterial?: { materialId: string; quantity: number };
+  grantMaterials?: Array<{ materialId: string; quantity: number }>;
+  costMaterial?: { materialId: string; quantity: number };
+  /** Specific equipment itemId from the 6-slot catalog */
+  grantEquipmentItemId?: string;
+  /** Roll a random craftable equipment of the given tier & optional slot */
+  grantRandomEquipment?: { tier: 1 | 2; slot?: EquipmentSlot };
   /** Exclusive non-craftable equipment itemId to award to player(s) */
   grantExclusiveItemId?: string;
+  /** Recipe ID to unlock permanently for player(s), or 'random_unknown' */
+  grantRecipeId?: string | 'random_unknown';
+  /** Consumes 1 spare equipment from private bag and produces 1 random Tier 2 equipment of another slot */
+  transmuteBagEquipment?: { targetTier: 2 };
   setStoryFlag?: { key: string; value: boolean | string };
+  /** Temporary modifier applied ONLY to the very next combat (never permanent!) */
   nextCombatModifier?: EventCustomCombatModifier;
   triggerSpecialCombat?: EventSpecialCombatSpec;
 }
@@ -88,6 +104,8 @@ export interface BranchingEvent {
   /** True when converted at runtime from a legacy flat NarrativeEvent */
   isLegacyAdapted?: boolean;
   minAct?: number;
+  /** Biomes where this event can appear. If omitted or empty, the event is Universal. */
+  biomes?: BiomeId[];
   startNodeId: string;
   nodes: Record<string, EventDialogueNode>;
 }
@@ -169,6 +187,9 @@ export interface EventConditionContext {
   }>;
   gold: number; // Solo run gold OR voting player's gold / room eligible gold
   storyFlags?: StoryFlags;
+  materials?: MaterialStack[];
+  inventory?: InventoryItem[];
+  equipmentBag?: EquipmentInstance[];
 }
 
 export interface EventConditionResult {
@@ -271,6 +292,40 @@ export function evaluateEventCondition(
     }
   }
 
+  if (condition.requiredMaterial) {
+    const needed = condition.requiredMaterial;
+    const ownedQty =
+      ctx.materials?.find((m) => m.materialId === needed.materialId)?.quantity ?? 0;
+    if (ownedQty < needed.quantity) {
+      return {
+        allowed: false,
+        reason: `Requer ${needed.quantity}x ${needed.materialId.replace(/_/g, ' ')}`,
+      };
+    }
+  }
+
+  if (condition.requiredConsumableId) {
+    const owned = ctx.inventory?.find(
+      (i) => i.id === condition.requiredConsumableId && i.quantity > 0
+    );
+    if (!owned) {
+      const ref = resolveEventItemById(condition.requiredConsumableId);
+      return {
+        allowed: false,
+        reason: `Requer ${ref?.name ?? condition.requiredConsumableId}`,
+      };
+    }
+  }
+
+  if (condition.requireAnyBagEquipment) {
+    if (!ctx.equipmentBag || ctx.equipmentBag.length === 0) {
+      return {
+        allowed: false,
+        reason: 'Requer ao menos 1 equipamento na mochila',
+      };
+    }
+  }
+
   return { allowed: true };
 }
 
@@ -298,8 +353,12 @@ export function pickWeightedRandomOutcome(
  */
 export function summarizeEventEffect(
   effect: EventEffect | undefined,
-  grantedRelicName?: string | null,
-  extraLabels?: { recipeName?: string | null; exclusiveItemName?: string | null }
+  extraLabels?: {
+    recipeName?: string | null;
+    exclusiveItemName?: string | null;
+    equipmentName?: string | null;
+    transmutedName?: string | null;
+  }
 ): string[] {
   if (!effect) return [];
   const tags: string[] = [];
@@ -328,9 +387,46 @@ export function summarizeEventEffect(
     const item = resolveEventItemById(effect.grantItemId);
     tags.push(`+1 ${item?.name ?? effect.grantItemId}`);
   }
-  if (effect.grantRandomRelic) {
+  if (effect.grantConsumable) {
+    const item = resolveEventItemById(effect.grantConsumable.itemId);
     tags.push(
-      grantedRelicName ? `Relíquia: ${grantedRelicName}` : '+1 Relíquia Aleatória'
+      `+${effect.grantConsumable.quantity}x ${item?.name ?? effect.grantConsumable.itemId}`
+    );
+  }
+  if (effect.costMaterial) {
+    tags.push(
+      `-${effect.costMaterial.quantity}x ${effect.costMaterial.materialId.replace(/_/g, ' ')}`
+    );
+  }
+  if (effect.grantMaterial) {
+    tags.push(
+      `+${effect.grantMaterial.quantity}x ${effect.grantMaterial.materialId.replace(/_/g, ' ')}`
+    );
+  }
+  if (effect.grantMaterials && effect.grantMaterials.length > 0) {
+    for (const mat of effect.grantMaterials) {
+      tags.push(`+${mat.quantity}x ${mat.materialId.replace(/_/g, ' ')}`);
+    }
+  }
+  if (effect.grantEquipmentItemId) {
+    tags.push(
+      extraLabels?.equipmentName
+        ? `⚔ Equipamento: ${extraLabels.equipmentName}`
+        : `⚔ Equipamento Obtido`
+    );
+  }
+  if (effect.grantRandomEquipment) {
+    tags.push(
+      extraLabels?.equipmentName
+        ? `⚔ Equipamento: ${extraLabels.equipmentName}`
+        : `⚔ Equipamento Tier ${effect.grantRandomEquipment.tier}`
+    );
+  }
+  if (effect.transmuteBagEquipment) {
+    tags.push(
+      extraLabels?.transmutedName
+        ? `✨ Transmutado: ${extraLabels.transmutedName}`
+        : `✨ Equipamento Transmutado (Tier 2)`
     );
   }
   if (effect.grantRecipeId) {
@@ -346,9 +442,6 @@ export function summarizeEventEffect(
         ? `★ Exclusivo: ${extraLabels.exclusiveItemName}`
         : `★ Item Exclusivo`
     );
-  }
-  if (effect.grantStatPoint) {
-    tags.push(`+${effect.grantStatPoint} Pt Status (Grupo)`);
   }
   if (effect.nextCombatModifier) {
     tags.push(`Próx. Combate: ${effect.nextCombatModifier.label}`);

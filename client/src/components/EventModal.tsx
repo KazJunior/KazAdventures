@@ -24,6 +24,7 @@ import {
   Package,
   RefreshCw,
   ScrollText,
+  Shield,
   Skull,
   Sparkles,
   Star,
@@ -43,6 +44,10 @@ import {
   type EventChoice,
   type EventIconType,
 } from '@shared/data/events';
+import {
+  EQUIPMENT_CATALOG,
+  MATERIALS_CATALOG,
+} from '@shared/data/itemsAndCrafting';
 import { useBattleStore } from '../store/battleStore';
 import { useMultiplayerStore } from '../store/multiplayerStore';
 import { sound } from '../utils/sound';
@@ -107,6 +112,41 @@ function getRiskPillStyle(tone: EventChoice['riskTone']) {
   }
 }
 
+const EQUIPMENT_BY_NAME = new Map(
+  EQUIPMENT_CATALOG.map((item) => [item.name.toLowerCase(), item])
+);
+const MATERIAL_BY_NAME = new Map(
+  MATERIALS_CATALOG.map((mat) => [mat.name.toLowerCase(), mat])
+);
+
+const SLOT_LABELS_PT: Record<string, string> = {
+  capacete: 'Capacete',
+  arma: 'Arma',
+  peitoral: 'Peitoral',
+  calca: 'Calça',
+  bota: 'Bota',
+  acessorio: 'Acessório',
+};
+
+function renderSlotIcon(slot: string | undefined, className = 'h-3.5 w-3.5') {
+  switch (slot) {
+    case 'capacete':
+      return <Crown className={className} />;
+    case 'arma':
+      return <Swords className={className} />;
+    case 'peitoral':
+      return <Shield className={className} />;
+    case 'calca':
+      return <Package className={className} />;
+    case 'bota':
+      return <Footprints className={className} />;
+    case 'acessorio':
+      return <Gem className={className} />;
+    default:
+      return <Package className={className} />;
+  }
+}
+
 function getConsequencePillStyle(tag: string): string {
   const lower = tag.toLowerCase();
   if (lower.startsWith('-')) {
@@ -115,9 +155,6 @@ function getConsequencePillStyle(tag: string): string {
   if (lower.includes('combate especial')) {
     return 'border-rose-400/65 bg-rose-950/75 text-rose-100';
   }
-  if (lower.includes('relíquia') || lower.includes('pt status')) {
-    return 'border-fuchsia-400/55 bg-fuchsia-950/55 text-fuchsia-200';
-  }
   if (lower.includes('próx. combate')) {
     return 'border-sky-400/50 bg-sky-950/55 text-sky-200';
   }
@@ -125,6 +162,186 @@ function getConsequencePillStyle(tag: string): string {
     return 'border-amber-400/50 bg-amber-950/50 text-amber-200';
   }
   return 'border-emerald-400/50 bg-emerald-950/50 text-emerald-200';
+}
+
+function RewardConsequencePill({
+  tag,
+  detailed = false,
+  compact = false,
+}: {
+  tag: string;
+  detailed?: boolean;
+  compact?: boolean;
+}) {
+  // 1. Equipamento / Transmutado / Exclusivo
+  const equipMatch = tag.match(
+    /^(?:⚔\s*Equipamento|✨\s*Transmutado|★\s*Exclusivo)\s*:\s*(.+)$/i
+  );
+  const genericEquipMatch = tag.match(
+    /^(?:⚔\s*Equipamento\s*Tier\s*(\d)|✨\s*Equipamento\s*Transmutado)/i
+  );
+  if (equipMatch || genericEquipMatch) {
+    const isExclusiveTag = tag.startsWith('★');
+    const isTransmuted = tag.startsWith('✨');
+    const itemName = equipMatch ? equipMatch[1].trim() : tag.replace(/^[⚔✨★]\s*/, '').trim();
+    const def = EQUIPMENT_BY_NAME.get(itemName.toLowerCase());
+    const isExclusive = isExclusiveTag || def?.isCraftable === false;
+    const tierNum = def?.tier ?? (genericEquipMatch?.[1] ? Number(genericEquipMatch[1]) : isTransmuted ? 2 : 1);
+    const rarityLabel = isExclusive ? '★ Exclusivo' : `Tier ${tierNum}`;
+    const slotLabel = def?.slot ? SLOT_LABELS_PT[def.slot] : null;
+
+    const cardColors = isExclusive
+      ? 'border-amber-400/75 bg-gradient-to-r from-amber-950/80 via-yellow-950/60 to-amber-950/70 text-amber-100 shadow-amber-500/15'
+      : tierNum >= 2
+      ? 'border-fuchsia-400/65 bg-gradient-to-r from-purple-950/80 via-fuchsia-950/60 to-indigo-950/75 text-fuchsia-100'
+      : 'border-cyan-400/60 bg-gradient-to-r from-cyan-950/75 via-sky-950/60 to-slate-900/80 text-cyan-100';
+
+    const badgeColors = isExclusive
+      ? 'bg-amber-400/25 border-amber-300/60 text-amber-200'
+      : tierNum >= 2
+      ? 'bg-fuchsia-500/25 border-fuchsia-300/50 text-fuchsia-200'
+      : 'bg-cyan-500/25 border-cyan-300/50 text-cyan-200';
+
+    if (compact) {
+      return (
+        <span
+          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-bold ${cardColors}`}
+        >
+          {renderSlotIcon(def?.slot, 'h-2.5 w-2.5')}
+          <span>{itemName}</span>
+          <span className={`rounded px-1 text-[8.5px] border ${badgeColors}`}>
+            {rarityLabel}
+          </span>
+        </span>
+      );
+    }
+
+    return (
+      <div
+        className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 shadow-sm ${cardColors}`}
+      >
+        <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-black/30 border border-white/10">
+          {renderSlotIcon(def?.slot, 'h-3.5 w-3.5')}
+        </span>
+        <div className="flex flex-col leading-tight">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {slotLabel && (
+              <span className="text-[10px] font-bold uppercase tracking-wider opacity-75">
+                {slotLabel}
+              </span>
+            )}
+            <span className="font-sans text-xs font-extrabold">{itemName}</span>
+            <span
+              className={`rounded-full border px-1.5 py-0.2 font-mono text-[9.5px] font-black ${badgeColors}`}
+            >
+              {rarityLabel}
+            </span>
+          </div>
+          {detailed && (
+            <span className="text-[10px] font-medium opacity-80">
+              Enviado para sua Mochila Privada
+            </span>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // 2. Receita de Forja
+  const recipeMatch = tag.match(/^📜\s*(?:Nova\s*)?Receita(?:\s*Aprendida)?\s*:\s*(.+)$/i);
+  if (recipeMatch || tag.includes('Nova Receita')) {
+    const recipeTitle = recipeMatch ? recipeMatch[1].trim() : null;
+    return (
+      <span
+        className={`inline-flex items-center gap-1.5 border border-amber-400/70 bg-gradient-to-r from-amber-950/80 to-yellow-950/65 text-amber-100 font-bold shadow-sm ${
+          compact
+            ? 'rounded px-1.5 py-0.5 text-[9.5px]'
+            : 'rounded-xl px-3 py-1.5 text-xs'
+        }`}
+      >
+        <ScrollText className={compact ? 'h-3 w-3 text-amber-300' : 'h-3.5 w-3.5 text-amber-300'} />
+        <span>
+          {recipeTitle
+            ? `Nova Receita Aprendida: ${recipeTitle}`
+            : 'Nova Receita Aprendida'}
+        </span>
+      </span>
+    );
+  }
+
+  // 3. Buff Temporário (Próx. Combate)
+  if (
+    tag.toLowerCase().includes('próx. combate') ||
+    tag.toLowerCase().includes('próximo combate') ||
+    tag.toLowerCase().includes('próxima luta')
+  ) {
+    const cleanText = tag
+      .replace(/^Próx\.\s*Combate:\s*/i, '')
+      .replace(/\s*\(?(?:apenas\s*)?(?:no\s*próximo\s*combate|na\s*próxima\s*luta)\)?/gi, '')
+      .trim();
+    return (
+      <span
+        className={`inline-flex items-center gap-1.5 border border-sky-400/60 bg-sky-950/65 text-sky-100 font-bold shadow-sm ${
+          compact
+            ? 'rounded px-1.5 py-0.5 text-[9.5px]'
+            : 'rounded-xl px-3 py-1.5 text-xs'
+        }`}
+      >
+        <Zap className={compact ? 'h-3 w-3 text-sky-300' : 'h-3.5 w-3.5 text-sky-300'} />
+        <span>{cleanText || tag}</span>
+        <span className="rounded-full border border-sky-300/45 bg-sky-500/20 px-1.5 py-0.2 font-mono text-[9.5px] font-black text-sky-200">
+          (Próx. Combate)
+        </span>
+      </span>
+    );
+  }
+
+  // 4. Material (+N Nome / -N Nome)
+  const matMatch = tag.match(/^([+-]\d+)\s+(.+)$/);
+  if (matMatch) {
+    const qtyToken = matMatch[1];
+    const matName = matMatch[2].trim();
+    const matDef = MATERIAL_BY_NAME.get(matName.toLowerCase());
+    if (matDef) {
+      const isCost = qtyToken.startsWith('-');
+      const matColors = isCost
+        ? 'border-rose-500/55 bg-rose-950/65 text-rose-200'
+        : matDef.rarity === 'epic'
+        ? 'border-fuchsia-400/60 bg-fuchsia-950/65 text-fuchsia-100'
+        : matDef.rarity === 'rare'
+        ? 'border-cyan-400/55 bg-cyan-950/60 text-cyan-100'
+        : 'border-emerald-400/50 bg-emerald-950/55 text-emerald-100';
+      return (
+        <span
+          className={`inline-flex items-center gap-1.5 border font-mono font-bold shadow-sm ${matColors} ${
+            compact
+              ? 'rounded px-1.5 py-0.5 text-[9.5px]'
+              : 'rounded-xl px-3 py-1.5 text-xs'
+          }`}
+        >
+          <Gem className={compact ? 'h-2.5 w-2.5' : 'h-3.5 w-3.5'} />
+          <span>
+            {qtyToken} {matDef.name}
+          </span>
+        </span>
+      );
+    }
+  }
+
+  // 5. Default (Ouro, XP, HP, Mana, Consumíveis, Combate Especial)
+  return (
+    <span
+      className={`border font-mono font-bold shadow-sm ${getConsequencePillStyle(tag)} ${
+        compact
+          ? 'rounded px-1.5 py-0.5 text-[9.5px]'
+          : detailed
+          ? 'rounded-xl px-3 py-1.5 text-xs'
+          : 'rounded-full px-2.5 py-0.5 text-[10px]'
+      }`}
+    >
+      {tag}
+    </span>
+  );
 }
 
 export function EventModal() {
@@ -570,14 +787,11 @@ export function EventModal() {
                               ↳ {entry.chosenLabel}
                             </span>
                             {entry.effectsSummary?.map((tag, tIdx) => (
-                              <span
+                              <RewardConsequencePill
                                 key={tIdx}
-                                className={`rounded border px-1.5 py-0.5 font-mono text-[9.5px] font-bold ${getConsequencePillStyle(
-                                  tag
-                                )}`}
-                              >
-                                {tag}
-                              </span>
+                                tag={tag}
+                                compact
+                              />
                             ))}
                           </div>
                         </div>
@@ -595,14 +809,7 @@ export function EventModal() {
                       </span>
                       {activeEventState.accumulatedEffectsSummary.map(
                         (tag, idx) => (
-                          <span
-                            key={idx}
-                            className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] font-bold shadow-sm ${getConsequencePillStyle(
-                              tag
-                            )}`}
-                          >
-                            {tag}
-                          </span>
+                          <RewardConsequencePill key={idx} tag={tag} />
                         )
                       )}
                     </div>
@@ -676,6 +883,15 @@ export function EventModal() {
                       party: allies,
                       gold: effectiveGold,
                       storyFlags: run.storyFlagsJson ?? {},
+                      materials: isMultiplayer
+                        ? myMember?.materialsJson ?? []
+                        : run.materialsJson ?? [],
+                      inventory: isMultiplayer
+                        ? myMember?.inventoryJson ?? []
+                        : run.inventoryJson ?? [],
+                      equipmentBag: isMultiplayer
+                        ? myMember?.equipmentBagJson ?? []
+                        : run.equipmentBagJson ?? [],
                     });
                     const voters = votersByChoiceId.get(choice.id) ?? [];
                     const isMyVote = myVotedChoiceId === choice.id;
@@ -810,17 +1026,14 @@ export function EventModal() {
                       <ScrollText className="h-3.5 w-3.5 text-amber-300" />
                       Resumo de Consequências
                     </div>
-                    <div className="flex flex-wrap gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       {activeEventState.accumulatedEffectsSummary.map(
                         (tag, idx) => (
-                          <span
+                          <RewardConsequencePill
                             key={idx}
-                            className={`rounded-xl border px-3 py-1 font-mono text-xs font-bold shadow-sm ${getConsequencePillStyle(
-                              tag
-                            )}`}
-                          >
-                            {tag}
-                          </span>
+                            tag={tag}
+                            detailed
+                          />
                         )
                       )}
                     </div>
@@ -842,8 +1055,8 @@ export function EventModal() {
                       <div className="text-[11px] text-amber-200/90 mt-0.5">
                         Recompensa Bônus: +{spec.bonusGold} Ouro • +{spec.bonusXp}{' '}
                         XP
-                        {spec.grantRelicOnVictory
-                          ? ' • +1 Relíquia Aleatória!'
+                        {spec.grantRandomEquipmentOnVictory
+                          ? ` • +1 Equipamento Tier ${spec.grantRandomEquipmentOnVictory.tier}!`
                           : ''}
                       </div>
                     </div>
