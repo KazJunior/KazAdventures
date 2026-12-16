@@ -339,6 +339,233 @@ export function generateMapDecorations(
   return decorations;
 }
 
+export const MAX_ARENA_ENEMIES = 5;
+
+const HEAVY_ELITE_MINIBOSS_IDS = new Set([
+  'colosso_obsidiana',
+  'hidra_sombras',
+  'wyvern_cinzas',
+]);
+
+const ROMAN_NUMERALS = ['I', 'II', 'III', 'IV', 'V'];
+
+/**
+ * Formats Roman numeral suffix for duplicated enemies in the same encounter
+ * (e.g. `Lobo Musgoso I`, `Lobo Musgoso II`).
+ */
+export function formatDuplicateEnemySuffix(oneBasedIndex: number): string {
+  const num = ROMAN_NUMERALS[oneBasedIndex - 1] ?? String(oneBasedIndex);
+  return ` ${num}`;
+}
+
+/**
+ * Returns 3D arena slot positions for 1..5 enemies in a clean 2-row staggered formation
+ * (no mesh collisions or overlapping floating `<Html>` bars; index 0 is the spotlight Mini-Boss / Lead).
+ */
+export function getEnemySlotPositions(
+  count: number
+): Array<[number, number, number]> {
+  if (count <= 1) {
+    return [[4.2, 0, 0.0]];
+  }
+  if (count === 2) {
+    return [
+      [3.75, 0, -2.15],
+      [4.55, 0, 2.15],
+    ];
+  }
+  if (count === 3) {
+    return [
+      [3.05, 0, 0.0], // Mini-Boss / Lead spotlight in front-center
+      [4.75, 0, -2.95], // Upper flank
+      [4.9, 0, 2.95], // Lower flank
+    ];
+  }
+  if (count === 4) {
+    // 2 vanguard (Mini-Boss spotlight upper-front + lower-front) + 2 staggered rear
+    return [
+      [2.95, 0, -1.55], // Vanguard top (Mini-Boss spotlight)
+      [2.85, 0, 1.85], // Vanguard bottom
+      [5.55, 0, -3.05], // Rear top (staggered)
+      [5.6, 0, 0.4], // Rear mid-lower (staggered)
+    ];
+  }
+  // 5 enemies: 2 vanguard (Mini-Boss spotlight + front escort) + 3 rear staggered zig-zag
+  return [
+    [2.85, 0, -1.45], // Vanguard top (Mini-Boss spotlight)
+    [2.85, 0, 1.65], // Vanguard bottom
+    [5.6, 0, -3.25], // Rear top flank
+    [5.8, 0, 0.05], // Rear center (staggered cleanly between vanguard Zs)
+    [5.6, 0, 3.25], // Rear bottom flank
+  ];
+}
+
+/**
+ * Progressive Elite encounter size weights by Act (always 3..5 total enemies):
+ * - Act 1 (floresta): 55% -> 3, 35% -> 4, 10% -> 5
+ * - Act 2 (cavernas/deserto): 30% -> 3, 45% -> 4, 25% -> 5
+ * - Act 3 (abismo/vulcao): 15% -> 3, 45% -> 4, 40% -> 5
+ */
+export function rollEliteEncounterSize(
+  act: number,
+  biomeId: BiomeId,
+  rng: () => number = Math.random
+): 3 | 4 | 5 {
+  const effectiveAct = BIOMES[biomeId]?.act ?? Math.max(1, Math.min(3, Math.floor(act)));
+  const r = rng();
+  if (effectiveAct <= 1) {
+    if (r < 0.55) return 3;
+    if (r < 0.9) return 4;
+    return 5;
+  }
+  if (effectiveAct === 2) {
+    if (r < 0.3) return 3;
+    if (r < 0.75) return 4;
+    return 5;
+  }
+  if (r < 0.15) return 3;
+  if (r < 0.6) return 4;
+  return 5;
+}
+
+/**
+ * Generates a thematic 3-to-5 enemy Elite encounter for `biomeId`:
+ * - Index 0 is ALWAYS 1 Mini-Boss from `biomeId`
+ * - Indices 1..N are 2 to 4 common escort monsters from `biomeId`'s `eliteEscortPool`
+ * - Enforces max 2 copies of any common monster and avoids stacked tank escorts
+ */
+export function generateEliteEncounter(
+  biomeId: BiomeId,
+  act: number,
+  rng: () => number = Math.random,
+  preferredMiniBossId?: string
+): { miniBossId: string; enemyIds: string[] } {
+  const biome = BIOMES[biomeId];
+  const miniBossId =
+    preferredMiniBossId && biome.miniBossIds.includes(preferredMiniBossId)
+      ? preferredMiniBossId
+      : biome.miniBossIds[Math.floor(rng() * biome.miniBossIds.length)] ??
+        biome.miniBossIds[0];
+
+  const totalSize = rollEliteEncounterSize(act, biomeId, rng);
+  const targetEscorts = totalSize - 1; // 2, 3, or 4
+
+  const escortPool =
+    biome.eliteEscortPool && biome.eliteEscortPool.length > 0
+      ? biome.eliteEscortPool.filter((id) => Boolean(ENEMIES_CATALOG[id]))
+      : Array.from(
+          new Set(
+            [
+              ...biome.commonEncounterPools.easy.flat(),
+              ...biome.commonEncounterPools.hard.flat(),
+            ].filter((id) => Boolean(ENEMIES_CATALOG[id]))
+          )
+        );
+  const tankSet = new Set(biome.tankEscortIds ?? []);
+  const maxTanks = 1;
+
+  const escorts: string[] = [];
+  const counts = new Map<string, number>();
+  let tankCount = 0;
+
+  const tryAddEscort = (candidateId: string): boolean => {
+    if (!ENEMIES_CATALOG[candidateId]) return false;
+    if (!escortPool.includes(candidateId)) return false;
+    const prevCount = counts.get(candidateId) ?? 0;
+    if (prevCount >= 2) return false;
+    const isTank = tankSet.has(candidateId);
+    if (isTank && (tankCount >= maxTanks || prevCount >= 1)) return false;
+    escorts.push(candidateId);
+    counts.set(candidateId, prevCount + 1);
+    if (isTank) tankCount += 1;
+    return true;
+  };
+
+  // 1. Seed with a matching-size (or smaller) thematic escort variant for this Mini-Boss
+  const miniDef = ENEMIES_CATALOG[miniBossId];
+  const variants = miniDef?.escortVariants ?? [];
+  const exactVariants = variants.filter((v) => v.length === targetEscorts);
+  const seedVariant =
+    exactVariants.length > 0
+      ? exactVariants[Math.floor(rng() * exactVariants.length)]
+      : variants.length > 0
+      ? variants[Math.floor(rng() * variants.length)]
+      : [];
+
+  for (const id of seedVariant) {
+    if (escorts.length >= targetEscorts) break;
+    tryAddEscort(id);
+  }
+
+  // 2. Fill remaining escort slots from the biome's common pool (preferring non-tanks & variety)
+  let guard = 0;
+  while (escorts.length < targetEscorts && escortPool.length > 0 && guard < 40) {
+    guard += 1;
+    const available = escortPool.filter((id) => {
+      const c = counts.get(id) ?? 0;
+      if (c >= 2) return false;
+      if (tankSet.has(id) && (tankCount >= maxTanks || c >= 1)) return false;
+      return true;
+    });
+    if (available.length === 0) break;
+    // Slightly prefer distinct monsters (count === 0) before duplicating
+    const fresh = available.filter((id) => (counts.get(id) ?? 0) === 0);
+    const pickPool = fresh.length > 0 && rng() < 0.72 ? fresh : available;
+    const chosen = pickPool[Math.floor(rng() * pickPool.length)];
+    tryAddEscort(chosen);
+  }
+
+  // Fallback safety if pool was unusually small
+  while (escorts.length < targetEscorts && escortPool.length > 0) {
+    const fallback = escortPool[escorts.length % escortPool.length];
+    escorts.push(fallback);
+  }
+
+  return {
+    miniBossId,
+    enemyIds: [miniBossId, ...escorts].slice(0, MAX_ARENA_ENEMIES),
+  };
+}
+
+/**
+ * Action-economy balance multipliers for 3-to-5 enemy Elite fights:
+ * - 3 enemies: Mini-Boss 1.00x HP / 1.00x DMG; Escort 0.90x HP / 0.90x DMG
+ * - 4 enemies: Mini-Boss 0.95x HP / 1.00x DMG; Escort 0.80x HP / 0.85x DMG
+ * - 5 enemies: Mini-Boss 0.90x HP / 1.00x DMG; Escort 0.75x HP / 0.80x DMG
+ * - Heavy Mini-Bosses (`colosso_obsidiana`, `hidra_sombras`, `wyvern_cinzas`) receive
+ *   an additional -10% base HP reduction when accompanied by Elite escorts.
+ */
+export function getEliteBalanceMultipliers(
+  totalEnemies: number,
+  enemyId: string,
+  isMiniBoss: boolean
+): { hpMult: number; dmgMult: number } {
+  const clamped = Math.max(3, Math.min(5, Math.floor(totalEnemies)));
+  let hpMult = 1.0;
+  let dmgMult = 1.0;
+
+  if (isMiniBoss) {
+    hpMult = clamped === 3 ? 1.0 : clamped === 4 ? 0.95 : 0.9;
+    dmgMult = 1.0;
+    if (HEAVY_ELITE_MINIBOSS_IDS.has(enemyId)) {
+      hpMult = +(hpMult * 0.9).toFixed(4);
+    }
+  } else {
+    if (clamped === 3) {
+      hpMult = 0.9;
+      dmgMult = 0.9;
+    } else if (clamped === 4) {
+      hpMult = 0.8;
+      dmgMult = 0.85;
+    } else {
+      hpMult = 0.75;
+      dmgMult = 0.8;
+    }
+  }
+
+  return { hpMult, dmgMult };
+}
+
 function assignBiomeNodeEncounters(
   nodes: MapNode[],
   biomeId: BiomeId,
@@ -358,16 +585,16 @@ function assignBiomeNodeEncounters(
     }
 
     if (node.type === 'elite') {
-      const miniId = miniBossOrder[eliteCursor % miniBossOrder.length];
+      const preferredMiniId = miniBossOrder[eliteCursor % miniBossOrder.length];
       eliteCursor += 1;
-      const miniDef = ENEMIES_CATALOG[miniId];
-      const escortVariants = miniDef?.escortVariants ?? [];
-      const escorts =
-        escortVariants.length > 0
-          ? escortVariants[Math.floor(rng() * escortVariants.length)]
-          : [];
-      node.miniBossId = miniId;
-      node.encounterEnemyIds = [miniId, ...escorts].slice(0, 3);
+      const generated = generateEliteEncounter(
+        biomeId,
+        biome.act,
+        rng,
+        preferredMiniId
+      );
+      node.miniBossId = generated.miniBossId;
+      node.encounterEnemyIds = generated.enemyIds;
       continue;
     }
 
@@ -417,12 +644,17 @@ export function normalizeMapState(map: MapState): MapState {
     };
   });
 
-  const missingEncounters = normalizedNodes.some(
+  const needsEncounterUpdate = normalizedNodes.some(
     (n) =>
-      (n.type === 'combat' || n.type === 'elite' || n.type === 'boss') &&
-      (!Array.isArray(n.encounterEnemyIds) || n.encounterEnemyIds.length === 0)
+      ((n.type === 'combat' || n.type === 'boss') &&
+        (!Array.isArray(n.encounterEnemyIds) ||
+          n.encounterEnemyIds.length === 0)) ||
+      (n.type === 'elite' &&
+        (!Array.isArray(n.encounterEnemyIds) ||
+          n.encounterEnemyIds.length < 3 ||
+          n.encounterEnemyIds.length > MAX_ARENA_ENEMIES))
   );
-  if (missingEncounters) {
+  if (needsEncounterUpdate) {
     const encRng = createRng(((map.seed ?? 1) ^ 0x4b1d5e) >>> 0);
     assignBiomeNodeEncounters(normalizedNodes, resolvedBiomeId, encRng);
     changed = true;

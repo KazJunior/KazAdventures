@@ -371,8 +371,7 @@ export function ExpeditionMap() {
     : allies;
   const totalPendingPts = myHeroes.reduce((s, a) => s + a.unspentStatPoints, 0);
   const totalPendingSkills = myHeroes.reduce(
-    (s, a) =>
-      s + a.pendingSkillMilestones.length + (a.pendingClassSkillPicks ?? 0),
+    (s, a) => s + (a.pendingRandomSkillOffers?.length ?? 0),
     0
   );
   const pendingBadge = totalPendingPts + totalPendingSkills;

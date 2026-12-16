@@ -533,7 +533,8 @@ export function EventModal() {
       myPlayerId && branchReady.includes(myPlayerId)
     );
     const pendingStatPts = allies.reduce(
-      (sum, a) => sum + a.unspentStatPoints + a.pendingSkillMilestones.length,
+      (sum, a) =>
+        sum + a.unspentStatPoints + (a.pendingRandomSkillOffers?.length ?? 0),
       0
     );
 
@@ -1337,7 +1338,7 @@ export function EventModal() {
     0
   );
   const totalPendingMilestones = myHeroes.reduce(
-    (sum, a) => sum + a.pendingSkillMilestones.length,
+    (sum, a) => sum + (a.pendingRandomSkillOffers?.length ?? 0),
     0
   );
 

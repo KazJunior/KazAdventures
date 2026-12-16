@@ -5,6 +5,7 @@ import {
   ArrowUpCircle,
   Check,
   CheckCircle2,
+  Dices,
   Eye,
   Heart,
   Info,
@@ -12,28 +13,29 @@ import {
   Lock,
   Minus,
   Plus,
+  RefreshCw,
   RotateCcw,
   Shield,
   Sparkles,
-  Star,
   Sword,
   Users,
   Wind,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   AllocatableStatKey,
   AllocatedStats,
   HeroClassName,
+  RandomSkillPickInput,
 } from '@shared/types';
+import type { SharedCombatSkill } from '@shared/data/unlockableSkills';
+import { getKitSkillsForHero } from '@shared/utils/heroSkills';
 import {
-  getUnlockableSkillsForClass,
-  type SharedCombatSkill,
-} from '@shared/data/unlockableSkills';
-import {
-  getFullCoreSkillKit,
-  resolveLearnedClassSkillIds,
-} from '@shared/utils/heroSkills';
+  MAX_MASTERY_SKILLS,
+  findGlobalRandomSkillById,
+  type SkillScalingStat,
+} from '@shared/utils/skillPool';
 import {
   DEFAULT_ALLOCATED_STATS,
   normalizeClassName,
@@ -43,6 +45,7 @@ import {
   useBattleStore,
   type BattleCombatant,
   type HeroProgressionDraft,
+  type HeroRandomSkillDecision,
 } from '../store/battleStore';
 import { useMultiplayerStore } from '../store/multiplayerStore';
 import { api } from '../services/api';
@@ -109,8 +112,7 @@ const STAT_META: Array<{
 function createEmptyDraft(): HeroProgressionDraft {
   return {
     statDeltas: { ...DEFAULT_ALLOCATED_STATS },
-    selectedClassSkillIds: [],
-    selectedMilestoneSkillIds: [],
+    randomSkillDecisions: [],
   };
 }
 
@@ -118,53 +120,143 @@ function getSpentPoints(deltas: AllocatedStats): number {
   return deltas.vit + deltas.str + deltas.int + deltas.fort + deltas.agi;
 }
 
-function getSkillTypeBadges(
-  skill: Pick<SharedCombatSkill, 'damageType' | 'targetType'>
-): Array<{
+function clampStatDeltasToBudget(
+  deltas: AllocatedStats,
+  maxBudget: number
+): AllocatedStats {
+  const next = { ...deltas };
+  let excess = getSpentPoints(next) - Math.max(0, maxBudget);
+  const order: AllocatableStatKey[] = ['agi', 'fort', 'int', 'str', 'vit'];
+  for (const key of order) {
+    if (excess <= 0) break;
+    const cut = Math.min(next[key], excess);
+    next[key] -= cut;
+    excess -= cut;
+  }
+  return next;
+}
+
+function getScalingBadge(scalingStat: SkillScalingStat): {
   label: string;
   className: string;
-}> {
-  const badges: Array<{ label: string; className: string }> = [];
-  if (skill.damageType === 'physical') {
-    badges.push({
-      label: 'Físico',
-      className: 'border-amber-400/40 bg-amber-500/15 text-amber-200',
-    });
-  } else if (skill.damageType === 'magic') {
-    badges.push({
-      label: 'Mágico',
-      className: 'border-violet-400/40 bg-violet-500/15 text-violet-200',
-    });
-  } else {
-    badges.push({
-      label: 'Suporte',
-      className: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-200',
-    });
+} {
+  switch (scalingStat) {
+    case 'ATK':
+      return {
+        label: 'Escala com ATK',
+        className: 'border-amber-400/50 bg-amber-500/15 text-amber-200',
+      };
+    case 'MAG':
+      return {
+        label: 'Escala com MAG',
+        className: 'border-violet-400/50 bg-violet-500/15 text-violet-200',
+      };
+    case 'DEF':
+      return {
+        label: 'Escala com DEF',
+        className: 'border-sky-400/50 bg-sky-500/15 text-sky-200',
+      };
+    default:
+      return {
+        label: 'Utilidade',
+        className: 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200',
+      };
   }
+}
 
+function getSkillTargetBadge(
+  skill: Pick<SharedCombatSkill, 'targetType'>
+): { label: string; className: string } {
   if (skill.targetType === 'all_enemies' || skill.targetType === 'all_allies') {
-    badges.push({
+    return {
       label: 'AoE',
       className: 'border-rose-400/40 bg-rose-500/15 text-rose-200',
-    });
-  } else if (skill.targetType === 'single_ally') {
-    badges.push({
+    };
+  }
+  if (skill.targetType === 'single_ally') {
+    return {
       label: 'Aliado',
       className: 'border-teal-400/40 bg-teal-500/15 text-teal-200',
-    });
-  } else if (skill.targetType === 'self') {
-    badges.push({
+    };
+  }
+  if (skill.targetType === 'self') {
+    return {
       label: 'Próprio',
       className: 'border-sky-400/40 bg-sky-500/15 text-sky-200',
-    });
-  } else {
-    badges.push({
-      label: 'Alvo Único',
-      className: 'border-white/15 bg-white/5 text-slate-300',
-    });
+    };
   }
+  return {
+    label: 'Alvo Único',
+    className: 'border-white/15 bg-white/5 text-slate-300',
+  };
+}
 
-  return badges;
+/**
+ * Simulates a hero's masterySkillIds right BEFORE offer index `upToIndex`,
+ * applying earlier decisions from `decisions`.
+ */
+function getSimulatedMasteryBeforeOffer(
+  baseMasteryIds: string[],
+  decisions: Array<HeroRandomSkillDecision | null>,
+  upToIndex: number
+): string[] {
+  const list = [...baseMasteryIds];
+  for (let i = 0; i < upToIndex; i++) {
+    const dec = decisions[i];
+    if (!dec || dec.chosenSkillId === 'skip_for_stat_point') continue;
+    if (list.includes(dec.chosenSkillId)) continue;
+    if (list.length >= MAX_MASTERY_SKILLS) {
+      if (dec.replaceMasterySkillId) {
+        const repIdx = list.indexOf(dec.replaceMasterySkillId);
+        if (repIdx !== -1) {
+          list[repIdx] = dec.chosenSkillId;
+        }
+      }
+    } else {
+      list.push(dec.chosenSkillId);
+    }
+  }
+  return list;
+}
+
+function isHeroOfferDecisionComplete(
+  baseMasteryIds: string[],
+  offers: string[][],
+  decisions: Array<HeroRandomSkillDecision | null>,
+  offerIndex: number
+): boolean {
+  const offer = offers[offerIndex];
+  if (!offer || offer.length === 0) return true;
+  const dec = decisions[offerIndex];
+  if (!dec) return false;
+  if (dec.chosenSkillId === 'skip_for_stat_point') return true;
+  if (!offer.includes(dec.chosenSkillId)) return false;
+
+  const masteryBefore = getSimulatedMasteryBeforeOffer(
+    baseMasteryIds,
+    decisions,
+    offerIndex
+  );
+  if (masteryBefore.length >= MAX_MASTERY_SKILLS) {
+    return Boolean(
+      dec.replaceMasterySkillId &&
+        masteryBefore.includes(dec.replaceMasterySkillId)
+    );
+  }
+  return true;
+}
+
+function countHeroBonusPointsFromSkips(
+  decisions: Array<HeroRandomSkillDecision | null>,
+  offersCount: number
+): number {
+  let bonus = 0;
+  for (let i = 0; i < offersCount; i++) {
+    if (decisions[i]?.chosenSkillId === 'skip_for_stat_point') {
+      bonus += 1;
+    }
+  }
+  return bonus;
 }
 
 export function LevelUpModal() {
@@ -213,6 +305,9 @@ export function LevelUpModal() {
   const totalCoopPlayers = Math.max(1, mpMembers.length);
 
   const [selectedHeroId, setSelectedHeroId] = useState<string>('');
+  const [activeOfferIdxByHero, setActiveOfferIdxByHero] = useState<
+    Record<string, number>
+  >({});
   const [drafts, setDrafts] = useState<Record<string, HeroProgressionDraft>>(
     {}
   );
@@ -238,6 +333,7 @@ export function LevelUpModal() {
         initialDrafts[ally.id] = createEmptyDraft();
       }
       setDrafts(initialDrafts);
+      setActiveOfferIdxByHero({});
       setSubmitting(false);
       setForcingReturn(false);
       setLocalError(null);
@@ -251,24 +347,23 @@ export function LevelUpModal() {
       );
       const searchPool = editableAllies.length > 0 ? editableAllies : allies;
 
-      const withClassSkill = searchPool.find(
-        (a) => (a.pendingClassSkillPicks ?? 0) > 0
+      const withRandomOffer = searchPool.find(
+        (a) => (a.pendingRandomSkillOffers?.length ?? 0) > 0
       );
-      const withMilestone = searchPool.find(
-        (a) => a.pendingSkillMilestones.length > 0
+      const withAutoLearned = searchPool.find(
+        (a) => (a.recentlyAutoLearnedSkillIds?.length ?? 0) > 0
       );
       const withPoints = searchPool.find((a) => a.unspentStatPoints > 0);
       const activeAlly = searchPool.find((a) => a.id === activeCombatantId);
 
       setSelectedHeroId(
-        withClassSkill?.id ??
-          withMilestone?.id ??
+        withRandomOffer?.id ??
+          withAutoLearned?.id ??
           withPoints?.id ??
           activeAlly?.id ??
           searchPool[0].id
       );
     } else {
-      // Preserve all existing local drafts; only ensure any newly appearing ally has an entry
       setDrafts((prev) => {
         let changed = false;
         const next = { ...prev };
@@ -330,92 +425,82 @@ export function LevelUpModal() {
 
   const heroClass: HeroClassName = normalizeClassName(hero.className);
   const canEditHero = isHeroEditable(hero);
+  const heroOffers = hero.pendingRandomSkillOffers ?? [];
+  const heroMasteryIds = Array.from(
+    new Set([...(hero.masterySkillIds ?? []), ...(hero.unlockedSkillIds ?? [])])
+  );
+  const bonusPointsFromSkips = countHeroBonusPointsFromSkips(
+    heroDraft.randomSkillDecisions,
+    heroOffers.length
+  );
+  const effectiveMaxPoints = hero.unspentStatPoints + bonusPointsFromSkips;
   const spentForHero = getSpentPoints(heroDraft.statDeltas);
-  const availablePoints = Math.max(0, hero.unspentStatPoints - spentForHero);
+  const availablePoints = Math.max(0, effectiveMaxPoints - spentForHero);
   const xpPct = Math.max(
     0,
     Math.min(100, (hero.xp / Math.max(1, hero.xpToNext)) * 100)
   );
 
-  // Class / Evolution skill learning (Levels 2, 3, 4)
-  const fullCoreKit = getFullCoreSkillKit(heroClass, hero.evolutionId);
-  const learnedCoreIds = resolveLearnedClassSkillIds(
-    heroClass,
-    hero.evolutionId,
-    hero.learnedClassSkillIds
-  );
-  const learnedCoreSet = new Set(learnedCoreIds);
-  const unlearnedCoreSkills = fullCoreKit.filter(
-    (sk) => !learnedCoreSet.has(sk.id)
-  );
-  const requiredClassSkillCount = Math.min(
-    Math.max(0, hero.pendingClassSkillPicks ?? 0),
-    unlearnedCoreSkills.length
-  );
-  const stagedClassSkillIds = heroDraft.selectedClassSkillIds ?? [];
-
-  // Milestone skill options for this hero
-  const allClassMilestones = getUnlockableSkillsForClass(heroClass);
-  const unownedMilestones = allClassMilestones.filter(
-    (sk) => !hero.unlockedSkillIds.includes(sk.id)
-  );
-  const isUpgradeMode = unownedMilestones.length === 0;
-  // Always display 3 side-by-side cards (unowned skills, or all 3 with unlocked ones clearly marked / upgradable)
-  const displayMilestoneCards = allClassMilestones;
-  const requiredMilestoneCount = hero.pendingSkillMilestones.length;
-  const currentMilestoneLevel =
-    hero.pendingSkillMilestones[
-      Math.min(
-        heroDraft.selectedMilestoneSkillIds.length,
-        Math.max(0, requiredMilestoneCount - 1)
-      )
-    ] ?? null;
-
-  // Check across editable heroes (all in solo, only own heroes in co-op!) whether class skills or milestones are selected
-  const editableAlliesList = allies.filter((a) => isHeroEditable(a));
-  const heroesMissingClassSkill = editableAlliesList.filter((a) => {
-    const kit = getFullCoreSkillKit(normalizeClassName(a.className), a.evolutionId);
-    const learned = new Set(
-      resolveLearnedClassSkillIds(
-        normalizeClassName(a.className),
-        a.evolutionId,
-        a.learnedClassSkillIds
-      )
-    );
-    const avail = kit.filter((sk) => !learned.has(sk.id)).length;
-    const req = Math.min(Math.max(0, a.pendingClassSkillPicks ?? 0), avail);
-    if (req === 0) return false;
-    const d = drafts[a.id];
-    const picked = d?.selectedClassSkillIds?.length ?? 0;
-    return picked < req;
+  // Auto-learned skills (Levels 2, 3, 4) — purely informative card!
+  const heroKit = getKitSkillsForHero({
+    className: heroClass,
+    evolutionId: hero.evolutionId,
   });
+  const recentlyAutoLearnedSkills = (hero.recentlyAutoLearnedSkillIds ?? [])
+    .map((id) => heroKit.find((s) => s.id === id))
+    .filter((s): s is SharedCombatSkill => Boolean(s));
 
-  const heroesMissingMilestone = editableAlliesList.filter((a) => {
-    const req = a.pendingSkillMilestones.length;
-    if (req === 0) return false;
-    const d = drafts[a.id];
-    const picked = d?.selectedMilestoneSkillIds.length ?? 0;
-    return picked < req;
+  // Level 5+ Global Random Skill Offers
+  const currentOfferIdx = Math.min(
+    Math.max(0, activeOfferIdxByHero[hero.id] ?? 0),
+    Math.max(0, heroOffers.length - 1)
+  );
+  const currentOfferSkillIds = heroOffers[currentOfferIdx] ?? [];
+  const currentDecision = heroDraft.randomSkillDecisions[currentOfferIdx] ?? null;
+  const simulatedMasteryBeforeCurrent = getSimulatedMasteryBeforeOffer(
+    heroMasteryIds,
+    heroDraft.randomSkillDecisions,
+    currentOfferIdx
+  );
+  const needsReplacementForCurrent =
+    simulatedMasteryBeforeCurrent.length >= MAX_MASTERY_SKILLS;
+
+  // Check across editable heroes (all in solo, only own heroes in co-op!) whether any random skill offer is unresolved
+  const editableAlliesList = allies.filter((a) => isHeroEditable(a));
+  const heroesMissingRandomOffer = editableAlliesList.filter((a) => {
+    const offers = a.pendingRandomSkillOffers ?? [];
+    if (offers.length === 0) return false;
+    const d = drafts[a.id] ?? createEmptyDraft();
+    const baseMastery = Array.from(
+      new Set([...(a.masterySkillIds ?? []), ...(a.unlockedSkillIds ?? [])])
+    );
+    for (let i = 0; i < offers.length; i++) {
+      if (!isHeroOfferDecisionComplete(baseMastery, offers, d.randomSkillDecisions, i)) {
+        return true;
+      }
+    }
+    return false;
   });
 
   const totalStagedChanges = editableAlliesList.reduce((sum, a) => {
     const d = drafts[a.id];
     if (!d) return sum;
-    return (
-      sum +
-      getSpentPoints(d.statDeltas) +
-      (d.selectedClassSkillIds?.length ?? 0) +
-      d.selectedMilestoneSkillIds.length
-    );
+    const offersCount = (a.pendingRandomSkillOffers ?? []).length;
+    let resolvedOffers = 0;
+    for (let i = 0; i < offersCount; i++) {
+      if (d.randomSkillDecisions[i]) resolvedOffers += 1;
+    }
+    return sum + getSpentPoints(d.statDeltas) + resolvedOffers;
   }, 0);
 
-  const hasMissingRequiredSkills =
-    heroesMissingClassSkill.length > 0 || heroesMissingMilestone.length > 0;
+  const hasMissingRequiredSkills = heroesMissingRandomOffer.length > 0;
 
   const canConfirm =
     !submitting &&
     !hasMissingRequiredSkills &&
-    (isCoop ? totalStagedChanges > 0 : pendingEventAfterLevelUp || totalStagedChanges > 0);
+    (isCoop
+      ? totalStagedChanges > 0
+      : pendingEventAfterLevelUp || totalStagedChanges > 0);
 
   const adjustStat = (statKey: AllocatableStatKey, delta: 1 | -1) => {
     if (!canEditHero) return;
@@ -446,83 +531,97 @@ export function LevelUpModal() {
     }));
   };
 
-  const toggleClassSkill = (skillId: string) => {
-    if (!canEditHero || requiredClassSkillCount <= 0) return;
-    if (learnedCoreSet.has(skillId)) return;
-
+  const selectRandomOfferChoice = (
+    offerIndex: number,
+    chosenSkillId: string | 'skip_for_stat_point'
+  ) => {
+    if (!canEditHero || offerIndex >= heroOffers.length) return;
     sound.playClick();
+
     setDrafts((prev) => {
       const curr = prev[hero.id] ?? createEmptyDraft();
-      const existing = [...(curr.selectedClassSkillIds ?? [])];
-      const idx = existing.indexOf(skillId);
+      const nextDecisions = [...curr.randomSkillDecisions];
+      while (nextDecisions.length < heroOffers.length) {
+        nextDecisions.push(null);
+      }
 
-      if (requiredClassSkillCount === 1) {
-        const nextSelection = idx >= 0 ? [] : [skillId];
-        return {
-          ...prev,
-          [hero.id]: {
-            ...curr,
-            selectedClassSkillIds: nextSelection,
-          },
+      const prevDec = nextDecisions[offerIndex];
+      if (prevDec?.chosenSkillId === chosenSkillId) {
+        // Toggle off selection
+        nextDecisions[offerIndex] = null;
+      } else {
+        nextDecisions[offerIndex] = {
+          chosenSkillId,
+          replaceMasterySkillId:
+            chosenSkillId === 'skip_for_stat_point'
+              ? undefined
+              : prevDec?.replaceMasterySkillId,
         };
       }
 
-      if (idx >= 0) {
-        existing.splice(idx, 1);
-      } else if (existing.length < requiredClassSkillCount) {
-        existing.push(skillId);
-      } else {
-        existing[existing.length - 1] = skillId;
+      // If changing an earlier offer invalidates a later offer's replacement slot, clear invalid replacement
+      for (let j = offerIndex + 1; j < heroOffers.length; j++) {
+        const laterDec = nextDecisions[j];
+        if (!laterDec || laterDec.chosenSkillId === 'skip_for_stat_point') continue;
+        const simBefore = getSimulatedMasteryBeforeOffer(
+          heroMasteryIds,
+          nextDecisions,
+          j
+        );
+        if (
+          laterDec.replaceMasterySkillId &&
+          !simBefore.includes(laterDec.replaceMasterySkillId)
+        ) {
+          nextDecisions[j] = {
+            ...laterDec,
+            replaceMasterySkillId: undefined,
+          };
+        }
       }
+
+      const nextBonus = countHeroBonusPointsFromSkips(
+        nextDecisions,
+        heroOffers.length
+      );
+      const nextMaxBudget = hero.unspentStatPoints + nextBonus;
+      const nextDeltas = clampStatDeltasToBudget(
+        curr.statDeltas,
+        nextMaxBudget
+      );
 
       return {
         ...prev,
         [hero.id]: {
           ...curr,
-          selectedClassSkillIds: existing,
+          statDeltas: nextDeltas,
+          randomSkillDecisions: nextDecisions,
         },
       };
     });
   };
 
-  const toggleMilestoneSkill = (skillId: string) => {
-    if (!canEditHero || requiredMilestoneCount <= 0) return;
-    const alreadyOwned = hero.unlockedSkillIds.includes(skillId);
-    // Only allow picking already-owned skills when in upgrade mode (all 3 owned)
-    if (alreadyOwned && !isUpgradeMode) return;
-
+  const selectReplacementMasterySlot = (
+    offerIndex: number,
+    replaceSkillId: string
+  ) => {
+    if (!canEditHero || offerIndex >= heroOffers.length) return;
     sound.playClick();
     setDrafts((prev) => {
       const curr = prev[hero.id] ?? createEmptyDraft();
-      const existing = [...curr.selectedMilestoneSkillIds];
-      const idx = existing.indexOf(skillId);
-
-      if (requiredMilestoneCount === 1) {
-        // Single milestone: toggle or replace selection immediately
-        const nextSelection = idx >= 0 ? [] : [skillId];
-        return {
-          ...prev,
-          [hero.id]: {
-            ...curr,
-            selectedMilestoneSkillIds: nextSelection,
-          },
-        };
+      const nextDecisions = [...curr.randomSkillDecisions];
+      const existing = nextDecisions[offerIndex];
+      if (!existing || existing.chosenSkillId === 'skip_for_stat_point') {
+        return prev;
       }
-
-      // Multiple pending milestones (e.g., jumped 5 -> 10)
-      if (idx >= 0) {
-        existing.splice(idx, 1);
-      } else if (existing.length < requiredMilestoneCount) {
-        existing.push(skillId);
-      } else {
-        existing[existing.length - 1] = skillId;
-      }
-
+      nextDecisions[offerIndex] = {
+        ...existing,
+        replaceMasterySkillId: replaceSkillId,
+      };
       return {
         ...prev,
         [hero.id]: {
           ...curr,
-          selectedMilestoneSkillIds: existing,
+          randomSkillDecisions: nextDecisions,
         },
       };
     });
@@ -549,41 +648,32 @@ export function LevelUpModal() {
       if (!d) continue;
 
       const spent = getSpentPoints(d.statDeltas);
-      const classSkillsToPick = [...(d.selectedClassSkillIds ?? [])];
-      const skillsToPick = [...d.selectedMilestoneSkillIds];
-      if (
-        spent === 0 &&
-        classSkillsToPick.length === 0 &&
-        skillsToPick.length === 0
-      ) {
+      const offersCount = (ally.pendingRandomSkillOffers ?? []).length;
+      const randomSkillPicks: RandomSkillPickInput[] = [];
+      for (let i = 0; i < offersCount; i++) {
+        const dec = d.randomSkillDecisions[i];
+        if (!dec) break;
+        randomSkillPicks.push({
+          heroId: ally.id,
+          chosenSkillId: dec.chosenSkillId,
+          replaceMasterySkillId: dec.replaceMasterySkillId,
+        });
+      }
+
+      if (spent === 0 && randomSkillPicks.length === 0) {
         continue;
       }
 
       const heroSlot = typeof ally.slot === 'number' ? ally.slot : idx;
-      const firstClassSkill = classSkillsToPick.shift();
-      const firstSkill = skillsToPick.shift();
       lastServerRes = await api.sendRoomHeroProgression(mpRoomCode, {
         heroSlot,
+        heroId: ally.id,
         statDeltas: spent > 0 ? d.statDeltas : undefined,
-        classSkillId: firstClassSkill,
-        milestoneSkillId: firstSkill,
+        randomSkillPicks:
+          randomSkillPicks.length > 0 ? randomSkillPicks : undefined,
       });
       savedAny = true;
       savedHeroIds.add(ally.id);
-
-      for (const extraClassSkillId of classSkillsToPick) {
-        lastServerRes = await api.sendRoomHeroProgression(mpRoomCode, {
-          heroSlot,
-          classSkillId: extraClassSkillId,
-        });
-      }
-
-      for (const extraSkillId of skillsToPick) {
-        lastServerRes = await api.sendRoomHeroProgression(mpRoomCode, {
-          heroSlot,
-          milestoneSkillId: extraSkillId,
-        });
-      }
     }
 
     if (savedAny && lastServerRes) {
@@ -792,8 +882,8 @@ export function LevelUpModal() {
               </div>
               <p className="text-xs text-slate-300/85">
                 {pendingEventAfterLevelUp
-                  ? 'Distribua seus pontos de status e escolha novas habilidades antes de continuar sua expedição.'
-                  : 'Inspecione os atributos da equipe, aloque pontos disponíveis e desbloqueie habilidades de marco.'}
+                  ? 'Distribua seus pontos de status e decida habilidades aleatórias (Nv. 5+) antes de continuar.'
+                  : 'Inspecione os atributos da equipe, aloque pontos disponíveis e gerencie habilidades extras.'}
               </p>
             </div>
           </div>
@@ -816,24 +906,43 @@ export function LevelUpModal() {
             const isSelected = member.id === hero.id;
             const memberEditable = isHeroEditable(member);
             const d = drafts[member.id] ?? createEmptyDraft();
+            const memberOffers = member.pendingRandomSkillOffers ?? [];
+            const memberBonusPts = countHeroBonusPointsFromSkips(
+              d.randomSkillDecisions,
+              memberOffers.length
+            );
             const remainingPts = Math.max(
               0,
-              member.unspentStatPoints - getSpentPoints(d.statDeltas)
+              member.unspentStatPoints +
+                memberBonusPts -
+                getSpentPoints(d.statDeltas)
             );
-            const missingClassSkill =
-              memberEditable &&
-              (member.pendingClassSkillPicks ?? 0) >
-                (d.selectedClassSkillIds?.length ?? 0);
-            const missingSkill =
-              missingClassSkill ||
-              (memberEditable &&
-                member.pendingSkillMilestones.length >
-                  d.selectedMilestoneSkillIds.length);
-            const skillChosen =
-              memberEditable &&
-              ((member.pendingClassSkillPicks ?? 0) > 0 ||
-                member.pendingSkillMilestones.length > 0) &&
-              !missingSkill;
+            const memberMastery = Array.from(
+              new Set([
+                ...(member.masterySkillIds ?? []),
+                ...(member.unlockedSkillIds ?? []),
+              ])
+            );
+            let memberMissingOffer = false;
+            if (memberEditable && memberOffers.length > 0) {
+              for (let i = 0; i < memberOffers.length; i++) {
+                if (
+                  !isHeroOfferDecisionComplete(
+                    memberMastery,
+                    memberOffers,
+                    d.randomSkillDecisions,
+                    i
+                  )
+                ) {
+                  memberMissingOffer = true;
+                  break;
+                }
+              }
+            }
+            const memberOffersResolved =
+              memberEditable && memberOffers.length > 0 && !memberMissingOffer;
+            const hasAutoLearned =
+              (member.recentlyAutoLearnedSkillIds?.length ?? 0) > 0;
 
             return (
               <button
@@ -846,7 +955,7 @@ export function LevelUpModal() {
                 className={`relative flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold transition ${
                   isSelected
                     ? 'border-amber-400 bg-amber-500/18 text-amber-100 shadow-lg shadow-amber-500/15'
-                    : missingSkill
+                    : memberMissingOffer
                     ? 'border-fuchsia-400/60 bg-fuchsia-950/35 text-fuchsia-100 hover:border-fuchsia-300'
                     : isCoop && memberEditable
                     ? 'border-sky-400/45 bg-sky-950/25 text-sky-100 hover:border-sky-300'
@@ -858,7 +967,7 @@ export function LevelUpModal() {
                 )}
                 <span className="font-bold">
                   {isCoop && member.ownerUsername
-                    ? `${member.className} • @${member.ownerUsername}`
+                    ? `${member.evolutionName ?? member.className} • @${member.ownerUsername}`
                     : member.name}
                 </span>
                 <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
@@ -869,12 +978,17 @@ export function LevelUpModal() {
                     +{remainingPts}
                   </span>
                 )}
-                {missingSkill && (
-                  <span className="rounded-full bg-fuchsia-400 px-1.5 py-0.5 text-[10px] font-black text-slate-950 animate-pulse">
-                    ★ Skill
+                {hasAutoLearned && (
+                  <span className="rounded-full bg-emerald-400/25 border border-emerald-400/60 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
+                    ⚡ Kit
                   </span>
                 )}
-                {skillChosen && (
+                {memberMissingOffer && (
+                  <span className="rounded-full bg-fuchsia-400 px-1.5 py-0.5 text-[10px] font-black text-slate-950 animate-pulse">
+                    🎲 Skill
+                  </span>
+                )}
+                {memberOffersResolved && (
                   <span className="inline-flex items-center gap-0.5 rounded-full bg-emerald-400/25 border border-emerald-400/60 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200">
                     <Check className="h-2.5 w-2.5" /> Skill
                   </span>
@@ -895,7 +1009,7 @@ export function LevelUpModal() {
                     {hero.name}
                   </span>
                   <span className="rounded-md bg-white/10 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
-                    {heroClass} • Nível {hero.level}
+                    {hero.evolutionName ?? heroClass} • Nível {hero.level}
                   </span>
                 </div>
                 <div className="mt-1.5 flex items-center gap-2.5">
@@ -912,11 +1026,12 @@ export function LevelUpModal() {
               </div>
 
               <div className="flex items-center gap-2">
-                {spentForHero > 0 && (
+                {(spentForHero > 0 ||
+                  heroDraft.randomSkillDecisions.some(Boolean)) && (
                   <button
                     type="button"
                     onClick={resetHeroDraft}
-                    title="Desfazer pontos ajustados neste herói"
+                    title="Desfazer alterações neste herói"
                     className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] font-semibold text-slate-300 hover:bg-white/10 hover:text-white transition"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
@@ -935,6 +1050,11 @@ export function LevelUpModal() {
                     <span className="font-mono text-sm font-black text-amber-300">
                       {availablePoints}
                     </span>
+                    {bonusPointsFromSkips > 0 && (
+                      <span className="ml-1 text-[9px] text-emerald-300">
+                        (+{bonusPointsFromSkips} recusa)
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>
@@ -990,164 +1110,182 @@ export function LevelUpModal() {
             </div>
           )}
 
-          {/* Class Skill Learning Section (Levels 2, 3, 4 — only editable for own heroes!) */}
-          {canEditHero && requiredClassSkillCount > 0 && (
-            <div className="rounded-2xl border border-emerald-400/60 bg-gradient-to-br from-emerald-950/55 via-slate-900/92 to-amber-950/30 p-4 shadow-xl shadow-emerald-950/40">
+          {/* Levels 2, 3, 4: Informative Card for Auto-Learned Core Kit Skills (NO selection buttons!) */}
+          {recentlyAutoLearnedSkills.length > 0 && (
+            <div className="rounded-2xl border border-emerald-400/60 bg-gradient-to-br from-emerald-950/55 via-slate-900/92 to-teal-950/35 p-4 shadow-xl shadow-emerald-950/40">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div className="flex items-center gap-2">
-                  <Sparkles className="h-4 w-4 text-emerald-300 animate-pulse" />
+                  <Zap className="h-4 w-4 text-emerald-300 fill-emerald-300" />
                   <h3 className="font-display text-sm md:text-base font-bold text-emerald-100">
-                    ✨ Aprender Nova Habilidade da Classe (escolha{' '}
-                    {requiredClassSkillCount})
+                    ⚡ Nova Habilidade Aprendida Automaticamente
                   </h3>
                 </div>
                 <span className="rounded-full border border-emerald-400/45 bg-emerald-500/20 px-2.5 py-0.5 font-mono text-[10px] font-bold text-emerald-200">
-                  Selecionadas: {stagedClassSkillIds.length}/
-                  {requiredClassSkillCount}
+                  Kit Fixo • {hero.evolutionName ?? heroClass}
                 </span>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                {unlearnedCoreSkills.map((skill) => {
-                  const isSelectedCard = stagedClassSkillIds.includes(skill.id);
-                  const badges = getSkillTypeBadges(skill);
+              <div
+                className={`grid grid-cols-1 ${
+                  recentlyAutoLearnedSkills.length > 1 ? 'md:grid-cols-2' : ''
+                } gap-3`}
+              >
+                {recentlyAutoLearnedSkills.map((skill) => {
+                  const targetBadge = getSkillTargetBadge(skill);
                   return (
-                    <button
+                    <div
                       key={skill.id}
-                      type="button"
-                      onClick={() => toggleClassSkill(skill.id)}
-                      className={`relative flex flex-col justify-between text-left rounded-xl border p-3.5 transition-all ${
-                        isSelectedCard
-                          ? 'border-emerald-300 bg-emerald-500/18 shadow-lg shadow-emerald-500/20 ring-1 ring-emerald-300/60'
-                          : 'border-white/15 bg-slate-950/80 hover:border-emerald-400/60 hover:bg-slate-900'
-                      }`}
+                      className="rounded-xl border border-emerald-400/45 bg-slate-950/80 p-3.5"
                     >
-                      <div>
-                        <div className="flex items-start justify-between gap-2 mb-2">
-                          <span className="text-xs font-bold text-slate-100 leading-snug">
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                        <div className="flex items-center gap-2">
+                          <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                          <span className="text-sm font-bold text-emerald-100">
                             {skill.name}
                           </span>
-                          <span className="shrink-0 rounded-md border border-sky-400/40 bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-200">
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="rounded-md border border-sky-400/40 bg-sky-500/20 px-2 py-0.5 font-mono text-[10px] font-bold text-sky-200">
                             {skill.manaCost} MP
                           </span>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-1.5 mb-2">
-                          {badges.map((b) => (
-                            <span
-                              key={b.label}
-                              className={`rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${b.className}`}
-                            >
-                              {b.label}
-                            </span>
-                          ))}
-                          {skill.cooldown > 0 && (
-                            <span className="rounded border border-amber-400/35 bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200">
-                              Recarga: {skill.cooldown}t
-                            </span>
-                          )}
-                        </div>
-
-                        <p className="text-[11px] text-slate-300 leading-relaxed">
-                          {skill.description}
-                        </p>
-                      </div>
-
-                      <div className="mt-3 pt-2 border-t border-white/10">
-                        {isSelectedCard ? (
-                          <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-400 px-2.5 py-1 text-[11px] font-black text-slate-950 w-full justify-center">
-                            <Check className="h-3.5 w-3.5" />
-                            Selecionada
+                          <span className="rounded-md border border-amber-400/35 bg-amber-950/60 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-200">
+                            {skill.cooldown > 0
+                              ? `Recarga: ${skill.cooldown}t`
+                              : 'Sem recarga'}
                           </span>
-                        ) : (
-                          <span className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-slate-200 w-full">
-                            Aprender Habilidade
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${targetBadge.className}`}
+                          >
+                            {targetBadge.label}
                           </span>
-                        )}
+                        </div>
                       </div>
-                    </button>
+                      <p className="text-xs text-slate-300 leading-relaxed">
+                        {skill.description}
+                      </p>
+                    </div>
                   );
                 })}
               </div>
             </div>
           )}
 
-          {/* Milestone Skill Selection Section (only editable for own heroes!) */}
-          {canEditHero &&
-            requiredMilestoneCount > 0 &&
-            currentMilestoneLevel !== null && (
+          {/* Level 5+: Global Random Skill Offer Section (Choose 1 of 3 or Skip for +1 Stat Point) */}
+          {canEditHero && heroOffers.length > 0 && (
             <div className="rounded-2xl border border-fuchsia-400/60 bg-gradient-to-br from-fuchsia-950/50 via-slate-900/92 to-amber-950/35 p-4 shadow-xl shadow-fuchsia-950/40">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div className="flex items-center gap-2">
-                  <Star className="h-4 w-4 text-amber-300 fill-amber-300 animate-pulse" />
+                  <Dices className="h-4 w-4 text-fuchsia-300 animate-pulse" />
                   <h3 className="font-display text-sm md:text-base font-bold text-amber-100">
-                    {isUpgradeMode
-                      ? `Marco de Nível ${currentMilestoneLevel} — Aprimore uma Habilidade (+20%)!`
-                      : `Marco de Nível ${currentMilestoneLevel} — Escolha uma Nova Habilidade!`}
+                    🎲 Habilidades Aleatórias — Escolha 1 de 3
                   </h3>
                 </div>
-                <span className="rounded-full border border-fuchsia-400/45 bg-fuchsia-500/20 px-2.5 py-0.5 font-mono text-[10px] font-bold text-fuchsia-200">
-                  Selecionadas: {heroDraft.selectedMilestoneSkillIds.length}/
-                  {requiredMilestoneCount}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="rounded-full border border-fuchsia-400/45 bg-fuchsia-500/20 px-2.5 py-0.5 font-mono text-[10px] font-bold text-fuchsia-200">
+                    Slots Extras: {simulatedMasteryBeforeCurrent.length}/
+                    {MAX_MASTERY_SKILLS}
+                  </span>
+                  {heroOffers.length > 1 && (
+                    <div className="flex items-center gap-1">
+                      {heroOffers.map((_, idx) => {
+                        const complete = isHeroOfferDecisionComplete(
+                          heroMasteryIds,
+                          heroOffers,
+                          heroDraft.randomSkillDecisions,
+                          idx
+                        );
+                        return (
+                          <button
+                            key={idx}
+                            type="button"
+                            onClick={() => {
+                              sound.playClick();
+                              setActiveOfferIdxByHero((prev) => ({
+                                ...prev,
+                                [hero.id]: idx,
+                              }));
+                            }}
+                            className={`rounded-lg border px-2 py-0.5 font-mono text-[10px] font-bold transition ${
+                              idx === currentOfferIdx
+                                ? 'border-amber-300 bg-amber-400 text-slate-950'
+                                : complete
+                                ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                                : 'border-white/20 bg-slate-900 text-slate-300 hover:border-fuchsia-300'
+                            }`}
+                          >
+                            {complete ? '✓ ' : ''}#{idx + 1}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
 
-              {/* 3 Cards Side by Side */}
+              {/* 3 Random Skill Cards Side by Side */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                {displayMilestoneCards.map((skill) => {
-                  const alreadyOwned = hero.unlockedSkillIds.includes(skill.id);
-                  const isDisabledCard = alreadyOwned && !isUpgradeMode;
+                {currentOfferSkillIds.map((skillId) => {
+                  const skill = findGlobalRandomSkillById(skillId);
+                  if (!skill) return null;
                   const isSelectedCard =
-                    heroDraft.selectedMilestoneSkillIds.includes(skill.id);
-                  const upgradeCount = hero.upgradedSkillIds.filter(
-                    (id) => id === skill.id
-                  ).length;
-                  const badges = getSkillTypeBadges(skill);
+                    currentDecision?.chosenSkillId === skill.id;
+                  const alreadyTakenInEarlierOffer =
+                    simulatedMasteryBeforeCurrent.includes(skill.id);
+                  const scalingBadge = getScalingBadge(skill.scalingStat);
+                  const targetBadge = getSkillTargetBadge(skill);
 
                   return (
                     <button
                       key={skill.id}
                       type="button"
-                      disabled={isDisabledCard}
-                      onClick={() => toggleMilestoneSkill(skill.id)}
+                      disabled={alreadyTakenInEarlierOffer}
+                      onClick={() =>
+                        selectRandomOfferChoice(currentOfferIdx, skill.id)
+                      }
                       className={`relative flex flex-col justify-between text-left rounded-xl border p-3.5 transition-all ${
                         isSelectedCard
                           ? 'border-amber-300 bg-gradient-to-b from-amber-500/20 to-fuchsia-950/50 ring-2 ring-amber-300/60 shadow-lg shadow-amber-500/20 scale-[1.01]'
-                          : isDisabledCard
-                          ? 'border-emerald-500/25 bg-slate-950/50 opacity-55 cursor-not-allowed'
-                          : 'border-white/15 bg-slate-950/80 hover:border-fuchsia-300/80 hover:bg-slate-900/95'
+                          : alreadyTakenInEarlierOffer
+                          ? 'border-emerald-500/25 bg-slate-950/50 opacity-50 cursor-not-allowed'
+                          : 'border-white/15 bg-slate-950/85 hover:border-fuchsia-300/80 hover:bg-slate-900/95'
                       }`}
                     >
                       <div>
+                        {/* Title + Mana */}
                         <div className="flex items-start justify-between gap-2 mb-2">
                           <span className="text-xs font-bold text-slate-100 leading-snug">
                             {skill.name}
-                            {isUpgradeMode && (
-                              <span className="ml-1 text-[10px] text-amber-300">
-                                (+{20 * (upgradeCount + 1)}%)
-                              </span>
-                            )}
                           </span>
                           <span className="shrink-0 rounded-md border border-sky-400/40 bg-sky-500/20 px-1.5 py-0.5 font-mono text-[10px] font-bold text-sky-200">
                             {skill.manaCost} MP
                           </span>
                         </div>
 
-                        {/* Type Badges: Físico/Mágico/Suporte + AoE/Alvo Único + Cooldown */}
+                        {/* Origin Class Tag + Scaling Stat Badge + Cooldown + Target */}
                         <div className="flex flex-wrap items-center gap-1.5 mb-2">
-                          {badges.map((b) => (
-                            <span
-                              key={b.label}
-                              className={`rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${b.className}`}
-                            >
-                              {b.label}
-                            </span>
-                          ))}
-                          {skill.cooldown > 0 && (
-                            <span className="rounded border border-amber-400/35 bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200">
-                              Recarga: {skill.cooldown}t
+                          <span className="rounded border border-fuchsia-400/45 bg-fuchsia-500/15 px-1.5 py-0.5 text-[9px] font-bold text-fuchsia-200">
+                            Origem: {skill.originClassName}
+                          </span>
+                          {skill.originSource === 'mastery' && (
+                            <span className="rounded border border-yellow-400/45 bg-yellow-500/15 px-1.5 py-0.5 text-[9px] font-bold text-yellow-200">
+                              Maestria Global
                             </span>
                           )}
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${scalingBadge.className}`}
+                          >
+                            {scalingBadge.label}
+                          </span>
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide ${targetBadge.className}`}
+                          >
+                            {targetBadge.label}
+                          </span>
+                          <span className="rounded border border-amber-400/35 bg-amber-950/50 px-1.5 py-0.5 font-mono text-[9px] font-bold text-amber-200">
+                            {skill.cooldown > 0
+                              ? `Recarga: ${skill.cooldown}t`
+                              : 'Sem recarga'}
+                          </span>
                         </div>
 
                         <p className="text-[11px] text-slate-300 leading-relaxed">
@@ -1156,10 +1294,10 @@ export function LevelUpModal() {
                       </div>
 
                       <div className="mt-3 pt-2 border-t border-white/10">
-                        {isDisabledCard ? (
+                        {alreadyTakenInEarlierOffer ? (
                           <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300">
                             <CheckCircle2 className="h-3.5 w-3.5" /> Já
-                            aprendida
+                            selecionada
                           </span>
                         ) : isSelectedCard ? (
                           <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-black text-slate-950 w-full justify-center">
@@ -1168,8 +1306,8 @@ export function LevelUpModal() {
                           </span>
                         ) : (
                           <span className="inline-flex items-center justify-center rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-semibold text-slate-200 w-full">
-                            {isUpgradeMode
-                              ? 'Escolher Aprimoramento (+20%)'
+                            {needsReplacementForCurrent
+                              ? 'Escolher para Substituir'
                               : 'Selecionar Habilidade'}
                           </span>
                         )}
@@ -1177,6 +1315,90 @@ export function LevelUpModal() {
                     </button>
                   );
                 })}
+              </div>
+
+              {/* Replacement Slot Picker when hero already has 4 extra skills */}
+              {needsReplacementForCurrent &&
+                currentDecision &&
+                currentDecision.chosenSkillId !== 'skip_for_stat_point' && (
+                  <div className="mt-3 rounded-xl border border-amber-400/55 bg-amber-950/35 p-3">
+                    <div className="flex items-center gap-2 mb-2 text-xs font-bold text-amber-200">
+                      <RefreshCw className="h-3.5 w-3.5 text-amber-300" />
+                      Limite de {MAX_MASTERY_SKILLS} habilidades extras atingido
+                      — escolha qual habilidade substituir:
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {simulatedMasteryBeforeCurrent.map((existingId) => {
+                        const existingSkill =
+                          findGlobalRandomSkillById(existingId);
+                        if (!existingSkill) return null;
+                        const isPickedForReplace =
+                          currentDecision.replaceMasterySkillId === existingId;
+                        return (
+                          <button
+                            key={existingId}
+                            type="button"
+                            onClick={() =>
+                              selectReplacementMasterySlot(
+                                currentOfferIdx,
+                                existingId
+                              )
+                            }
+                            className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-left text-xs transition ${
+                              isPickedForReplace
+                                ? 'border-rose-400 bg-rose-500/20 text-rose-100 ring-1 ring-rose-400/70'
+                                : 'border-white/15 bg-slate-950/80 text-slate-200 hover:border-amber-400/60'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-bold truncate">
+                                {existingSkill.name}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                Origem: {existingSkill.originClassName} •{' '}
+                                {existingSkill.manaCost} MP
+                              </div>
+                            </div>
+                            <span
+                              className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-bold ${
+                                isPickedForReplace
+                                  ? 'bg-rose-400 text-slate-950'
+                                  : 'bg-white/10 text-slate-300'
+                              }`}
+                            >
+                              {isPickedForReplace ? 'Substituir ✓' : 'Trocar'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+              {/* Subtle Secondary Button: Skip Offer for +1 Stat Point */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-white/10">
+                <span className="text-[11px] text-slate-400">
+                  Nenhuma das 3 habilidades combina com sua build atual?
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    selectRandomOfferChoice(
+                      currentOfferIdx,
+                      'skip_for_stat_point'
+                    )
+                  }
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                    currentDecision?.chosenSkillId === 'skip_for_stat_point'
+                      ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100 ring-1 ring-emerald-400/60'
+                      : 'border-white/15 bg-white/5 text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+                  }`}
+                >
+                  {currentDecision?.chosenSkillId === 'skip_for_stat_point' && (
+                    <Check className="h-3.5 w-3.5 text-emerald-300" />
+                  )}
+                  Recusar opções (+1 Ponto de Status)
+                </button>
               </div>
             </div>
           )}
@@ -1294,44 +1516,48 @@ export function LevelUpModal() {
             </div>
           </div>
 
-          {/* Already Unlocked Milestone Skills Reference */}
-          {hero.unlockedSkillIds.length > 0 && (
+          {/* Already Learned Extra / Random Skills Reference */}
+          {heroMasteryIds.length > 0 && (
             <div>
               <h3 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2">
-                Habilidades de Marco Aprendidas
+                Habilidades Aleatórias / Maestria ({heroMasteryIds.length}/
+                {MAX_MASTERY_SKILLS})
               </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                {allClassMilestones
-                  .filter((sk) => hero.unlockedSkillIds.includes(sk.id))
-                  .map((sk) => {
-                    const upCount = hero.upgradedSkillIds.filter(
-                      (id) => id === sk.id
-                    ).length;
-                    return (
-                      <div
-                        key={sk.id}
-                        className="rounded-xl border border-emerald-400/30 bg-emerald-950/20 p-2.5"
-                      >
-                        <div className="flex items-center justify-between gap-1 mb-1">
-                          <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-200">
-                            <Check className="h-3.5 w-3.5 text-emerald-400" />
-                            {sk.name}
-                            {upCount > 0 && (
-                              <span className="text-[10px] text-amber-300">
-                                +{upCount * 20}%
-                              </span>
-                            )}
-                          </span>
-                          <span className="font-mono text-[10px] text-sky-300">
-                            {sk.manaCost} MP
-                          </span>
-                        </div>
-                        <p className="text-[10px] text-slate-400 leading-snug">
-                          {sk.description}
-                        </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {heroMasteryIds.map((skillId) => {
+                  const sk = findGlobalRandomSkillById(skillId);
+                  if (!sk) return null;
+                  const scaling = getScalingBadge(sk.scalingStat);
+                  return (
+                    <div
+                      key={sk.id}
+                      className="rounded-xl border border-fuchsia-400/30 bg-fuchsia-950/20 p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-1 mb-1">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-fuchsia-100 truncate">
+                          <Check className="h-3.5 w-3.5 text-fuchsia-300 shrink-0" />
+                          <span className="truncate">{sk.name}</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-sky-300">
+                          {sk.manaCost} MP
+                        </span>
                       </div>
-                    );
-                  })}
+                      <div className="flex flex-wrap items-center gap-1 mb-1">
+                        <span className="rounded border border-fuchsia-400/35 bg-fuchsia-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-fuchsia-200">
+                          Origem: {sk.originClassName}
+                        </span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[9px] font-bold ${scaling.className}`}
+                        >
+                          {scaling.label}
+                        </span>
+                      </div>
+                      <p className="text-[10px] text-slate-400 leading-snug">
+                        {sk.description}
+                      </p>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}
@@ -1392,20 +1618,12 @@ export function LevelUpModal() {
         <div className="flex flex-col gap-2.5 border-t border-white/10 bg-slate-900/80 px-6 py-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="text-xs">
-              {heroesMissingClassSkill.length > 0 ? (
-                <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
-                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                  Escolha a nova habilidade de classe para:{' '}
-                  <strong className="text-amber-200">
-                    {heroesMissingClassSkill.map((h) => h.name).join(', ')}
-                  </strong>
-                </span>
-              ) : heroesMissingMilestone.length > 0 ? (
+              {heroesMissingRandomOffer.length > 0 ? (
                 <span className="inline-flex items-center gap-1.5 font-semibold text-fuchsia-300">
-                  <Star className="h-3.5 w-3.5 fill-fuchsia-300 shrink-0" />
-                  Selecione a habilidade de marco para:{' '}
+                  <Dices className="h-3.5 w-3.5 shrink-0" />
+                  Resolva a oferta aleatória (escolha 1 ou recuse) para:{' '}
                   <strong className="text-amber-200">
-                    {heroesMissingMilestone.map((h) => h.name).join(', ')}
+                    {heroesMissingRandomOffer.map((h) => h.name).join(', ')}
                   </strong>
                 </span>
               ) : totalStagedChanges > 0 ? (
@@ -1417,7 +1635,7 @@ export function LevelUpModal() {
                 <span className="text-slate-300">
                   {editableAlliesList.some((a) => a.unspentStatPoints > 0)
                     ? 'Distribua seus pontos agora ou clique em Pronto para continuar.'
-                    : 'Sem pontos pendentes nos seus heróis — marque Pronto para voltar ao Mapa!'}
+                    : 'Sem pendências nos seus heróis — marque Pronto para voltar ao Mapa!'}
                 </span>
               ) : pendingEventAfterLevelUp ? (
                 <span className="text-slate-400">
@@ -1452,7 +1670,7 @@ export function LevelUpModal() {
                       className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/60 bg-amber-500/20 px-4 py-2.5 text-xs font-bold text-amber-100 hover:bg-amber-500/30 transition disabled:opacity-35"
                     >
                       <Check className="h-3.5 w-3.5" />
-                      Salvar Pontos
+                      Salvar Alterações
                     </button>
                   )}
                   <button

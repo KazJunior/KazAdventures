@@ -6,6 +6,8 @@ import type { BiomeId, HeroClassName } from '@shared/types';
 import { getAreaConfig } from '@shared/data/areas';
 import { BIOMES, resolveBiomeId } from '@shared/data/biomes';
 import { findEvolutionById } from '@shared/data/evolutions';
+import { getEnemySlotPositions } from '@shared/utils/mapGenerator';
+export { getEnemySlotPositions };
 import { getClassMeta, resolveRenderableHeroModelPath } from '../data/gameData';
 import {
   useBattleStore,
@@ -42,6 +44,8 @@ MODEL_PATHS.forEach((p) => useGLTF.preload(p));
 
 const BATTLE_CAM_POS = new THREE.Vector3(0, 8.8, 12.2);
 const BATTLE_CAM_LOOK = new THREE.Vector3(0, 0.3, 0);
+const BATTLE_CAM_POS_LARGE = new THREE.Vector3(0.35, 10.0, 13.85); // ~13.5% pull-back for 4-5 enemies
+const BATTLE_CAM_LOOK_LARGE = new THREE.Vector3(0.25, 0.25, 0);
 const CAMPFIRE_CAM_POS = new THREE.Vector3(0, 2.3, 6.2);
 const CAMPFIRE_CAM_LOOK = new THREE.Vector3(0, 0.8, -0.5);
 
@@ -57,6 +61,7 @@ const CAMPFIRE_SEATS: Array<[number, number, number]> = [
 function CinematicCameraRig({ mode }: { mode: BattleSceneMode }) {
   const { camera } = useThree();
   const cameraShake = useBattleStore((s) => s.cameraShake);
+  const enemiesCount = useBattleStore((s) => s.enemies.length);
 
   const desiredPosRef = useRef(new THREE.Vector3(0, 6.4, 11.6));
   const desiredLookRef = useRef(new THREE.Vector3(0, 0.9, 0));
@@ -64,10 +69,11 @@ function CinematicCameraRig({ mode }: { mode: BattleSceneMode }) {
 
   useEffect(() => {
     if (mode === 'battle') {
-      desiredPosRef.current.copy(BATTLE_CAM_POS);
-      desiredLookRef.current.copy(BATTLE_CAM_LOOK);
+      const large = enemiesCount >= 4;
+      desiredPosRef.current.copy(large ? BATTLE_CAM_POS_LARGE : BATTLE_CAM_POS);
+      desiredLookRef.current.copy(large ? BATTLE_CAM_LOOK_LARGE : BATTLE_CAM_LOOK);
     }
-  }, [mode]);
+  }, [mode, enemiesCount]);
 
   useFrame((state, delta) => {
     const dt = Math.min(delta, 0.05);
@@ -120,18 +126,35 @@ function CinematicCameraRig({ mode }: { mode: BattleSceneMode }) {
       return;
     }
 
-    // Battle mode: smooth transition into tactical isometric camera + damped hit shake
-    currentLookRef.current.lerp(BATTLE_CAM_LOOK, 1 - Math.exp(-dt * 5.2));
+    // Battle mode: smooth transition into tactical isometric camera + dynamic pull-back for 4-5 enemies + damped hit shake
+    const isLargeEncounter = enemiesCount >= 4;
+    const targetBattlePos = isLargeEncounter
+      ? BATTLE_CAM_POS_LARGE
+      : BATTLE_CAM_POS;
+    const targetBattleLook = isLargeEncounter
+      ? BATTLE_CAM_LOOK_LARGE
+      : BATTLE_CAM_LOOK;
+
+    if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
+      const persp = camera as THREE.PerspectiveCamera;
+      const targetFov = isLargeEncounter ? 43 : 40;
+      if (Math.abs(persp.fov - targetFov) > 0.02) {
+        persp.fov = THREE.MathUtils.lerp(persp.fov, targetFov, 1 - Math.exp(-dt * 4.0));
+        persp.updateProjectionMatrix();
+      }
+    }
+
+    currentLookRef.current.lerp(targetBattleLook, 1 - Math.exp(-dt * 5.2));
 
     if (!cameraShake) {
-      camera.position.lerp(BATTLE_CAM_POS, 1 - Math.exp(-dt * 4.5));
+      camera.position.lerp(targetBattlePos, 1 - Math.exp(-dt * 4.5));
       camera.lookAt(currentLookRef.current);
       return;
     }
 
     const elapsed = performance.now() - cameraShake.startedAt;
     if (elapsed >= cameraShake.durationMs) {
-      camera.position.lerp(BATTLE_CAM_POS, 0.35);
+      camera.position.lerp(targetBattlePos, 0.35);
       camera.lookAt(currentLookRef.current);
       return;
     }
@@ -140,11 +163,11 @@ function CinematicCameraRig({ mode }: { mode: BattleSceneMode }) {
     const amp = cameraShake.intensity * decay * decay;
     const st = elapsed * 0.065;
     camera.position.set(
-      BATTLE_CAM_POS.x + Math.sin(st * 2.1) * amp,
-      BATTLE_CAM_POS.y + Math.cos(st * 2.7) * amp * 0.75,
-      BATTLE_CAM_POS.z + Math.sin(st * 1.5) * amp * 0.45
+      targetBattlePos.x + Math.sin(st * 2.1) * amp,
+      targetBattlePos.y + Math.cos(st * 2.7) * amp * 0.75,
+      targetBattlePos.z + Math.sin(st * 1.5) * amp * 0.45
     );
-    camera.lookAt(BATTLE_CAM_LOOK);
+    camera.lookAt(targetBattleLook);
   });
 
   return null;
@@ -930,9 +953,10 @@ const PREVIEW_PROGRESSION = {
   unspentStatPoints: 0,
   allocatedStats: { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
   learnedClassSkillIds: [] as string[],
-  pendingClassSkillPicks: 0,
+  recentlyAutoLearnedSkillIds: [] as string[],
   unlockedSkillIds: [] as string[],
   masterySkillIds: [] as string[],
+  pendingRandomSkillOffers: [] as string[][],
   upgradedSkillIds: [] as string[],
   pendingSkillMilestones: [] as number[],
   eventBonuses: { atk: 0, mag: 0, def: 0, res: 0, spd: 0, crit: 0 },
@@ -1506,23 +1530,36 @@ export function BattleScene({ mode }: BattleSceneProps) {
                 );
               })}
 
-              {activeEnemies.map((enemy) => (
-                <CombatantModel
-                  key={enemy.id}
-                  combatant={enemy}
-                  isActiveTurn={
-                    isBattle &&
-                    screen === 'combat' &&
-                    enemy.id === activeCombatantId
-                  }
-                  isSelected={isBattle && enemy.id === selectedTargetId}
-                  isHovered={isBattle && enemy.id === hoveredTargetId}
-                  canTarget={canTargetEnemy}
-                  hideFloatingBar={hideBars}
-                  onSelect={(id) => void selectTarget(id)}
-                  onHoverChange={setHoveredTarget}
-                />
-              ))}
+              {(() => {
+                const aliveEnemiesCount = activeEnemies.filter(
+                  (e) => e.hp > 0
+                ).length;
+                return activeEnemies.map((enemy) => {
+                  const isMajorEnemy = Boolean(
+                    enemy.isBoss || enemy.isMiniBoss || enemy.isElite
+                  );
+                  return (
+                    <CombatantModel
+                      key={enemy.id}
+                      combatant={enemy}
+                      isActiveTurn={
+                        isBattle &&
+                        screen === 'combat' &&
+                        enemy.id === activeCombatantId
+                      }
+                      isSelected={isBattle && enemy.id === selectedTargetId}
+                      isHovered={isBattle && enemy.id === hoveredTargetId}
+                      canTarget={canTargetEnemy}
+                      hideFloatingBar={hideBars}
+                      compactBar={
+                        isBattle && aliveEnemiesCount >= 4 && !isMajorEnemy
+                      }
+                      onSelect={(id) => void selectTarget(id)}
+                      onHoverChange={setHoveredTarget}
+                    />
+                  );
+                });
+              })()}
             </Suspense>
 
             {/* 60 FPS Shared-Geometry 3D Attack & Spell VFX (battle mode only) */}

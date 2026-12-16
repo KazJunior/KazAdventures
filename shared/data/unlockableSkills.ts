@@ -108,6 +108,9 @@ export interface SharedCombatSkill {
   counterAtkMult?: number;
   isMilestone?: boolean;
   isEvolutionSkill?: boolean;
+  originClassName?: HeroClassName;
+  originSource?: 'mastery' | 'class_kit';
+  scalingStat?: 'ATK' | 'MAG' | 'DEF' | 'Suporte';
   upgradeLevel?: number;
   vfxColor: string;
   description: string;

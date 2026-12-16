@@ -80,16 +80,25 @@ import {
 import { pickNextEvent } from '@shared/utils/eventDirector';
 import {
   MAP_TOTAL_ROWS,
+  MAX_ARENA_ENEMIES,
+  formatDuplicateEnemySuffix,
   generateAreaMap,
+  generateEliteEncounter,
+  getEliteBalanceMultipliers,
+  getEnemySlotPositions,
   inferNodeDifficulty,
   normalizeMapState,
 } from '@shared/utils/mapGenerator';
 import {
-  computeClassSkillPicksGain,
-  getFullCoreSkillKit,
+  getKitSkillsForHero,
   mapLearnedSkillsOnEvolution,
   resolveLearnedClassSkillIds,
 } from '@shared/utils/heroSkills';
+import {
+  MAX_MASTERY_SKILLS,
+  applyLevelUpSkillProgression,
+  findGlobalRandomSkillById,
+} from '@shared/utils/skillPool';
 import { ApiError, api } from '../services/api';
 import { getMpBridge } from './mpBridge';
 import {
@@ -119,7 +128,6 @@ import {
   type NarrativeEvent,
   type NextCombatModifier,
 } from '@shared/data/events';
-import { getUnlockableSkillsForClass } from '@shared/data/unlockableSkills';
 import type { ActiveVfxEvent } from '../components/AttackVFX';
 import { sound } from '../utils/sound';
 import { useAuthStore } from './authStore';
@@ -235,9 +243,10 @@ export interface BattleCombatant {
   unspentStatPoints: number;
   allocatedStats: AllocatedStats;
   learnedClassSkillIds: string[];
-  pendingClassSkillPicks: number;
+  recentlyAutoLearnedSkillIds: string[];
   unlockedSkillIds: string[];
   masterySkillIds: string[];
+  pendingRandomSkillOffers: string[][];
   upgradedSkillIds: string[];
   pendingSkillMilestones: number[];
   eventBonuses: HeroEventBonuses;
@@ -259,6 +268,7 @@ export interface BattleCombatant {
   floating: boolean;
   isBoss?: boolean;
   isElite?: boolean;
+  isEliteEscort?: boolean;
   enemyId?: string;
   tintColor?: string | null;
   aiPattern?: EnemyAiPattern;
@@ -319,10 +329,14 @@ export interface LootToastItem {
   createdAt: number;
 }
 
+export interface HeroRandomSkillDecision {
+  chosenSkillId: string | 'skip_for_stat_point';
+  replaceMasterySkillId?: string;
+}
+
 export interface HeroProgressionDraft {
   statDeltas: AllocatedStats;
-  selectedClassSkillIds?: string[];
-  selectedMilestoneSkillIds: string[];
+  randomSkillDecisions: Array<HeroRandomSkillDecision | null>;
 }
 
 const ANIM_TIMING: Record<
@@ -355,25 +369,6 @@ const ALLY_SLOTS: Record<number, Array<[number, number, number]>> = {
     [-3.1, 0, 1.4],
     [-5.1, 0, -0.8],
     [-5.3, 0, 2.9],
-  ],
-};
-
-const ENEMY_SLOTS: Record<number, Array<[number, number, number]>> = {
-  1: [[4.2, 0, 0.0]],
-  2: [
-    [3.8, 0, -2.2],
-    [4.6, 0, 2.2],
-  ],
-  3: [
-    [4.5, 0, -3.1],
-    [2.7, 0, 0.1],
-    [4.9, 0, 3.0],
-  ],
-  4: [
-    [4.6, 0, -3.3],
-    [2.8, 0, -1.1],
-    [2.8, 0, 1.3],
-    [4.8, 0, 3.2],
   ],
 };
 
@@ -851,10 +846,6 @@ export function applyHeroEvolution<T extends PartyMemberState>(
     hero.learnedClassSkillIds,
     hero.level
   );
-  const nextPendingClassPicks = Math.min(
-    hero.pendingClassSkillPicks ?? 0,
-    Math.max(0, evo.skills.length - nextLearnedClassSkills.length)
-  );
 
   return {
     ...hero,
@@ -864,7 +855,6 @@ export function applyHeroEvolution<T extends PartyMemberState>(
     evolutionPassiveId: evo.passiveId,
     evolutionPassiveDesc: evo.passiveDescription,
     learnedClassSkillIds: nextLearnedClassSkills,
-    pendingClassSkillPicks: nextPendingClassPicks,
     masterySkillIds: preservedMastery,
     unlockedSkillIds: preservedMastery,
     hp:
@@ -920,10 +910,6 @@ export function applyCombatantEvolution(
     hero.learnedClassSkillIds,
     hero.level
   );
-  const nextPendingClassPicks = Math.min(
-    hero.pendingClassSkillPicks ?? 0,
-    Math.max(0, evo.skills.length - nextLearnedClassSkills.length)
-  );
 
   return {
     ...hero,
@@ -935,7 +921,6 @@ export function applyCombatantEvolution(
     auraColor: evo.auraColor,
     title: `${evo.name} Nv.${hero.level}`,
     learnedClassSkillIds: nextLearnedClassSkills,
-    pendingClassSkillPicks: nextPendingClassPicks,
     masterySkillIds: preservedMastery,
     unlockedSkillIds: preservedMastery,
     hp: hero.hp > 0 ? Math.min(computed.maxHp, hero.hp + hpGain) : hero.hp,
@@ -954,7 +939,8 @@ export function applyCombatantEvolution(
       hero.upgradedSkillIds,
       evo.id,
       preservedMastery,
-      nextLearnedClassSkills
+      nextLearnedClassSkills,
+      hero.level
     ),
     skillCooldowns: {},
   };
@@ -1004,8 +990,14 @@ function normalizePartyMember(
   const learnedClassSkills = resolveLearnedClassSkillIds(
     className,
     evo?.id ?? null,
-    m.learnedClassSkillIds
+    m.learnedClassSkillIds,
+    level
   );
+  const pendingRandomSkillOffers = Array.isArray(m.pendingRandomSkillOffers)
+    ? m.pendingRandomSkillOffers
+        .filter((o): o is string[] => Array.isArray(o) && o.length > 0)
+        .map((o) => [...o])
+    : [];
 
   return {
     slot: idx,
@@ -1020,8 +1012,11 @@ function normalizePartyMember(
     evolutionPassiveDesc:
       evo?.passiveDescription ?? m.evolutionPassiveDesc ?? null,
     learnedClassSkillIds: learnedClassSkills,
-    pendingClassSkillPicks: Math.max(0, m.pendingClassSkillPicks ?? 0),
+    recentlyAutoLearnedSkillIds: Array.isArray(m.recentlyAutoLearnedSkillIds)
+      ? [...m.recentlyAutoLearnedSkillIds]
+      : [],
     masterySkillIds: masteryIds,
+    pendingRandomSkillOffers,
     level,
     xp: m.xp ?? 0,
     xpToNext: m.xpToNext ?? getXpToNext(level),
@@ -1031,9 +1026,7 @@ function normalizePartyMember(
     upgradedSkillIds: Array.isArray(m.upgradedSkillIds)
       ? [...m.upgradedSkillIds]
       : [],
-    pendingSkillMilestones: Array.isArray(m.pendingSkillMilestones)
-      ? [...m.pendingSkillMilestones]
-      : [],
+    pendingSkillMilestones: [],
     hp: Math.max(0, Math.min(computed.maxHp, m.hp ?? computed.maxHp)),
     maxHp: computed.maxHp,
     mana: Math.max(0, Math.min(computed.maxMana, m.mana ?? computed.maxMana)),
@@ -1158,13 +1151,19 @@ function buildAlliesFromRun(
       learnedClassSkillIds: resolveLearnedClassSkillIds(
         member.className,
         evo?.id ?? null,
-        member.learnedClassSkillIds
+        member.learnedClassSkillIds,
+        member.level
       ),
-      pendingClassSkillPicks: Math.max(0, member.pendingClassSkillPicks ?? 0),
+      recentlyAutoLearnedSkillIds: [
+        ...(member.recentlyAutoLearnedSkillIds ?? []),
+      ],
       unlockedSkillIds: masteryIds,
       masterySkillIds: masteryIds,
+      pendingRandomSkillOffers: Array.isArray(member.pendingRandomSkillOffers)
+        ? member.pendingRandomSkillOffers.map((o) => [...o])
+        : [],
       upgradedSkillIds: [...(member.upgradedSkillIds ?? [])],
-      pendingSkillMilestones: [...member.pendingSkillMilestones],
+      pendingSkillMilestones: [],
       eventBonuses: {
         maxHp: member.bonusMaxHp ?? 0,
         maxMana: member.bonusMaxMana ?? 0,
@@ -1208,8 +1207,10 @@ function buildAlliesFromRun(
         resolveLearnedClassSkillIds(
           member.className,
           evo?.id ?? null,
-          member.learnedClassSkillIds
-        )
+          member.learnedClassSkillIds,
+          member.level
+        ),
+        member.level
       ),
       skillCooldowns: {},
       hudHeight: meta.hudHeight,
@@ -1234,8 +1235,8 @@ function spawnUnlockEventEnemies(
   const effectiveRow = Math.max(1, row);
   const rowScale = 1 + Math.max(0, effectiveRow - 1) * 0.085;
   const totalScale = area.statMultiplier * rowScale;
-  const specs = unlockEv.combatMetadata.enemies.slice(0, 3);
-  const slots = ENEMY_SLOTS[specs.length] ?? ENEMY_SLOTS[3];
+  const specs = unlockEv.combatMetadata.enemies.slice(0, MAX_ARENA_ENEMIES);
+  const slots = getEnemySlotPositions(specs.length);
 
   return specs.map((spec, idx) => {
     const def = getEnemyDef(spec.archetypeKey);
@@ -1282,9 +1283,10 @@ function spawnUnlockEventEnemies(
       unspentStatPoints: 0,
       allocatedStats: { ...DEFAULT_ALLOCATED_STATS },
       learnedClassSkillIds: [],
-      pendingClassSkillPicks: 0,
+      recentlyAutoLearnedSkillIds: [],
       unlockedSkillIds: [],
       masterySkillIds: [],
+      pendingRandomSkillOffers: [],
       upgradedSkillIds: [],
       pendingSkillMilestones: [],
       eventBonuses: {},
@@ -1341,11 +1343,10 @@ function spawnSpecialCombatEnemies(
   const isElite = spec.difficulty === 'elite';
   const hpBoost = isElite ? 1.28 : 1.12;
   const dmgBoost = isElite ? 1.16 : 1.08;
-  const enemyKeys = (spec.enemies.length > 0 ? spec.enemies : [biomeFallback.id]).slice(
-    0,
-    3
-  );
-  const slots = ENEMY_SLOTS[enemyKeys.length] ?? ENEMY_SLOTS[3];
+  const enemyKeys = (
+    spec.enemies.length > 0 ? spec.enemies : [biomeFallback.id]
+  ).slice(0, MAX_ARENA_ENEMIES);
+  const slots = getEnemySlotPositions(enemyKeys.length);
 
   return enemyKeys.map((key, idx) => {
     const def = getEnemyDef(key);
@@ -1397,9 +1398,10 @@ function spawnSpecialCombatEnemies(
       unspentStatPoints: 0,
       allocatedStats: { ...DEFAULT_ALLOCATED_STATS },
       learnedClassSkillIds: [],
-      pendingClassSkillPicks: 0,
+      recentlyAutoLearnedSkillIds: [],
       unlockedSkillIds: [],
       masterySkillIds: [],
+      pendingRandomSkillOffers: [],
       upgradedSkillIds: [],
       pendingSkillMilestones: [],
       eventBonuses: {},
@@ -1556,11 +1558,15 @@ function buildEnemyCombatantFromDef(
     partyScale: number;
     isHard?: boolean;
     isEliteNode?: boolean;
+    isEliteEscort?: boolean;
+    hpMultOverride?: number;
+    dmgMultOverride?: number;
     suffixLabel?: string;
   }
 ): BattleCombatant {
   const isBoss = def.tier === 'boss';
   const isMiniBoss = def.tier === 'elite';
+  const isEliteEscort = Boolean(opts.isEliteEscort && !isBoss && !isMiniBoss);
   const effectiveRow = Math.max(1, opts.row);
 
   // Common monsters scale gently across map rows (1..10); Bosses & Elite mini-bosses use their exact tuned base stats x partyScale!
@@ -1569,8 +1575,10 @@ function buildEnemyCombatantFromDef(
   const hardHpMult = !isBoss && !isMiniBoss && opts.isHard ? 1.12 : 1.0;
   const hardDmgMult = !isBoss && !isMiniBoss && opts.isHard ? 1.08 : 1.0;
 
-  const hpScale = opts.partyScale * rowMult * hardHpMult;
-  const dmgScale = opts.partyScale * rowMult * hardDmgMult;
+  const hpScale =
+    opts.partyScale * rowMult * hardHpMult * (opts.hpMultOverride ?? 1.0);
+  const dmgScale =
+    opts.partyScale * rowMult * hardDmgMult * (opts.dmgMultOverride ?? 1.0);
   const defScale = Math.pow(opts.partyScale, 0.45);
 
   const maxHp = Math.max(15, Math.round(def.maxHp * hpScale));
@@ -1579,7 +1587,7 @@ function buildEnemyCombatantFromDef(
   const defStat = Math.max(2, Math.round(def.def * defScale));
   const resStat = Math.max(2, Math.round(def.res * defScale));
 
-  const xpReward = isBoss
+  const baseXpReward = isBoss
     ? def.baseXp
     : getMonsterXpReward(
         def.baseXp,
@@ -1588,6 +1596,16 @@ function buildEnemyCombatantFromDef(
         opts.act,
         isMiniBoss ? 'elite' : opts.isHard ? 'hard' : 'easy'
       );
+  const xpReward = isEliteEscort
+    ? Math.max(1, Math.round(baseXpReward * 0.7))
+    : baseXpReward;
+
+  const baseGoldReward = Math.round(
+    def.goldReward * (opts.isHard && !isBoss && !isMiniBoss ? 1.25 : 1.0)
+  );
+  const goldReward = isEliteEscort
+    ? Math.max(1, Math.round(baseGoldReward * 0.7))
+    : baseGoldReward;
 
   const namePrefix = !isBoss && !isMiniBoss && opts.isHard ? 'Feroz ' : '';
 
@@ -1615,9 +1633,10 @@ function buildEnemyCombatantFromDef(
     unspentStatPoints: 0,
     allocatedStats: { ...DEFAULT_ALLOCATED_STATS },
     learnedClassSkillIds: [],
-    pendingClassSkillPicks: 0,
+    recentlyAutoLearnedSkillIds: [],
     unlockedSkillIds: [],
     masterySkillIds: [],
+    pendingRandomSkillOffers: [],
     upgradedSkillIds: [],
     pendingSkillMilestones: [],
     eventBonuses: {},
@@ -1634,12 +1653,11 @@ function buildEnemyCombatantFromDef(
     crit: def.crit,
     xpReward,
     xpAwarded: false,
-    goldReward: Math.round(
-      def.goldReward * (opts.isHard && !isBoss && !isMiniBoss ? 1.25 : 1.0)
-    ),
+    goldReward,
     floating: Boolean(def.floating),
     isBoss,
-    isElite: isMiniBoss || Boolean(opts.isEliteNode && !isBoss),
+    isElite: !isEliteEscort && (isMiniBoss || Boolean(opts.isEliteNode && !isBoss)),
+    isEliteEscort,
     isMiniBoss,
     aiPattern: isBoss ? 'boss_guardian' : undefined,
     aiTurnCount: 0,
@@ -1691,19 +1709,20 @@ function spawnEnemiesForNode(
   const validPresetIds = (nodeEncounterIds ?? []).filter((id) =>
     Boolean(ENEMIES_CATALOG[id])
   );
-  if (validPresetIds.length > 0) {
-    const enemyIds = validPresetIds.slice(0, 3);
-    const isBoss = nodeType === 'boss' || difficulty === 'boss';
-    const isElite = difficulty === 'elite' || nodeType === 'elite';
+  const isBoss = nodeType === 'boss' || difficulty === 'boss';
+  const isElite = difficulty === 'elite' || nodeType === 'elite';
+
+  if (validPresetIds.length > 0 && (!isElite || validPresetIds.length >= 3)) {
+    const enemyIds = validPresetIds.slice(0, isElite ? MAX_ARENA_ENEMIES : 3);
     const isHard = difficulty === 'hard';
-    const slots = ENEMY_SLOTS[enemyIds.length] ?? ENEMY_SLOTS[3];
+    const slots = getEnemySlotPositions(enemyIds.length);
 
     if (isBoss) {
       const bossDef = ENEMIES_CATALOG[enemyIds[0]] ?? getBiomeBoss(biomeId);
       return [
         buildEnemyCombatantFromDef(bossDef, {
           id: `enemy-act${act}-${biomeId}-boss-${bossDef.id}`,
-          position: ENEMY_SLOTS[1][0],
+          position: getEnemySlotPositions(1)[0],
           act,
           row: effectiveRow,
           partyScale,
@@ -1723,6 +1742,12 @@ function spawnEnemiesForNode(
       const nextNum = (seen.get(eid) ?? 0) + 1;
       seen.set(eid, nextNum);
 
+      const isMiniBossUnit = isElite && (idx === 0 || def.tier === 'elite');
+      const isEscortUnit = isElite && !isMiniBossUnit;
+      const eliteBalance = isElite
+        ? getEliteBalanceMultipliers(enemyIds.length, def.id, isMiniBossUnit)
+        : null;
+
       return buildEnemyCombatantFromDef(def, {
         id: isElite
           ? `enemy-a${act}-r${effectiveRow}-elite-${idx}-${def.id}`
@@ -1731,17 +1756,20 @@ function spawnEnemiesForNode(
         act,
         row: effectiveRow,
         partyScale,
-        isEliteNode: isElite && idx === 0,
-        isHard,
-        suffixLabel: totalOfType > 1 ? ` ${nextNum}` : '',
+        isEliteNode: isMiniBossUnit,
+        isEliteEscort: isEscortUnit,
+        hpMultOverride: eliteBalance?.hpMult,
+        dmgMultOverride: eliteBalance?.dmgMult,
+        isHard: !isElite && isHard,
+        suffixLabel: totalOfType > 1 ? formatDuplicateEnemySuffix(nextNum) : '',
       });
     });
   }
 
   // 1. Fixed Final Boss of the Biome
-  if (nodeType === 'boss' || difficulty === 'boss') {
+  if (isBoss) {
     const bossDef = getBiomeBoss(biomeId);
-    const slots = ENEMY_SLOTS[1];
+    const slots = getEnemySlotPositions(1);
     return [
       buildEnemyCombatantFromDef(bossDef, {
         id: `enemy-act${act}-${biomeId}-boss-${bossDef.id}`,
@@ -1753,37 +1781,52 @@ function spawnEnemiesForNode(
     ];
   }
 
-  // 2. Elite Node: 1 of the Biome's 2 Mini-Bosses + its thematic Escort(s)!
-  const isElite = difficulty === 'elite' || nodeType === 'elite';
+  // 2. Elite Node: 1 Mini-Boss + 2..4 thematic Biome Escorts (always 3..5 total enemies!)
   if (isElite) {
-    const miniBossPool = biome.miniBossIds;
-    const chosenMiniBossId =
-      miniBossPool[Math.floor(Math.random() * miniBossPool.length)] ??
-      miniBossPool[0];
-    const miniDef =
-      ENEMIES_CATALOG[chosenMiniBossId] ?? ENEMIES_CATALOG.urso_espinhos;
+    const preferredMiniBossId =
+      validPresetIds[0] && biome.miniBossIds.includes(validPresetIds[0])
+        ? validPresetIds[0]
+        : undefined;
+    const generated = generateEliteEncounter(
+      biomeId,
+      act,
+      Math.random,
+      preferredMiniBossId
+    );
+    const enemyIds = generated.enemyIds;
+    const slots = getEnemySlotPositions(enemyIds.length);
 
-    const escortVariants = miniDef.escortVariants ?? [];
-    const chosenEscorts =
-      escortVariants.length > 0
-        ? escortVariants[Math.floor(Math.random() * escortVariants.length)]
-        : [];
-    const enemyIds = [miniDef.id, ...chosenEscorts].slice(0, 3);
-    const slots = ENEMY_SLOTS[enemyIds.length] ?? ENEMY_SLOTS[3];
+    const counts = new Map<string, number>();
+    for (const id of enemyIds) {
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    const seen = new Map<string, number>();
 
     return enemyIds.map((eid, idx) => {
       const eDef = ENEMIES_CATALOG[eid] ?? ENEMIES_CATALOG.rato_clareira;
+      const totalOfType = counts.get(eid) ?? 1;
+      const nextNum = (seen.get(eid) ?? 0) + 1;
+      seen.set(eid, nextNum);
+
+      const isMiniBossUnit = idx === 0 || eDef.tier === 'elite';
+      const isEscortUnit = !isMiniBossUnit;
+      const eliteBalance = getEliteBalanceMultipliers(
+        enemyIds.length,
+        eDef.id,
+        isMiniBossUnit
+      );
+
       return buildEnemyCombatantFromDef(eDef, {
         id: `enemy-a${act}-r${effectiveRow}-elite-${idx}-${eDef.id}`,
         position: slots[idx] ?? slots[0],
         act,
         row: effectiveRow,
         partyScale,
-        isEliteNode: idx === 0,
-        suffixLabel:
-          idx > 0 && enemyIds.filter((x) => x === eid).length > 1
-            ? ` ${idx}`
-            : '',
+        isEliteNode: isMiniBossUnit,
+        isEliteEscort: isEscortUnit,
+        hpMultOverride: eliteBalance.hpMult,
+        dmgMultOverride: eliteBalance.dmgMult,
+        suffixLabel: totalOfType > 1 ? formatDuplicateEnemySuffix(nextNum) : '',
       });
     });
   }
@@ -1796,9 +1839,9 @@ function spawnEnemiesForNode(
   const chosenComp =
     pool[Math.floor(Math.random() * pool.length)] ?? pool[0] ?? ['rato_clareira'];
   const enemyIds = chosenComp.slice(0, 3);
-  const slots = ENEMY_SLOTS[enemyIds.length] ?? ENEMY_SLOTS[3];
+  const slots = getEnemySlotPositions(enemyIds.length);
 
-  // Track duplicate names to append "1", "2" cleanly
+  // Track duplicate names to append Roman numerals (" I", " II") cleanly
   const counts = new Map<string, number>();
   for (const id of enemyIds) {
     counts.set(id, (counts.get(id) ?? 0) + 1);
@@ -1818,7 +1861,7 @@ function spawnEnemiesForNode(
       row: effectiveRow,
       partyScale,
       isHard,
-      suffixLabel: totalOfType > 1 ? ` ${nextNum}` : '',
+      suffixLabel: totalOfType > 1 ? formatDuplicateEnemySuffix(nextNum) : '',
     });
   });
 }
@@ -1884,8 +1927,11 @@ function applyPostCombatSustain(
       evolutionPassiveId: live.evolutionPassiveId ?? null,
       evolutionPassiveDesc: live.evolutionPassiveDesc ?? null,
       learnedClassSkillIds: [...(live.learnedClassSkillIds ?? [])],
-      pendingClassSkillPicks: Math.max(0, live.pendingClassSkillPicks ?? 0),
+      recentlyAutoLearnedSkillIds: [...(live.recentlyAutoLearnedSkillIds ?? [])],
       masterySkillIds: masteryIds,
+      pendingRandomSkillOffers: Array.isArray(live.pendingRandomSkillOffers)
+        ? live.pendingRandomSkillOffers.map((o) => [...o])
+        : [],
       level: live.level,
       xp: live.xp,
       xpToNext: live.xpToNext,
@@ -1893,7 +1939,7 @@ function applyPostCombatSustain(
       allocatedStats: { ...live.allocatedStats },
       unlockedSkillIds: masteryIds,
       upgradedSkillIds: [...live.upgradedSkillIds],
-      pendingSkillMilestones: [...live.pendingSkillMilestones],
+      pendingSkillMilestones: [],
       hp: nextHp,
       maxHp: computed.maxHp,
       mana: nextMana,
@@ -2048,7 +2094,6 @@ export interface BattleStoreState {
     heroId: string,
     statKey: AllocatableStatKey
   ) => Promise<void>;
-  selectMilestoneSkill: (heroId: string, skillId: string) => Promise<void>;
   evolveHero: (heroId: string, evolutionId: string) => Promise<void>;
   commitProgressionChanges: (
     draftsByHeroId: Record<string, HeroProgressionDraft>
@@ -2408,8 +2453,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       evolutionPassiveId: live.evolutionPassiveId ?? null,
       evolutionPassiveDesc: live.evolutionPassiveDesc ?? null,
       learnedClassSkillIds: [...(live.learnedClassSkillIds ?? [])],
-      pendingClassSkillPicks: Math.max(0, live.pendingClassSkillPicks ?? 0),
+      recentlyAutoLearnedSkillIds: [...(live.recentlyAutoLearnedSkillIds ?? [])],
       masterySkillIds: masteryIds,
+      pendingRandomSkillOffers: Array.isArray(live.pendingRandomSkillOffers)
+        ? live.pendingRandomSkillOffers.map((o) => [...o])
+        : [],
       level: live.level,
       xp: live.xp,
       xpToNext: live.xpToNext,
@@ -2417,7 +2465,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       allocatedStats: { ...live.allocatedStats },
       unlockedSkillIds: masteryIds,
       upgradedSkillIds: [...live.upgradedSkillIds],
-      pendingSkillMilestones: [...live.pendingSkillMilestones],
+      pendingSkillMilestones: [],
       hp: live.hp,
       maxHp: live.maxHp,
       mana: live.mana,
@@ -2703,6 +2751,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     }
 
     const levelLogs: CombatLogEntry[] = [...lootLogs];
+    let anyRandomOfferRolled = false;
 
     const updatedAllies = allies.map((hero) => {
       // Lich passive: whenever ANY enemy dies, alive Lich recovers +2 Mana and +15% Max HP!
@@ -2727,11 +2776,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
       const gained =
         lichHp > 0 ? totalXpPool : Math.round(totalXpPool * 0.5);
+      const prevLevel = hero.level;
       let xp = hero.xp + gained;
       let level = hero.level;
       let xpToNext = hero.xpToNext;
       let unspentStatPoints = hero.unspentStatPoints;
-      const pendingMilestones = [...hero.pendingSkillMilestones];
       let levelsGained = 0;
 
       while (xp >= xpToNext) {
@@ -2740,9 +2789,6 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         xpToNext = getXpToNext(level);
         unspentStatPoints += 3;
         levelsGained += 1;
-        if (level % 5 === 0) {
-          pendingMilestones.push(level);
-        }
       }
 
       if (levelsGained === 0) {
@@ -2750,14 +2796,25 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
 
       const normClass = normalizeClassName(hero.className);
-      const classSkillPicksGain = computeClassSkillPicksGain(
-        hero.level,
-        level,
-        hero.learnedClassSkillIds?.length ?? 4,
-        hero.pendingClassSkillPicks ?? 0
+      const prog = applyLevelUpSkillProgression(
+        {
+          className: normClass,
+          evolutionId: hero.evolutionId,
+          level: prevLevel,
+          skills: hero.skills,
+          learnedClassSkillIds: hero.learnedClassSkillIds,
+          recentlyAutoLearnedSkillIds: hero.recentlyAutoLearnedSkillIds,
+          masterySkillIds: hero.masterySkillIds,
+          unlockedSkillIds: hero.unlockedSkillIds,
+          pendingRandomSkillOffers: hero.pendingRandomSkillOffers,
+        },
+        prevLevel,
+        level
       );
-      const nextPendingClassSkillPicks =
-        (hero.pendingClassSkillPicks ?? 0) + classSkillPicksGain;
+      if (prog.newOffersRolledCount > 0) {
+        anyRandomOfferRolled = true;
+      }
+
       const computed = recalculateHeroStats(
         normClass,
         level,
@@ -2777,6 +2834,27 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         lichMana + Math.max(0, computed.maxMana - hero.maxMana)
       );
 
+      const kit = getKitSkillsForHero({
+        className: normClass,
+        evolutionId: hero.evolutionId,
+      });
+      const autoLearnedNames = prog.newlyAutoLearnedSkillIds
+        .map((id) => kit.find((s) => s.id === id)?.name)
+        .filter((n): n is string => Boolean(n));
+
+      const nextMasteryIds = Array.from(
+        new Set([...(hero.masterySkillIds ?? []), ...(hero.unlockedSkillIds ?? [])])
+      );
+      const nextSkills = buildSkillsForHero(
+        normClass,
+        nextMasteryIds,
+        hero.upgradedSkillIds,
+        hero.evolutionId,
+        nextMasteryIds,
+        prog.learnedClassSkillIds,
+        level
+      );
+
       // Golden light column 3D VFX + "LEVEL UP!" floating text above hero
       spawnVfx('heal_buff', hero.position, [hero.position], '#facc15');
       spawnDamagePopup(
@@ -2788,8 +2866,12 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       levelLogs.push(
         makeLog(
           `${hero.name} subiu para o Nível ${level}! (+${levelsGained * 3} pts de status${
-            pendingMilestones.length > hero.pendingSkillMilestones.length
-              ? ' • Nova Habilidade de Marco disponível!'
+            autoLearnedNames.length > 0
+              ? ` • Aprendeu automaticamente: ${autoLearnedNames.join(', ')}`
+              : ''
+          }${
+            prog.newOffersRolledCount > 0
+              ? ' • Nova oferta de Habilidade Aleatória disponível!'
               : ''
           })`,
           'reward'
@@ -2802,8 +2884,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         xp,
         xpToNext,
         unspentStatPoints,
-        pendingClassSkillPicks: nextPendingClassSkillPicks,
-        pendingSkillMilestones: pendingMilestones,
+        learnedClassSkillIds: prog.learnedClassSkillIds,
+        recentlyAutoLearnedSkillIds: prog.recentlyAutoLearnedSkillIds,
+        pendingRandomSkillOffers: prog.pendingRandomSkillOffers,
+        pendingSkillMilestones: [],
+        skills: nextSkills,
         title: `${hero.evolutionName ?? hero.className} Nv.${level}`,
         hp: nextHp,
         maxHp: computed.maxHp,
@@ -2851,7 +2936,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       combatLog: [...s.combatLog, ...levelLogs].slice(-30),
     }));
 
-    syncRunFromAllies();
+    const syncedAfterXp = syncRunFromAllies();
+    if (anyRandomOfferRolled && syncedAfterXp && !getMpBridge().isMultiplayer()) {
+      void persistRun(syncedAfterXp, 'Oferta de habilidade salva');
+    }
   }
 
   /**
@@ -4049,14 +4137,16 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       });
 
       const mp = getMpBridge();
+      const aliveEnemiesForPace = get().enemies.filter((e) => e.hp > 0).length;
+      const aiPaceMs = aliveEnemiesForPace >= 4 ? 550 : 850;
       if (mp.isMultiplayer()) {
-        // In Co-op Multiplayer, ONLY the Host drives monster AI (paced ~850ms for readability)
+        // In Co-op Multiplayer, ONLY the Host drives monster AI (faster ~550ms pace when 4-5 enemies alive!)
         if (!mp.isHost() || hostAiLoopBusy) {
           return;
         }
         hostAiLoopBusy = true;
         try {
-          await delay(850);
+          await delay(aiPaceMs);
           const freshEnemy = findCombatant(currentActor.id);
           if (freshEnemy && freshEnemy.hp > 0 && get().screenPhase === 'battle') {
             await runEnemyAiTurn(freshEnemy);
@@ -4282,8 +4372,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         sustainedAllies.some(
           (a) =>
             a.unspentStatPoints > 0 ||
-            a.pendingSkillMilestones.length > 0 ||
-            (a.pendingClassSkillPicks ?? 0) > 0
+            (a.pendingRandomSkillOffers?.length ?? 0) > 0
         );
 
       if (isCoop) {
@@ -4675,15 +4764,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     );
 
     const aliveCount = enemies.filter((e) => e.hp > 0).length;
-    const maxToAdd = Math.max(0, Math.min(count, 4 - aliveCount));
+    const maxToAdd = Math.max(0, Math.min(count, MAX_ARENA_ENEMIES - aliveCount));
     if (maxToAdd <= 0) return;
 
-    const slotCandidates: Array<[number, number, number]> = [
-      [4.7, 0, -3.2],
-      [4.9, 0, 3.1],
-      [2.6, 0, -1.6],
-      [2.6, 0, 1.7],
-    ];
+    const slotCandidates = getEnemySlotPositions(MAX_ARENA_ENEMIES);
     const usedPositions = enemies.filter((e) => e.hp > 0).map((e) => e.position);
     const freeSlots = slotCandidates.filter(
       (cand) =>
@@ -4701,7 +4785,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         act,
         row,
         partyScale,
-        suffixLabel: maxToAdd > 1 ? ` ${i + 1}` : '',
+        isEliteEscort: get().activeNodeType === 'elite',
+        suffixLabel: maxToAdd > 1 ? formatDuplicateEnemySuffix(i + 1) : '',
       });
       spawned.push(summoned);
       spawnVfx('heal_buff', pos, [pos], '#a855f7');
@@ -5828,7 +5913,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
   }
 
   async function runEnemyAiTurnInner(enemy: BattleCombatant) {
-    await delay(260);
+    const preAliveEnemiesCount = get().enemies.filter((e) => e.hp > 0).length;
+    await delay(preAliveEnemiesCount >= 4 ? 150 : 260);
     set({ phase: 'EXECUTING_ANIMATION' });
 
     const aliveAllies = get().allies.filter((a) => a.hp > 0);
@@ -7707,7 +7793,18 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       // from run.statsJson.party so hero-progression updates are never overwritten by stale combat allies!
       let nextAllies =
         sync.screenPhase === 'battle' && Array.isArray(cs?.allies) && cs.allies.length > 0
-          ? cs.allies
+          ? cs.allies.map((a) => ({
+              ...a,
+              recentlyAutoLearnedSkillIds: Array.isArray(
+                a.recentlyAutoLearnedSkillIds
+              )
+                ? a.recentlyAutoLearnedSkillIds
+                : [],
+              pendingRandomSkillOffers: Array.isArray(a.pendingRandomSkillOffers)
+                ? a.pendingRandomSkillOffers
+                : [],
+              pendingSkillMilestones: [],
+            }))
           : hydratedAllies;
       let nextEnemies: BattleCombatant[] =
         Array.isArray(cs?.enemies) && cs.enemies.length > 0
@@ -8054,6 +8151,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           (e) => e.id === nextActiveId && e.hp > 0
         );
         if (activeEnemy) {
+          const aliveEnemyCount = nextEnemies.filter((e) => e.hp > 0).length;
+          const aiPaceMs = aliveEnemyCount >= 4 ? 550 : 850;
           hostAiLoopBusy = true;
           window.setTimeout(() => {
             void (async () => {
@@ -8071,7 +8170,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
                 hostAiLoopBusy = false;
               }
             })();
-          }, 850);
+          }, aiPaceMs);
         }
       }
 
@@ -8121,10 +8220,27 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     },
 
     closeProgressionModal: () => {
-      const { pendingEventAfterLevelUp } = get();
+      const { pendingEventAfterLevelUp, allies } = get();
       if (pendingEventAfterLevelUp) return; // Must confirm LevelUpModal before advancing to Event
       sound.playClick();
-      set({ progressionModalOpen: false });
+      const hadAutoLearned = allies.some(
+        (a) => (a.recentlyAutoLearnedSkillIds?.length ?? 0) > 0
+      );
+      if (hadAutoLearned) {
+        set({
+          progressionModalOpen: false,
+          allies: allies.map((a) => ({
+            ...a,
+            recentlyAutoLearnedSkillIds: [],
+          })),
+        });
+        const synced = syncRunFromAllies();
+        if (synced && !getMpBridge().isMultiplayer()) {
+          void persistRun(synced);
+        }
+      } else {
+        set({ progressionModalOpen: false });
+      }
     },
 
     allocateStatPoint: async (heroId: string, statKey: AllocatableStatKey) => {
@@ -8181,64 +8297,6 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
     },
 
-    selectMilestoneSkill: async (heroId: string, skillId: string) => {
-      const { allies, run } = get();
-      if (!run) return;
-      const hero = allies.find((a) => a.id === heroId);
-      if (!hero || hero.pendingSkillMilestones.length === 0) return;
-
-      const normClass = normalizeClassName(hero.className);
-      const classPool = getUnlockableSkillsForClass(normClass);
-      const validSkill = classPool.find((s) => s.id === skillId);
-      if (!validSkill) return;
-
-      sound.playMagic();
-
-      const alreadyUnlocked = hero.unlockedSkillIds.includes(skillId);
-      const nextUnlocked = alreadyUnlocked
-        ? [...hero.unlockedSkillIds]
-        : [...hero.unlockedSkillIds, skillId];
-      const nextUpgraded = alreadyUnlocked
-        ? [...hero.upgradedSkillIds, skillId]
-        : [...hero.upgradedSkillIds];
-      const nextPending = hero.pendingSkillMilestones.slice(1);
-
-      const nextSkills = buildSkillsForHero(
-        normClass,
-        nextUnlocked,
-        nextUpgraded,
-        hero.evolutionId,
-        nextUnlocked,
-        hero.learnedClassSkillIds
-      );
-
-      updateCombatant(hero.id, (c) => ({
-        ...c,
-        unlockedSkillIds: nextUnlocked,
-        masterySkillIds: nextUnlocked,
-        upgradedSkillIds: nextUpgraded,
-        pendingSkillMilestones: nextPending,
-        skills: nextSkills,
-      }));
-
-      set((s) => ({
-        combatLog: [
-          ...s.combatLog,
-          makeLog(
-            alreadyUnlocked
-              ? `${hero.name} aprimorou ${validSkill.name} (+20% poder)!`
-              : `${hero.name} desbloqueou a habilidade ${validSkill.name}!`,
-            'reward'
-          ),
-        ].slice(-30),
-      }));
-
-      const synced = syncRunFromAllies();
-      if (synced) {
-        await persistRun(synced, 'Habilidade salva no NeonDB');
-      }
-    },
-
     evolveHero: async (heroId: string, evolutionId: string) => {
       const { allies, run } = get();
       if (!run) return;
@@ -8275,9 +8333,82 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
       const updatedAllies = allies.map((hero) => {
         const draft = draftsByHeroId[hero.id];
-        if (!draft) return hero;
+        const hadAutoLearned = (hero.recentlyAutoLearnedSkillIds?.length ?? 0) > 0;
+        if (!draft) {
+          return hadAutoLearned
+            ? { ...hero, recentlyAutoLearnedSkillIds: [] }
+            : hero;
+        }
 
         const normClass = normalizeClassName(hero.className);
+        const nextLearnedClass = resolveLearnedClassSkillIds(
+          normClass,
+          hero.evolutionId,
+          hero.learnedClassSkillIds,
+          hero.level
+        );
+        const nextMastery = Array.from(
+          new Set([
+            ...(hero.masterySkillIds ?? []),
+            ...(hero.unlockedSkillIds ?? []),
+          ])
+        );
+        const nextOffers = Array.isArray(hero.pendingRandomSkillOffers)
+          ? hero.pendingRandomSkillOffers.map((o) => [...o])
+          : [];
+        let workingUnspentPoints = hero.unspentStatPoints;
+
+        // 1) Apply Level 5+ Global Random Skill Decisions FIRST (so skip_for_stat_point +1 can be spent right away!)
+        const decisions = draft.randomSkillDecisions ?? [];
+        for (const decision of decisions) {
+          if (!decision || nextOffers.length === 0) break;
+          const currentOffer = nextOffers[0] ?? [];
+          if (decision.chosenSkillId === 'skip_for_stat_point') {
+            nextOffers.shift();
+            workingUnspentPoints += 1;
+            anyChange = true;
+            logs.push(
+              makeLog(
+                `${hero.name} recusou a oferta aleatória e ganhou +1 Ponto de Status!`,
+                'reward'
+              )
+            );
+          } else if (currentOffer.includes(decision.chosenSkillId)) {
+            const poolSkill = findGlobalRandomSkillById(decision.chosenSkillId);
+            if (!poolSkill) break;
+            if (
+              !nextMastery.includes(poolSkill.id) &&
+              !nextLearnedClass.includes(poolSkill.id)
+            ) {
+              if (nextMastery.length >= MAX_MASTERY_SKILLS) {
+                const repIdx = decision.replaceMasterySkillId
+                  ? nextMastery.indexOf(decision.replaceMasterySkillId)
+                  : -1;
+                if (repIdx === -1) break;
+                const oldSkill = findGlobalRandomSkillById(nextMastery[repIdx]);
+                nextMastery[repIdx] = poolSkill.id;
+                logs.push(
+                  makeLog(
+                    `${hero.name} substituiu ${oldSkill?.name ?? 'habilidade'} por ${poolSkill.name} (${poolSkill.originClassName})!`,
+                    'reward'
+                  )
+                );
+              } else {
+                nextMastery.push(poolSkill.id);
+                logs.push(
+                  makeLog(
+                    `${hero.name} aprendeu a habilidade aleatória ${poolSkill.name} (${poolSkill.originClassName})!`,
+                    'reward'
+                  )
+                );
+              }
+              nextOffers.shift();
+              anyChange = true;
+            }
+          }
+        }
+
+        // 2) Apply Stat Allocations
         const rawDeltas = draft.statDeltas;
         const deltaVit = Math.max(0, Math.floor(rawDeltas.vit ?? 0));
         const deltaStr = Math.max(0, Math.floor(rawDeltas.str ?? 0));
@@ -8287,7 +8418,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         const totalSpent =
           deltaVit + deltaStr + deltaInt + deltaFort + deltaAgi;
 
-        const validSpent = totalSpent <= hero.unspentStatPoints ? totalSpent : 0;
+        const validSpent = totalSpent <= workingUnspentPoints ? totalSpent : 0;
         const nextAllocated: AllocatedStats =
           validSpent > 0
             ? {
@@ -8317,68 +8448,6 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           hero.hp > 0 ? Math.min(computed.maxHp, hero.hp + hpDelta) : hero.hp;
         const nextMana = Math.min(computed.maxMana, hero.mana + manaDelta);
 
-        // Apply class skill picks (Levels 2, 3, 4)
-        const fullCoreKit = getFullCoreSkillKit(normClass, hero.evolutionId);
-        const nextLearnedClass = resolveLearnedClassSkillIds(
-          normClass,
-          hero.evolutionId,
-          hero.learnedClassSkillIds
-        );
-        let nextPendingClassPicks = Math.max(0, hero.pendingClassSkillPicks ?? 0);
-        const chosenClassIds = (draft.selectedClassSkillIds ?? []).slice(
-          0,
-          nextPendingClassPicks
-        );
-        for (const skillId of chosenClassIds) {
-          if (nextPendingClassPicks <= 0) break;
-          const validCore = fullCoreKit.find((s) => s.id === skillId);
-          if (!validCore || nextLearnedClass.includes(skillId)) continue;
-          nextLearnedClass.push(skillId);
-          nextPendingClassPicks -= 1;
-          anyChange = true;
-          logs.push(
-            makeLog(
-              `${hero.name} aprendeu a habilidade de classe ${validCore.name}!`,
-              'reward'
-            )
-          );
-        }
-
-        // Apply milestone skill selections
-        const classPool = getUnlockableSkillsForClass(normClass);
-        const nextUnlocked = [...hero.unlockedSkillIds];
-        const nextUpgraded = [...hero.upgradedSkillIds];
-        const nextPending = [...hero.pendingSkillMilestones];
-
-        const chosenIds = (draft.selectedMilestoneSkillIds ?? []).slice(
-          0,
-          nextPending.length
-        );
-        for (const skillId of chosenIds) {
-          const validSkill = classPool.find((s) => s.id === skillId);
-          if (!validSkill || nextPending.length === 0) continue;
-          const alreadyOwned = nextUnlocked.includes(skillId);
-          if (alreadyOwned) {
-            nextUpgraded.push(skillId);
-            logs.push(
-              makeLog(
-                `${hero.name} aprimorou ${validSkill.name} (+20% poder)!`,
-                'reward'
-              )
-            );
-          } else {
-            nextUnlocked.push(skillId);
-            logs.push(
-              makeLog(
-                `${hero.name} aprendeu a habilidade ${validSkill.name}!`,
-                'reward'
-              )
-            );
-          }
-          nextPending.shift();
-          anyChange = true;
-        }
-
         if (validSpent > 0) {
           anyChange = true;
           logs.push(
@@ -8391,25 +8460,30 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           );
         }
 
+        if (hadAutoLearned) {
+          anyChange = true;
+        }
+
         const nextSkills = buildSkillsForHero(
           normClass,
-          nextUnlocked,
-          nextUpgraded,
+          nextMastery,
+          hero.upgradedSkillIds,
           hero.evolutionId,
-          nextUnlocked,
-          nextLearnedClass
+          nextMastery,
+          nextLearnedClass,
+          hero.level
         );
 
         return {
           ...hero,
-          unspentStatPoints: hero.unspentStatPoints - validSpent,
+          unspentStatPoints: workingUnspentPoints - validSpent,
           allocatedStats: nextAllocated,
           learnedClassSkillIds: nextLearnedClass,
-          pendingClassSkillPicks: nextPendingClassPicks,
-          unlockedSkillIds: nextUnlocked,
-          masterySkillIds: nextUnlocked,
-          upgradedSkillIds: nextUpgraded,
-          pendingSkillMilestones: nextPending,
+          recentlyAutoLearnedSkillIds: [],
+          unlockedSkillIds: [...nextMastery],
+          masterySkillIds: nextMastery,
+          pendingRandomSkillOffers: nextOffers,
+          pendingSkillMilestones: [],
           skills: nextSkills,
           hp: nextHp,
           maxHp: computed.maxHp,
@@ -9532,11 +9606,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       } else {
         const xpBonus = Math.round(35 * area.statMultiplier);
         nextAllies = allies.map((hero) => {
+          const prevLevel = hero.level;
           let xp = hero.xp + xpBonus;
           let level = hero.level;
           let xpToNext = hero.xpToNext;
           let unspentStatPoints = hero.unspentStatPoints;
-          const pendingMilestones = [...hero.pendingSkillMilestones];
           let levelsGained = 0;
 
           while (xp >= xpToNext) {
@@ -9545,18 +9619,27 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             xpToNext = getXpToNext(level);
             unspentStatPoints += 3;
             levelsGained += 1;
-            if (level % 5 === 0) {
-              pendingMilestones.push(level);
-            }
           }
 
           const normClass = normalizeClassName(hero.className);
-          const campClassPicksGain = computeClassSkillPicksGain(
-            hero.level,
-            level,
-            hero.learnedClassSkillIds?.length ?? 4,
-            hero.pendingClassSkillPicks ?? 0
-          );
+          const prog =
+            levelsGained > 0
+              ? applyLevelUpSkillProgression(
+                  {
+                    className: normClass,
+                    evolutionId: hero.evolutionId,
+                    level: prevLevel,
+                    skills: hero.skills,
+                    learnedClassSkillIds: hero.learnedClassSkillIds,
+                    recentlyAutoLearnedSkillIds: hero.recentlyAutoLearnedSkillIds,
+                    masterySkillIds: hero.masterySkillIds,
+                    unlockedSkillIds: hero.unlockedSkillIds,
+                    pendingRandomSkillOffers: hero.pendingRandomSkillOffers,
+                  },
+                  prevLevel,
+                  level
+                )
+              : null;
           const computed = recalculateHeroStats(
             normClass,
             level,
@@ -9579,6 +9662,23 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             computed.maxMana,
             hero.mana + Math.round(computed.maxMana * 0.7)
           );
+          const nextLearned = prog
+            ? prog.learnedClassSkillIds
+            : hero.learnedClassSkillIds;
+          const nextMastery = Array.from(
+            new Set([...(hero.masterySkillIds ?? []), ...(hero.unlockedSkillIds ?? [])])
+          );
+          const nextSkills = prog
+            ? buildSkillsForHero(
+                normClass,
+                nextMastery,
+                hero.upgradedSkillIds,
+                hero.evolutionId,
+                nextMastery,
+                nextLearned,
+                level
+              )
+            : hero.skills;
 
           return {
             ...hero,
@@ -9586,10 +9686,16 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             xp,
             xpToNext,
             unspentStatPoints,
-            pendingClassSkillPicks:
-              (hero.pendingClassSkillPicks ?? 0) + campClassPicksGain,
-            pendingSkillMilestones: pendingMilestones,
-            title: `${hero.className} Nv.${level}`,
+            learnedClassSkillIds: nextLearned,
+            recentlyAutoLearnedSkillIds: prog
+              ? prog.recentlyAutoLearnedSkillIds
+              : hero.recentlyAutoLearnedSkillIds,
+            pendingRandomSkillOffers: prog
+              ? prog.pendingRandomSkillOffers
+              : hero.pendingRandomSkillOffers,
+            pendingSkillMilestones: [],
+            skills: nextSkills,
+            title: `${hero.evolutionName ?? hero.className} Nv.${level}`,
             hp: nextHp,
             maxHp: computed.maxHp,
             mana: nextMana,
@@ -9639,8 +9745,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       const hasPendingProgression = allies.some(
         (a) =>
           a.unspentStatPoints > 0 ||
-          a.pendingSkillMilestones.length > 0 ||
-          (a.pendingClassSkillPicks ?? 0) > 0
+          (a.pendingRandomSkillOffers?.length ?? 0) > 0
       );
       if (hasPendingProgression) {
         set({
@@ -10311,11 +10416,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             h.mana = Math.max(0, Math.min(h.maxMana, h.mana + delta));
           }
           if (eff.xpDelta && eff.xpDelta > 0) {
+            const prevLevel = h.level;
             let xp = h.xp + eff.xpDelta;
             let level = h.level;
             let xpToNext = h.xpToNext || getXpToNext(level);
             let unspent = h.unspentStatPoints;
-            const milestones = [...h.pendingSkillMilestones];
             let leveled = false;
             while (xp >= xpToNext) {
               xp -= xpToNext;
@@ -10323,22 +10428,34 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
               xpToNext = getXpToNext(level);
               unspent += 3;
               leveled = true;
-              if (level % 5 === 0) milestones.push(level);
             }
             if (leveled) {
-              const evClassPicksGain = computeClassSkillPicksGain(
-                h.level,
-                level,
-                h.learnedClassSkillIds?.length ?? 4,
-                h.pendingClassSkillPicks ?? 0
+              const normClass = normalizeClassName(h.className);
+              const prog = applyLevelUpSkillProgression(
+                {
+                  className: normClass,
+                  evolutionId: h.evolutionId,
+                  level: prevLevel,
+                  skills: h.skills,
+                  learnedClassSkillIds: h.learnedClassSkillIds,
+                  recentlyAutoLearnedSkillIds: h.recentlyAutoLearnedSkillIds,
+                  masterySkillIds: h.masterySkillIds,
+                  unlockedSkillIds: h.unlockedSkillIds,
+                  pendingRandomSkillOffers: h.pendingRandomSkillOffers,
+                },
+                prevLevel,
+                level
               );
               const rec = recalculateHeroStats(
-                normalizeClassName(h.className),
+                normClass,
                 level,
                 h.allocatedStats,
                 h.eventBonuses,
                 h.evolutionId,
                 h.equipment
+              );
+              const nextMastery = Array.from(
+                new Set([...(h.masterySkillIds ?? []), ...(h.unlockedSkillIds ?? [])])
               );
               h = {
                 ...h,
@@ -10346,9 +10463,19 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
                 xp,
                 xpToNext,
                 unspentStatPoints: unspent,
-                pendingClassSkillPicks:
-                  (h.pendingClassSkillPicks ?? 0) + evClassPicksGain,
-                pendingSkillMilestones: milestones,
+                learnedClassSkillIds: prog.learnedClassSkillIds,
+                recentlyAutoLearnedSkillIds: prog.recentlyAutoLearnedSkillIds,
+                pendingRandomSkillOffers: prog.pendingRandomSkillOffers,
+                pendingSkillMilestones: [],
+                skills: buildSkillsForHero(
+                  normClass,
+                  nextMastery,
+                  h.upgradedSkillIds,
+                  h.evolutionId,
+                  nextMastery,
+                  prog.learnedClassSkillIds,
+                  level
+                ),
                 maxHp: rec.maxHp,
                 hp:
                   h.hp > 0

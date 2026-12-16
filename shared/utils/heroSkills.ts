@@ -2,6 +2,23 @@ import { getBaseClassByName } from '../data/classes.js';
 import { findEvolutionById } from '../data/evolutions.js';
 import type { SharedCombatSkill } from '../data/unlockableSkills.js';
 
+export interface HeroKitReference {
+  className: string;
+  evolutionId?: string | null;
+}
+
+/**
+ * Deterministic 4-skill core kit for a hero:
+ * Returns `evolution.skills` if `hero.evolutionId` exists, otherwise `classDef.skills`.
+ */
+export function getKitSkillsForHero(hero: HeroKitReference): SharedCombatSkill[] {
+  const evo = findEvolutionById(hero.evolutionId);
+  if (evo) {
+    return evo.skills.map((s) => ({ ...s, isEvolutionSkill: true }));
+  }
+  return getBaseClassByName(hero.className).skills.map((s) => ({ ...s }));
+}
+
 /**
  * Returns the full 4-skill core kit for a hero's current base class or evolution.
  */
@@ -9,11 +26,7 @@ export function getFullCoreSkillKit(
   className: string,
   evolutionId?: string | null
 ): SharedCombatSkill[] {
-  const evo = findEvolutionById(evolutionId);
-  if (evo) {
-    return evo.skills.map((s) => ({ ...s, isEvolutionSkill: true }));
-  }
-  return getBaseClassByName(className).skills.map((s) => ({ ...s }));
+  return getKitSkillsForHero({ className, evolutionId });
 }
 
 /**
@@ -25,81 +38,66 @@ export function getStarterClassSkillIds(className: string): string[] {
 }
 
 /**
+ * Deterministic fixed skill IDs for a given level L:
+ * - Level 1: [kit[0].id]
+ * - Level 2: [kit[0].id, kit[1].id]
+ * - Level 3: [kit[0].id, kit[1].id, kit[2].id]
+ * - Level 4+: all 4 kit skill IDs
+ */
+export function getAutoLearnedKitSkillIdsForLevel(
+  hero: HeroKitReference,
+  level: number
+): string[] {
+  const kit = getKitSkillsForHero(hero);
+  const count = Math.max(1, Math.min(kit.length, Math.floor(level || 1)));
+  return kit.slice(0, count).map((s) => s.id);
+}
+
+/**
  * Resolves the active learned class/evolution skill IDs for a hero:
- * - If `rawLearnedIds` is `undefined` (legacy run saved in NeonDB before this update),
- *   falls back to all 4 skills in the current kit for full backward compatibility.
- * - Otherwise, returns only the valid learned skill IDs in the current kit (always guaranteeing kit[0]).
+ * - When `heroLevel` is provided, guarantees deterministic fixed-order unlocking
+ *   of `kit.slice(0, Math.min(heroLevel, 4))` (migrating any legacy saves cleanly).
+ * - If `rawLearnedIds` is `undefined` and `heroLevel` is omitted, falls back to all 4 skills.
  */
 export function resolveLearnedClassSkillIds(
   className: string,
   evolutionId: string | null | undefined,
-  rawLearnedIds: string[] | undefined
+  rawLearnedIds: string[] | undefined,
+  heroLevel?: number
 ): string[] {
   const kit = getFullCoreSkillKit(className, evolutionId);
   const kitIds = kit.map((s) => s.id);
   if (kitIds.length === 0) return [];
+
+  if (typeof heroLevel === 'number' && Number.isFinite(heroLevel)) {
+    const expectedCount = Math.max(1, Math.min(kitIds.length, Math.floor(heroLevel)));
+    return kitIds.slice(0, expectedCount);
+  }
 
   if (rawLearnedIds === undefined) {
     return kitIds;
   }
 
   const kitSet = new Set(kitIds);
-  const valid = Array.from(new Set(rawLearnedIds.filter((id) => kitSet.has(id))));
-  if (valid.length === 0) {
-    return [kitIds[0]];
-  }
-  if (!valid.includes(kitIds[0])) {
-    valid.unshift(kitIds[0]);
-  }
-  return valid;
+  const validSet = new Set(rawLearnedIds.filter((id) => kitSet.has(id)));
+  validSet.add(kitIds[0]);
+  // Preserve fixed kit order
+  return kitIds.filter((id) => validSet.has(id));
 }
 
 /**
- * Computes how many NEW `pendingClassSkillPicks` a hero earns when advancing from
- * `prevLevel` to `nextLevel` (grants +1 at levels 2, 3, and 4, capped by remaining unlearned kit skills).
- */
-export function computeClassSkillPicksGain(
-  prevLevel: number,
-  nextLevel: number,
-  learnedCount: number,
-  currentPendingPicks: number,
-  kitSize = 4
-): number {
-  let earned = 0;
-  for (let lv = prevLevel + 1; lv <= nextLevel; lv++) {
-    if (lv >= 2 && lv <= 4) {
-      earned += 1;
-    }
-  }
-  const remainingUnlearned = Math.max(
-    0,
-    kitSize - learnedCount - Math.max(0, currentPendingPicks)
-  );
-  return Math.min(earned, remainingUnlearned);
-}
-
-/**
- * Maps a hero's learned base skills to their equivalent evolution skills upon mid-run evolution:
- * - Legacy runs (`prevLearnedIds === undefined`) or Level 4+ heroes receive all 4 evolution skills.
- * - Heroes evolving before Level 4 receive `evolution.skills.slice(0, unlockedCount)`, and future
- *   `pendingClassSkillPicks` will offer the remaining unlearned skills from `evolution.skills`.
+ * Maps a hero's learned kit skills upon mid-run evolution at level `L`:
+ * Strictly returns `evolution.skills.slice(0, Math.min(L, 4))` so heroes evolving
+ * before Level 4 automatically learn the remaining evolution skills at Levels 2..4.
  */
 export function mapLearnedSkillsOnEvolution(
   evolutionId: string,
-  prevLearnedIds: string[] | undefined,
+  _prevLearnedIds: string[] | undefined,
   heroLevel: number
 ): string[] {
   const evo = findEvolutionById(evolutionId);
-  if (!evo) return prevLearnedIds ?? [];
+  if (!evo) return _prevLearnedIds ?? [];
 
-  if (
-    prevLearnedIds === undefined ||
-    heroLevel >= 4 ||
-    prevLearnedIds.length >= evo.skills.length
-  ) {
-    return evo.skills.map((s) => s.id);
-  }
-
-  const count = Math.max(1, Math.min(evo.skills.length, prevLearnedIds.length));
+  const count = Math.max(1, Math.min(evo.skills.length, Math.floor(heroLevel || 1)));
   return evo.skills.slice(0, count).map((s) => s.id);
 }

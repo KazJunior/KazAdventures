@@ -8,6 +8,7 @@ import {
   AlertTriangle,
   Clock,
   Crosshair,
+  Crown,
   Droplets,
   Flame,
   Heart,
@@ -365,6 +366,7 @@ export interface CombatantModelProps {
   canTarget: boolean;
   isOwnedByMe?: boolean;
   hideFloatingBar?: boolean;
+  compactBar?: boolean;
   onSelect?: (id: string) => void;
   onHoverChange?: (id: string | null) => void;
 }
@@ -562,6 +564,7 @@ function CombatantModelInner({
   canTarget,
   isOwnedByMe = false,
   hideFloatingBar = false,
+  compactBar = false,
   onSelect,
   onHoverChange,
   resolvedModelPath,
@@ -1122,12 +1125,27 @@ function CombatantModelInner({
       )}
 
       {/* Compact Non-Overlapping Floating <Html> Bar + Status Row Above Name */}
-      {!isDead && !hideFloatingBar && (
+      {!isDead && !hideFloatingBar && (() => {
+        const isEliteLeader = Boolean(
+          !combatant.isBoss && (combatant.isMiniBoss || combatant.isElite)
+        );
+        const barWidthClass = compactBar
+          ? 'w-[104px] px-1 py-0.5'
+          : isEliteLeader
+          ? 'w-[136px] px-1.5 py-1'
+          : 'w-[128px] px-1.5 py-1';
+        return (
         <Html
           position={[0, barYOffset, 0]}
           center
-          distanceFactor={13.5}
-          zIndexRange={isBarHighlighted ? [10, 6] : [5, 0]}
+          distanceFactor={compactBar ? 12.2 : 13.5}
+          zIndexRange={
+            isBarHighlighted
+              ? [12, 7]
+              : isEliteLeader
+              ? [8, 5]
+              : [5, 0]
+          }
           style={{ pointerEvents: 'none' }}
         >
           <div className="pointer-events-none select-none flex flex-col items-center gap-0.5">
@@ -1148,7 +1166,11 @@ function CombatantModelInner({
 
             {/* Status Icons aligned in a mini row above the name */}
             {combatant.statuses.length > 0 && (
-              <div className="flex flex-wrap items-center justify-center gap-0.5 max-w-[132px]">
+              <div
+                className={`flex flex-wrap items-center justify-center gap-0.5 ${
+                  compactBar ? 'max-w-[108px]' : 'max-w-[136px]'
+                }`}
+              >
                 {combatant.statuses.map((st) => (
                   <StatusBadge key={st.type} status={st} />
                 ))}
@@ -1156,13 +1178,15 @@ function CombatantModelInner({
             )}
 
             <div
-              className={`w-[128px] rounded-md border px-1.5 py-1 backdrop-blur-md transition-all duration-150 ${
+              className={`${barWidthClass} rounded-md border backdrop-blur-md transition-all duration-150 ${
                 isHovered && canTarget
                   ? 'border-amber-300 bg-slate-950/94 ring-1 ring-amber-300/60 shadow-[0_0_14px_rgba(251,191,36,0.35)] scale-105'
                   : isActiveTurn
                   ? 'border-emerald-300/95 bg-slate-950/92 ring-1 ring-emerald-400/50 shadow-[0_0_12px_rgba(52,211,153,0.3)] scale-[1.03]'
                   : isOwnedByMe
                   ? 'border-sky-400/75 bg-slate-950/82 ring-1 ring-sky-400/25 shadow-md'
+                  : isEliteLeader
+                  ? 'border-rose-400/85 bg-rose-950/75 ring-1 ring-amber-400/40 shadow-[0_0_12px_rgba(225,29,72,0.35)]'
                   : isSelected && combatant.team === 'enemy'
                   ? 'border-rose-400/95 bg-slate-950/90 shadow-lg'
                   : 'border-slate-700/60 bg-slate-950/64 shadow-md'
@@ -1171,13 +1195,17 @@ function CombatantModelInner({
               {/* Name in 1 truncated line (shows Class • @owner in Multiplayer) */}
               <div className="flex items-center justify-between gap-1 mb-0.5">
                 <span
-                  className={`truncate text-[9.5px] font-bold leading-tight ${
+                  className={`truncate ${
+                    compactBar ? 'text-[8.5px]' : 'text-[9.5px]'
+                  } font-bold leading-tight ${
                     combatant.team === 'ally'
                       ? isActiveTurn
                         ? 'text-emerald-200'
                         : isOwnedByMe
                         ? 'text-sky-200'
                         : 'text-emerald-100/90'
+                      : isEliteLeader
+                      ? 'text-amber-100'
                       : 'text-rose-100/95'
                   }`}
                   style={
@@ -1191,12 +1219,14 @@ function CombatantModelInner({
                     : combatant.evolutionName ?? combatant.name}
                 </span>
                 {combatant.isBoss ? (
-                  <span className="shrink-0 rounded bg-amber-500/25 px-1 text-[7.5px] font-black text-amber-300 leading-tight">
+                  <span className="shrink-0 inline-flex items-center gap-0.5 rounded bg-amber-500/25 px-1 text-[7.5px] font-black text-amber-300 leading-tight">
+                    <Crown className="h-2 w-2 text-amber-300" />
                     BOSS
                   </span>
                 ) : (
-                  combatant.isElite && (
-                    <span className="shrink-0 rounded bg-rose-600/35 border border-rose-400/60 px-1 text-[7px] font-black text-rose-200 leading-tight">
+                  isEliteLeader && (
+                    <span className="shrink-0 inline-flex items-center gap-0.5 rounded bg-rose-600/40 border border-amber-400/65 px-1 text-[7px] font-black text-amber-200 leading-tight">
+                      <Crown className="h-2 w-2 text-amber-300" />
                       ELITE
                     </span>
                   )
@@ -1204,9 +1234,17 @@ function CombatantModelInner({
               </div>
 
               {/* Stacked Red HP Bar + White/Yellow Shield Segment */}
-              <div className="relative h-[10px] w-full rounded-full bg-slate-900/95 border border-slate-700/80 overflow-hidden">
+              <div
+                className={`relative ${
+                  compactBar ? 'h-[8.5px]' : 'h-[10px]'
+                } w-full rounded-full bg-slate-900/95 border border-slate-700/80 overflow-hidden`}
+              >
                 <div
-                  className="h-full bg-gradient-to-r from-red-600 to-rose-500 transition-all duration-300"
+                  className={`h-full transition-all duration-300 ${
+                    isEliteLeader
+                      ? 'bg-gradient-to-r from-rose-700 via-red-500 to-amber-500'
+                      : 'bg-gradient-to-r from-red-600 to-rose-500'
+                  }`}
                   style={{ width: `${hpPct}%` }}
                 />
                 {shieldPct > 0 && (
@@ -1215,7 +1253,11 @@ function CombatantModelInner({
                     style={{ width: `${shieldPct}%`, opacity: 0.85 }}
                   />
                 )}
-                <span className="absolute inset-0 flex items-center justify-center text-[7.5px] font-mono font-bold text-white leading-none drop-shadow-[0_1px_2px_rgba(0,0,0,0.98)]">
+                <span
+                  className={`absolute inset-0 flex items-center justify-center ${
+                    compactBar ? 'text-[6.8px]' : 'text-[7.5px]'
+                  } font-mono font-bold text-white leading-none drop-shadow-[0_1px_2px_rgba(0,0,0,0.98)]`}
+                >
                   {combatant.hp}/{combatant.maxHp}
                   {combatant.shield > 0 ? `+${combatant.shield}` : ''}
                 </span>
@@ -1223,7 +1265,11 @@ function CombatantModelInner({
 
               {/* Stacked Blue Mana Bar */}
               {combatant.maxMana > 0 && (
-                <div className="relative mt-0.5 h-[8px] w-full rounded-full bg-slate-900/95 border border-slate-700/70 overflow-hidden">
+                <div
+                  className={`relative mt-0.5 ${
+                    compactBar ? 'h-[6.5px]' : 'h-[8px]'
+                  } w-full rounded-full bg-slate-900/95 border border-slate-700/70 overflow-hidden`}
+                >
                   <div
                     className="h-full bg-gradient-to-r from-blue-600 to-sky-400 transition-all duration-300"
                     style={{ width: `${manaPct}%` }}
@@ -1236,7 +1282,8 @@ function CombatantModelInner({
             </div>
           </div>
         </Html>
-      )}
+        );
+      })()}
     </group>
   );
 }

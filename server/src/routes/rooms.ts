@@ -21,11 +21,14 @@ import {
 } from '../lib/pusher.js';
 import { getPlayerUnlockedClasses } from '../utils/auth.js';
 import {
-  computeClassSkillPicksGain,
-  getFullCoreSkillKit,
   mapLearnedSkillsOnEvolution,
   resolveLearnedClassSkillIds,
 } from '../../../shared/utils/heroSkills.js';
+import {
+  MAX_MASTERY_SKILLS,
+  applyLevelUpSkillProgression,
+  findGlobalRandomSkillById,
+} from '../../../shared/utils/skillPool.js';
 import { unlockRecipeForPlayer } from '../utils/recipes.js';
 import {
   CLASS_TEMPLATES,
@@ -73,17 +76,18 @@ import {
 } from '../../../shared/data/itemsAndCrafting.js';
 import {
   MAP_TOTAL_ROWS,
+  MAX_ARENA_ENEMIES,
+  formatDuplicateEnemySuffix,
   generateAreaMap,
+  generateEliteEncounter,
+  getEliteBalanceMultipliers,
+  getEnemySlotPositions,
   inferNodeDifficulty,
   normalizeMapState,
 } from '../../../shared/utils/mapGenerator.js';
 import {
   EVENTS_CATALOG,
 } from '../../../shared/data/events.js';
-import {
-  findUnlockableSkillById,
-  getUnlockableSkillsForClass,
-} from '../../../shared/data/unlockableSkills.js';
 import {
   UNLOCKABLE_CLASS_IDS,
   createEmptyPublicInventory,
@@ -340,8 +344,17 @@ async function applyBranchingEventEffectToRoom(
     let xp = h.xp;
     let xpToNext = h.xpToNext || getServerXpToNext(level);
     let unspentStatPoints = h.unspentStatPoints;
-    const pendingSkillMilestones = [...(h.pendingSkillMilestones ?? [])];
-    let pendingClassSkillPicks = Math.max(0, h.pendingClassSkillPicks ?? 0);
+    const pendingSkillMilestones: number[] = [];
+    let learnedClassSkillIds = resolveLearnedClassSkillIds(
+      normalizeClassName(h.className),
+      h.evolutionId,
+      h.learnedClassSkillIds,
+      h.level
+    );
+    let recentlyAutoLearnedSkillIds = [...(h.recentlyAutoLearnedSkillIds ?? [])];
+    let pendingRandomSkillOffers = Array.isArray(h.pendingRandomSkillOffers)
+      ? h.pendingRandomSkillOffers.map((o) => [...o])
+      : [];
 
     if (effect.hpPercentDelta && hp > 0) {
       const delta = Math.round(h.maxHp * effect.hpPercentDelta);
@@ -369,9 +382,6 @@ async function applyBranchingEventEffectToRoom(
         level += 1;
         xpToNext = getServerXpToNext(level);
         unspentStatPoints += 3;
-        if (level % 5 === 0) {
-          pendingSkillMilestones.push(level);
-        }
         const computed = recalculateServerHeroStats(
           normalizeClassName(h.className),
           level,
@@ -402,17 +412,23 @@ async function applyBranchingEventEffectToRoom(
         }
       }
       if (level > prevLevel) {
-        const learnedCount = resolveLearnedClassSkillIds(
-          normalizeClassName(h.className),
-          h.evolutionId,
-          h.learnedClassSkillIds
-        ).length;
-        pendingClassSkillPicks += computeClassSkillPicksGain(
+        const prog = applyLevelUpSkillProgression(
+          {
+            className: normalizeClassName(h.className),
+            evolutionId: h.evolutionId,
+            level: prevLevel,
+            learnedClassSkillIds,
+            recentlyAutoLearnedSkillIds,
+            masterySkillIds: h.masterySkillIds,
+            unlockedSkillIds: h.unlockedSkillIds,
+            pendingRandomSkillOffers,
+          },
           prevLevel,
-          level,
-          learnedCount,
-          pendingClassSkillPicks
+          level
         );
+        learnedClassSkillIds = prog.learnedClassSkillIds;
+        recentlyAutoLearnedSkillIds = prog.recentlyAutoLearnedSkillIds;
+        pendingRandomSkillOffers = prog.pendingRandomSkillOffers;
       }
     }
 
@@ -422,7 +438,9 @@ async function applyBranchingEventEffectToRoom(
       xp,
       xpToNext,
       unspentStatPoints,
-      pendingClassSkillPicks,
+      learnedClassSkillIds,
+      recentlyAutoLearnedSkillIds,
+      pendingRandomSkillOffers,
       pendingSkillMilestones,
       hp,
       maxHp,
@@ -578,19 +596,6 @@ function getServerBiomeFallbackEnemy(biomeId: BiomeId): EnemyDefinition {
   );
 }
 
-const SERVER_ENEMY_SLOTS: Record<number, Array<[number, number, number]>> = {
-  1: [[4.2, 0, 0.0]],
-  2: [
-    [3.8, 0, -2.2],
-    [4.6, 0, 2.2],
-  ],
-  3: [
-    [4.5, 0, -3.1],
-    [2.7, 0, 0.1],
-    [4.9, 0, 3.0],
-  ],
-};
-
 function buildServerEnemyInstance(
   def: EnemyDefinition,
   opts: {
@@ -602,6 +607,7 @@ function buildServerEnemyInstance(
     dmgMult?: number;
     isEliteNode?: boolean;
     isMiniBoss?: boolean;
+    isEliteEscort?: boolean;
     customName?: string;
     customTitle?: string;
     bonusGold?: number;
@@ -610,10 +616,12 @@ function buildServerEnemyInstance(
   }
 ): Record<string, unknown> {
   const safeRow = Math.max(1, opts.row);
-  const rowHpScale = 1 + Math.max(0, safeRow - 1) * 0.03;
-  const rowDmgScale = 1 + Math.max(0, safeRow - 1) * 0.025;
   const isBoss = def.tier === 'boss';
-  const isElite = Boolean(opts.isEliteNode || opts.isMiniBoss || def.tier === 'elite');
+  const isMiniBoss = Boolean(opts.isMiniBoss || def.tier === 'elite');
+  const isEliteEscort = Boolean(opts.isEliteEscort && !isBoss && !isMiniBoss);
+  const isElite = Boolean(!isEliteEscort && (opts.isEliteNode || isMiniBoss));
+  const rowHpScale = isBoss || isMiniBoss ? 1.0 : 1 + Math.max(0, safeRow - 1) * 0.04;
+  const rowDmgScale = isBoss || isMiniBoss ? 1.0 : 1 + Math.max(0, safeRow - 1) * 0.04;
   const hpMult = (opts.hpMult ?? 1) * rowHpScale;
   const dmgMult = (opts.dmgMult ?? 1) * rowDmgScale;
 
@@ -623,13 +631,16 @@ function buildServerEnemyInstance(
   const defStat = Math.max(2, Math.round(def.def));
   const resStat = Math.max(2, Math.round(def.res));
   const spd = Math.max(5, Math.round(def.spd));
+  const rewardScale = isEliteEscort ? 0.7 : 1.0;
   const xpBase = Math.max(
     10,
-    Math.round(def.baseXp * (1 + (opts.act - 1) * 0.25) * (opts.xpMult ?? 1))
+    Math.round(
+      def.baseXp * (1 + (opts.act - 1) * 0.25) * (opts.xpMult ?? 1) * rewardScale
+    )
   );
   const goldBase = Math.max(
     5,
-    Math.round(def.goldReward * (1 + (opts.act - 1) * 0.2))
+    Math.round(def.goldReward * (1 + (opts.act - 1) * 0.2) * rewardScale)
   );
   const safeSkills =
     Array.isArray(def.skills) && def.skills.length > 0
@@ -668,9 +679,10 @@ function buildServerEnemyInstance(
     unspentStatPoints: 0,
     allocatedStats: { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
     learnedClassSkillIds: [],
-    pendingClassSkillPicks: 0,
+    recentlyAutoLearnedSkillIds: [],
     unlockedSkillIds: [],
     masterySkillIds: [],
+    pendingRandomSkillOffers: [],
     upgradedSkillIds: [],
     pendingSkillMilestones: [],
     eventBonuses: {},
@@ -691,7 +703,8 @@ function buildServerEnemyInstance(
     floating: Boolean(def.floating),
     isBoss,
     isElite,
-    isMiniBoss: Boolean(opts.isMiniBoss || def.tier === 'elite'),
+    isMiniBoss,
+    isEliteEscort,
     bossPhase: isBoss ? 1 : undefined,
     telegraphedAttack: null,
     tintColor: def.tintColor ?? null,
@@ -746,8 +759,8 @@ function buildServerInitialCombatState(opts: {
   const enemies: Array<Record<string, unknown>> = [];
 
   if (opts.unlockEvent) {
-    const specs = opts.unlockEvent.combatMetadata.enemies.slice(0, 3);
-    const slots = SERVER_ENEMY_SLOTS[specs.length] ?? SERVER_ENEMY_SLOTS[3];
+    const specs = opts.unlockEvent.combatMetadata.enemies.slice(0, MAX_ARENA_ENEMIES);
+    const slots = getEnemySlotPositions(specs.length);
     specs.forEach((spec, idx) => {
       const def = getEnemyDef(spec.archetypeKey);
       if (!def) {
@@ -778,11 +791,10 @@ function buildServerInitialCombatState(opts: {
   } else if (opts.specialCombat) {
     const spec = opts.specialCombat;
     const isElite = spec.difficulty === 'elite';
-    const rawIds = (spec.enemies && spec.enemies.length > 0 ? spec.enemies : [fallbackDef.id]).slice(
-      0,
-      3
-    );
-    const slots = SERVER_ENEMY_SLOTS[rawIds.length] ?? SERVER_ENEMY_SLOTS[3];
+    const rawIds = (
+      spec.enemies && spec.enemies.length > 0 ? spec.enemies : [fallbackDef.id]
+    ).slice(0, MAX_ARENA_ENEMIES);
+    const slots = getEnemySlotPositions(rawIds.length);
     rawIds.forEach((rawId, idx) => {
       const def = getEnemyDef(rawId);
       if (!def) {
@@ -816,7 +828,7 @@ function buildServerInitialCombatState(opts: {
     enemies.push(
       buildServerEnemyInstance(bossDef, {
         id: `enemy-act${act}-${biomeId}-boss-${bossDef.id}`,
-        position: SERVER_ENEMY_SLOTS[1][0],
+        position: getEnemySlotPositions(1)[0],
         act,
         row: safeRow,
         hpMult: 1.0,
@@ -826,21 +838,24 @@ function buildServerInitialCombatState(opts: {
   } else {
     const isElite = opts.nodeType === 'elite' || opts.difficulty === 'elite';
     const isHard = opts.difficulty === 'hard';
-    let ids = (opts.encounterEnemyIds ?? []).slice(0, 3);
-    if (ids.length === 0) {
-      if (isElite) {
-        const mbId = BIOMES[biomeId].miniBossIds[0] ?? fallbackDef.id;
-        const mbDef = getEnemyDef(mbId) ?? fallbackDef;
-        const escorts = mbDef.escortVariants?.[0] ?? [];
-        ids = [mbDef.id, ...escorts].slice(0, 3);
-      } else {
-        const pool = isHard
-          ? BIOMES[biomeId].commonEncounterPools.hard
-          : BIOMES[biomeId].commonEncounterPools.easy;
-        ids = (pool[0] ?? [fallbackDef.id]).slice(0, 3);
-      }
+    let ids = (opts.encounterEnemyIds ?? []).slice(
+      0,
+      isElite ? MAX_ARENA_ENEMIES : 3
+    );
+    if (isElite && ids.length < 3) {
+      const preferredMb =
+        ids[0] && BIOMES[biomeId].miniBossIds.includes(ids[0])
+          ? ids[0]
+          : undefined;
+      ids = generateEliteEncounter(biomeId, act, Math.random, preferredMb)
+        .enemyIds;
+    } else if (!isElite && ids.length === 0) {
+      const pool = isHard
+        ? BIOMES[biomeId].commonEncounterPools.hard
+        : BIOMES[biomeId].commonEncounterPools.easy;
+      ids = (pool[0] ?? [fallbackDef.id]).slice(0, 3);
     }
-    const slots = SERVER_ENEMY_SLOTS[ids.length] ?? SERVER_ENEMY_SLOTS[3];
+    const slots = getEnemySlotPositions(ids.length);
     const counts = new Map<string, number>();
     for (const id of ids) counts.set(id, (counts.get(id) ?? 0) + 1);
     const seen = new Map<string, number>();
@@ -856,6 +871,13 @@ function buildServerInitialCombatState(opts: {
       const totalOfType = counts.get(rawId) ?? 1;
       const nextNum = (seen.get(rawId) ?? 0) + 1;
       seen.set(rawId, nextNum);
+
+      const isMiniBossUnit = isElite && (idx === 0 || resolvedDef.tier === 'elite');
+      const isEscortUnit = isElite && !isMiniBossUnit;
+      const eliteBalance = isElite
+        ? getEliteBalanceMultipliers(ids.length, resolvedDef.id, isMiniBossUnit)
+        : null;
+
       enemies.push(
         buildServerEnemyInstance(resolvedDef, {
           id: isElite
@@ -864,13 +886,22 @@ function buildServerInitialCombatState(opts: {
           position: slots[idx] ?? slots[0],
           act,
           row: safeRow,
-          hpMult: isHard ? 1.12 : 1.0,
-          dmgMult: isHard ? 1.1 : 1.0,
-          isEliteNode: isElite && idx === 0,
-          isMiniBoss: isElite && idx === 0,
+          hpMult: eliteBalance
+            ? eliteBalance.hpMult
+            : isHard
+            ? 1.12
+            : 1.0,
+          dmgMult: eliteBalance
+            ? eliteBalance.dmgMult
+            : isHard
+            ? 1.1
+            : 1.0,
+          isEliteNode: isMiniBossUnit,
+          isMiniBoss: isMiniBossUnit,
+          isEliteEscort: isEscortUnit,
           customName:
             totalOfType > 1
-              ? `${resolvedDef.name} ${nextNum}`
+              ? `${resolvedDef.name}${formatDuplicateEnemySuffix(nextNum)}`
               : resolvedDef.name,
         })
       );
@@ -882,7 +913,7 @@ function buildServerInitialCombatState(opts: {
     enemies.push(
       buildServerEnemyInstance(fallbackDef, {
         id: `enemy-fallback-0-${fallbackDef.id}`,
-        position: SERVER_ENEMY_SLOTS[1][0],
+        position: getEnemySlotPositions(1)[0],
         act,
         row: safeRow,
       })
@@ -1014,7 +1045,6 @@ function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState
   let xp = hero.xp + xpGain;
   let xpToNext = hero.xpToNext || getServerXpToNext(level);
   let unspentStatPoints = hero.unspentStatPoints;
-  const pendingSkillMilestones = [...(hero.pendingSkillMilestones ?? [])];
   let gainedLevels = 0;
 
   while (xp >= xpToNext) {
@@ -1023,25 +1053,37 @@ function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState
     gainedLevels += 1;
     unspentStatPoints += 3;
     xpToNext = getServerXpToNext(level);
-    if (level % 5 === 0) {
-      pendingSkillMilestones.push(level);
-    }
   }
 
   const className = normalizeClassName(hero.className);
-  const learnedCount = resolveLearnedClassSkillIds(
-    className,
-    hero.evolutionId,
-    hero.learnedClassSkillIds
-  ).length;
-  const nextPendingClassSkillPicks =
-    Math.max(0, hero.pendingClassSkillPicks ?? 0) +
-    computeClassSkillPicksGain(
-      prevLevel,
-      level,
-      learnedCount,
-      hero.pendingClassSkillPicks ?? 0
-    );
+  const prog =
+    gainedLevels > 0
+      ? applyLevelUpSkillProgression(
+          {
+            className,
+            evolutionId: hero.evolutionId,
+            level: prevLevel,
+            learnedClassSkillIds: hero.learnedClassSkillIds,
+            recentlyAutoLearnedSkillIds: hero.recentlyAutoLearnedSkillIds,
+            masterySkillIds: hero.masterySkillIds,
+            unlockedSkillIds: hero.unlockedSkillIds,
+            pendingRandomSkillOffers: hero.pendingRandomSkillOffers,
+          },
+          prevLevel,
+          level
+        )
+      : {
+          learnedClassSkillIds: resolveLearnedClassSkillIds(
+            className,
+            hero.evolutionId,
+            hero.learnedClassSkillIds,
+            level
+          ),
+          recentlyAutoLearnedSkillIds: [...(hero.recentlyAutoLearnedSkillIds ?? [])],
+          pendingRandomSkillOffers: Array.isArray(hero.pendingRandomSkillOffers)
+            ? hero.pendingRandomSkillOffers.map((o) => [...o])
+            : [],
+        };
   const computed = recalculateServerHeroStats(
     className,
     level,
@@ -1073,8 +1115,10 @@ function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState
     xp,
     xpToNext,
     unspentStatPoints,
-    pendingClassSkillPicks: nextPendingClassSkillPicks,
-    pendingSkillMilestones,
+    learnedClassSkillIds: prog.learnedClassSkillIds,
+    recentlyAutoLearnedSkillIds: prog.recentlyAutoLearnedSkillIds,
+    pendingRandomSkillOffers: prog.pendingRandomSkillOffers,
+    pendingSkillMilestones: [],
     hp: nextHp,
     maxHp: computed.maxHp,
     mana: Math.min(computed.maxMana, hero.mana),
@@ -1200,6 +1244,12 @@ const combatActionSchema = z.object({
 
 const statKeyEnum = z.enum(['vit', 'str', 'int', 'fort', 'agi']);
 
+const randomSkillPickSchema = z.object({
+  heroId: z.string().min(1),
+  chosenSkillId: z.string().min(1),
+  replaceMasterySkillId: z.string().min(1).optional(),
+});
+
 const heroProgressionSchema = z.object({
   heroSlot: z.number().int().min(0).max(3).optional(),
   heroId: z.string().optional(),
@@ -1213,8 +1263,7 @@ const heroProgressionSchema = z.object({
       agi: z.number().int().min(0).default(0),
     })
     .optional(),
-  classSkillId: z.string().min(1).optional(),
-  milestoneSkillId: z.string().min(1).optional(),
+  randomSkillPicks: z.array(randomSkillPickSchema).optional(),
 });
 
 const voteSchema = z.object({
@@ -2389,52 +2438,146 @@ router.post('/:code/hero-progression', async (req, res, next) => {
       }
 
       const party = [...(run.statsJson.party ?? [])];
-      let targetIdx = -1;
-      if (typeof parsed.data.heroSlot === 'number') {
-        targetIdx = party.findIndex((h) => h.slot === parsed.data.heroSlot);
-        if (targetIdx === -1 && parsed.data.heroSlot < party.length) {
-          targetIdx = parsed.data.heroSlot;
+      const resolveHeroIndex = (
+        heroSlot?: number,
+        heroId?: string
+      ): number => {
+        if (typeof heroSlot === 'number') {
+          const bySlot = party.findIndex((h) => h.slot === heroSlot);
+          if (bySlot !== -1) return bySlot;
+          if (heroSlot >= 0 && heroSlot < party.length) return heroSlot;
+          return -1;
         }
-      } else if (parsed.data.heroId) {
-        const m = /^ally-(\d+)$/.exec(parsed.data.heroId);
-        if (m) {
-          targetIdx = Number(m[1]);
-        } else if (parsed.data.heroId === 'ally-main') {
-          targetIdx = 0;
+        if (heroId) {
+          if (heroId === 'ally-main') return 0;
+          const m = /^(?:ally-(?:member-)?)?(\d+)$/.exec(heroId);
+          if (m) {
+            const slotNum = Number(m[1]);
+            const bySlot = party.findIndex((h) => h.slot === slotNum);
+            if (bySlot !== -1) return bySlot;
+            if (slotNum >= 0 && slotNum < party.length) return slotNum;
+          }
         }
-      }
-
-      if (targetIdx < 0 || targetIdx >= party.length) {
-        res.status(404).json({ error: 'Herói não encontrado na party.' });
-        return;
-      }
-
-      const hero = party[targetIdx];
-      if (hero.ownerPlayerId && hero.ownerPlayerId !== authUser.id) {
-        res.status(403).json({
-          code: 'NOT_HERO_OWNER',
-          error:
-            'Você não pode alterar os atributos ou habilidades de heróis de outro jogador.',
-        });
-        return;
-      }
-      if (!hero.ownerPlayerId && room.hostPlayerId !== authUser.id) {
-        res.status(403).json({
-          code: 'NOT_HERO_OWNER',
-          error:
-            'Você não pode alterar os atributos ou habilidades de heróis de outro jogador.',
-        });
-        return;
-      }
-
-      const prevAlloc: AllocatedStats = {
-        vit: hero.allocatedStats?.vit ?? 0,
-        str: hero.allocatedStats?.str ?? 0,
-        int: hero.allocatedStats?.int ?? 0,
-        fort: hero.allocatedStats?.fort ?? 0,
-        agi: hero.allocatedStats?.agi ?? 0,
+        return -1;
       };
 
+      const checkHeroOwner = (hero: PartyMemberState): boolean => {
+        if (hero.ownerPlayerId) return hero.ownerPlayerId === authUser.id;
+        return room.hostPlayerId === authUser.id;
+      };
+
+      const touchedIndices = new Set<number>();
+
+      // 1) Process Level 5+ Global Random Skill Picks FIRST (so skip_for_stat_point +1 can be spent in the same request!)
+      if (parsed.data.randomSkillPicks && parsed.data.randomSkillPicks.length > 0) {
+        for (const pick of parsed.data.randomSkillPicks) {
+          const pickIdx = resolveHeroIndex(undefined, pick.heroId);
+          if (pickIdx < 0 || pickIdx >= party.length) {
+            res.status(404).json({
+              error: `Herói '${pick.heroId}' não encontrado na party.`,
+            });
+            return;
+          }
+          const targetHero = party[pickIdx];
+          if (!checkHeroOwner(targetHero)) {
+            res.status(403).json({
+              code: 'NOT_HERO_OWNER',
+              error:
+                'Você não pode alterar os atributos ou habilidades de heróis de outro jogador.',
+            });
+            return;
+          }
+
+          const offers = Array.isArray(targetHero.pendingRandomSkillOffers)
+            ? targetHero.pendingRandomSkillOffers.map((o) => [...o])
+            : [];
+          if (offers.length === 0) {
+            res.status(400).json({
+              error: `O herói ${targetHero.name} não possui ofertas de habilidades aleatórias pendentes.`,
+            });
+            return;
+          }
+
+          const currentOffer = offers[0] ?? [];
+          const className = normalizeClassName(targetHero.className);
+          const learnedClassSkillIds = resolveLearnedClassSkillIds(
+            className,
+            targetHero.evolutionId,
+            targetHero.learnedClassSkillIds,
+            targetHero.level
+          );
+          const nextMasteryIds = Array.from(
+            new Set([
+              ...(targetHero.masterySkillIds ?? []),
+              ...(targetHero.unlockedSkillIds ?? []),
+            ])
+          );
+          let nextUnspentStatPoints = targetHero.unspentStatPoints;
+
+          if (pick.chosenSkillId === 'skip_for_stat_point') {
+            offers.shift();
+            nextUnspentStatPoints += 1;
+          } else {
+            if (!currentOffer.includes(pick.chosenSkillId)) {
+              res.status(400).json({
+                error: `A habilidade '${pick.chosenSkillId}' não está entre as 3 opções sorteadas atualmente para ${targetHero.name}.`,
+              });
+              return;
+            }
+            const poolEntry = findGlobalRandomSkillById(pick.chosenSkillId);
+            if (!poolEntry) {
+              res.status(400).json({
+                error: `Habilidade '${pick.chosenSkillId}' inválida no pool global.`,
+              });
+              return;
+            }
+            if (
+              nextMasteryIds.includes(poolEntry.id) ||
+              learnedClassSkillIds.includes(poolEntry.id)
+            ) {
+              res.status(400).json({
+                error: `O herói ${targetHero.name} já possui a habilidade ${poolEntry.name}.`,
+              });
+              return;
+            }
+
+            if (nextMasteryIds.length >= MAX_MASTERY_SKILLS) {
+              if (!pick.replaceMasterySkillId) {
+                res.status(400).json({
+                  error: `O herói ${targetHero.name} já atingiu o limite de ${MAX_MASTERY_SKILLS} habilidades extras. Selecione qual habilidade substituir.`,
+                });
+                return;
+              }
+              const replaceIdx = nextMasteryIds.indexOf(
+                pick.replaceMasterySkillId
+              );
+              if (replaceIdx === -1) {
+                res.status(400).json({
+                  error: `Habilidade a substituir '${pick.replaceMasterySkillId}' não encontrada nas habilidades extras de ${targetHero.name}.`,
+                });
+                return;
+              }
+              nextMasteryIds[replaceIdx] = poolEntry.id;
+            } else {
+              nextMasteryIds.push(poolEntry.id);
+            }
+            offers.shift();
+          }
+
+          party[pickIdx] = {
+            ...targetHero,
+            unspentStatPoints: nextUnspentStatPoints,
+            learnedClassSkillIds,
+            masterySkillIds: nextMasteryIds,
+            unlockedSkillIds: [...nextMasteryIds],
+            pendingRandomSkillOffers: offers,
+            pendingSkillMilestones: [],
+          };
+          touchedIndices.add(pickIdx);
+        }
+      }
+
+      // 2) Process stat allocations (if statDeltas / statKey provided)
       const deltas: AllocatedStats = {
         vit: parsed.data.statDeltas?.vit ?? 0,
         str: parsed.data.statDeltas?.str ?? 0,
@@ -2445,161 +2588,127 @@ router.post('/:code/hero-progression', async (req, res, next) => {
       if (parsed.data.statKey) {
         deltas[parsed.data.statKey as AllocatableStatKey] += 1;
       }
-
       const totalSpent =
         deltas.vit + deltas.str + deltas.int + deltas.fort + deltas.agi;
 
-      if (totalSpent > hero.unspentStatPoints) {
+      if (
+        totalSpent > 0 ||
+        typeof parsed.data.heroSlot === 'number' ||
+        parsed.data.heroId
+      ) {
+        const targetIdx = resolveHeroIndex(
+          parsed.data.heroSlot,
+          parsed.data.heroId
+        );
+        if (targetIdx < 0 || targetIdx >= party.length) {
+          res.status(404).json({ error: 'Herói não encontrado na party.' });
+          return;
+        }
+
+        const hero = party[targetIdx];
+        if (!checkHeroOwner(hero)) {
+          res.status(403).json({
+            code: 'NOT_HERO_OWNER',
+            error:
+              'Você não pode alterar os atributos ou habilidades de heróis de outro jogador.',
+          });
+          return;
+        }
+
+        if (totalSpent > hero.unspentStatPoints) {
+          res.status(400).json({
+            error: `Pontos insuficientes (disponíveis: ${hero.unspentStatPoints}, solicitados: ${totalSpent}).`,
+          });
+          return;
+        }
+
+        if (totalSpent > 0) {
+          const prevAlloc: AllocatedStats = {
+            vit: hero.allocatedStats?.vit ?? 0,
+            str: hero.allocatedStats?.str ?? 0,
+            int: hero.allocatedStats?.int ?? 0,
+            fort: hero.allocatedStats?.fort ?? 0,
+            agi: hero.allocatedStats?.agi ?? 0,
+          };
+          const nextAlloc: AllocatedStats = {
+            vit: prevAlloc.vit + deltas.vit,
+            str: prevAlloc.str + deltas.str,
+            int: prevAlloc.int + deltas.int,
+            fort: prevAlloc.fort + deltas.fort,
+            agi: prevAlloc.agi + deltas.agi,
+          };
+
+          const className = normalizeClassName(hero.className);
+          const prevComputed = recalculateServerHeroStats(
+            className,
+            hero.level,
+            prevAlloc,
+            {
+              maxHp: hero.bonusMaxHp,
+              maxMana: hero.bonusMaxMana,
+              atk: hero.bonusAtk,
+              mag: hero.bonusMag,
+              def: hero.bonusDef,
+              res: hero.bonusRes,
+              spd: hero.bonusSpd,
+              crit: hero.bonusCrit,
+            },
+            hero.evolutionId,
+            hero.equipment
+          );
+          const nextComputed = recalculateServerHeroStats(
+            className,
+            hero.level,
+            nextAlloc,
+            {
+              maxHp: hero.bonusMaxHp,
+              maxMana: hero.bonusMaxMana,
+              atk: hero.bonusAtk,
+              mag: hero.bonusMag,
+              def: hero.bonusDef,
+              res: hero.bonusRes,
+              spd: hero.bonusSpd,
+              crit: hero.bonusCrit,
+            },
+            hero.evolutionId,
+            hero.equipment
+          );
+
+          const hpGain = Math.max(0, nextComputed.maxHp - prevComputed.maxHp);
+          const manaGain = Math.max(
+            0,
+            nextComputed.maxMana - prevComputed.maxMana
+          );
+
+          party[targetIdx] = {
+            ...hero,
+            unspentStatPoints: hero.unspentStatPoints - totalSpent,
+            allocatedStats: nextAlloc,
+            maxHp: nextComputed.maxHp,
+            hp:
+              hero.hp > 0
+                ? Math.min(nextComputed.maxHp, hero.hp + hpGain)
+                : hero.hp,
+            maxMana: nextComputed.maxMana,
+            mana: Math.min(nextComputed.maxMana, hero.mana + manaGain),
+            atk: nextComputed.atk,
+            mag: nextComputed.mag,
+            def: nextComputed.def,
+            res: nextComputed.res,
+            spd: nextComputed.spd,
+            crit: nextComputed.crit,
+          };
+          touchedIndices.add(targetIdx);
+        }
+      }
+
+      if (touchedIndices.size === 0) {
         res.status(400).json({
-          error: `Pontos insuficientes (disponíveis: ${hero.unspentStatPoints}, solicitados: ${totalSpent}).`,
+          error: 'Nenhuma alteração de atributo ou habilidade foi enviada.',
         });
         return;
       }
 
-      const nextAlloc: AllocatedStats = {
-        vit: prevAlloc.vit + deltas.vit,
-        str: prevAlloc.str + deltas.str,
-        int: prevAlloc.int + deltas.int,
-        fort: prevAlloc.fort + deltas.fort,
-        agi: prevAlloc.agi + deltas.agi,
-      };
-
-      const className = normalizeClassName(hero.className);
-      const learnedClassSkillIds = resolveLearnedClassSkillIds(
-        className,
-        hero.evolutionId,
-        hero.learnedClassSkillIds
-      );
-      let pendingClassSkillPicks = Math.max(0, hero.pendingClassSkillPicks ?? 0);
-      const unlockedSkillIds = [...(hero.unlockedSkillIds ?? [])];
-      const upgradedSkillIds = [...(hero.upgradedSkillIds ?? [])];
-      const pendingSkillMilestones = [...(hero.pendingSkillMilestones ?? [])];
-
-      if (parsed.data.classSkillId) {
-        if (pendingClassSkillPicks <= 0) {
-          res.status(400).json({
-            error:
-              'Este herói não possui aprendizado de habilidade de classe pendente.',
-          });
-          return;
-        }
-
-        const fullKit = getFullCoreSkillKit(className, hero.evolutionId);
-        const targetCoreSkill = fullKit.find(
-          (s) => s.id === parsed.data.classSkillId
-        );
-        if (!targetCoreSkill) {
-          res.status(400).json({
-            error: `A habilidade '${parsed.data.classSkillId}' não pertence ao kit atual de ${
-              hero.evolutionName ?? className
-            }.`,
-          });
-          return;
-        }
-        if (learnedClassSkillIds.includes(targetCoreSkill.id)) {
-          res.status(400).json({
-            error: `O herói ${hero.name} já aprendeu a habilidade ${targetCoreSkill.name}.`,
-          });
-          return;
-        }
-
-        learnedClassSkillIds.push(targetCoreSkill.id);
-        pendingClassSkillPicks -= 1;
-      }
-
-      if (parsed.data.milestoneSkillId) {
-        if (pendingSkillMilestones.length === 0) {
-          res.status(400).json({
-            error:
-              'Este herói não possui escolha de habilidade de marco pendente.',
-          });
-          return;
-        }
-
-        const skillDef = findUnlockableSkillById(parsed.data.milestoneSkillId);
-        const classSkills = getUnlockableSkillsForClass(className);
-        if (!skillDef || !classSkills.some((s) => s.id === skillDef.id)) {
-          res.status(400).json({
-            error: `A habilidade '${parsed.data.milestoneSkillId}' não pertence à classe ${className}.`,
-          });
-          return;
-        }
-
-        if (unlockedSkillIds.includes(skillDef.id)) {
-          upgradedSkillIds.push(skillDef.id);
-        } else {
-          unlockedSkillIds.push(skillDef.id);
-        }
-        pendingSkillMilestones.shift();
-      }
-
-      const prevComputed = recalculateServerHeroStats(
-        className,
-        hero.level,
-        prevAlloc,
-        {
-          maxHp: hero.bonusMaxHp,
-          maxMana: hero.bonusMaxMana,
-          atk: hero.bonusAtk,
-          mag: hero.bonusMag,
-          def: hero.bonusDef,
-          res: hero.bonusRes,
-          spd: hero.bonusSpd,
-          crit: hero.bonusCrit,
-        },
-        hero.evolutionId,
-        hero.equipment
-      );
-      const nextComputed = recalculateServerHeroStats(
-        className,
-        hero.level,
-        nextAlloc,
-        {
-          maxHp: hero.bonusMaxHp,
-          maxMana: hero.bonusMaxMana,
-          atk: hero.bonusAtk,
-          mag: hero.bonusMag,
-          def: hero.bonusDef,
-          res: hero.bonusRes,
-          spd: hero.bonusSpd,
-          crit: hero.bonusCrit,
-        },
-        hero.evolutionId,
-        hero.equipment
-      );
-
-      const hpGain = Math.max(0, nextComputed.maxHp - prevComputed.maxHp);
-      const manaGain = Math.max(0, nextComputed.maxMana - prevComputed.maxMana);
-      const nextMasteryIds = Array.from(
-        new Set([...(hero.masterySkillIds ?? []), ...unlockedSkillIds])
-      );
-
-      const updatedHero: PartyMemberState = {
-        ...hero,
-        unspentStatPoints: hero.unspentStatPoints - totalSpent,
-        allocatedStats: nextAlloc,
-        learnedClassSkillIds,
-        pendingClassSkillPicks,
-        unlockedSkillIds,
-        masterySkillIds: nextMasteryIds,
-        upgradedSkillIds,
-        pendingSkillMilestones,
-        maxHp: nextComputed.maxHp,
-        hp:
-          hero.hp > 0
-            ? Math.min(nextComputed.maxHp, hero.hp + hpGain)
-            : hero.hp,
-        maxMana: nextComputed.maxMana,
-        mana: Math.min(nextComputed.maxMana, hero.mana + manaGain),
-        atk: nextComputed.atk,
-        mag: nextComputed.mag,
-        def: nextComputed.def,
-        res: nextComputed.res,
-        spd: nextComputed.spd,
-        crit: nextComputed.crit,
-      };
-
-      party[targetIdx] = updatedHero;
       const leader = party[0];
 
       // Mirror hero progression into rooms.sync_state_json.combatState.allies (if present)
@@ -2615,19 +2724,22 @@ router.post('/:code/hero-progression', async (req, res, next) => {
           allies: Array<Record<string, unknown>>;
         };
         const patchedAllies = cs.allies.map((a, idx) => {
-          const matchesSlot =
-            typeof a.slot === 'number'
-              ? a.slot === updatedHero.slot
-              : idx === targetIdx;
-          if (!matchesSlot) return a;
+          const matchedPartyIdx = party.findIndex((p, pIdx) =>
+            typeof a.slot === 'number' ? a.slot === p.slot : pIdx === idx
+          );
+          if (matchedPartyIdx === -1 || !touchedIndices.has(matchedPartyIdx)) {
+            return a;
+          }
+          const updatedHero = party[matchedPartyIdx];
           return {
             ...a,
             unspentStatPoints: updatedHero.unspentStatPoints,
             allocatedStats: updatedHero.allocatedStats,
             learnedClassSkillIds: updatedHero.learnedClassSkillIds,
-            pendingClassSkillPicks: updatedHero.pendingClassSkillPicks,
+            recentlyAutoLearnedSkillIds: updatedHero.recentlyAutoLearnedSkillIds,
             unlockedSkillIds: updatedHero.unlockedSkillIds,
             masterySkillIds: updatedHero.masterySkillIds,
+            pendingRandomSkillOffers: updatedHero.pendingRandomSkillOffers,
             upgradedSkillIds: updatedHero.upgradedSkillIds,
             pendingSkillMilestones: updatedHero.pendingSkillMilestones,
             hp: updatedHero.hp,
@@ -4072,10 +4184,6 @@ router.post('/:code/evolve-hero', async (req, res, next) => {
       hero.learnedClassSkillIds,
       hero.level
     );
-    const nextPendingClassPicks = Math.min(
-      Math.max(0, hero.pendingClassSkillPicks ?? 0),
-      Math.max(0, evo.skills.length - nextLearnedClassSkills.length)
-    );
 
     party[heroIdx] = {
       ...hero,
@@ -4085,7 +4193,6 @@ router.post('/:code/evolve-hero', async (req, res, next) => {
       evolutionPassiveId: evo.passiveId,
       evolutionPassiveDesc: evo.passiveDescription,
       learnedClassSkillIds: nextLearnedClassSkills,
-      pendingClassSkillPicks: nextPendingClassPicks,
       masterySkillIds: preservedMastery,
       unlockedSkillIds: preservedMastery,
       hp: hero.hp > 0 ? Math.min(computed.maxHp, hero.hp + hpGain) : hero.hp,
@@ -4345,6 +4452,28 @@ router.post('/:code/ready-check', async (req, res, next) => {
         }
       }
 
+      // Block ready-up on levelup if caller still has unresolved Lv5+ random skill offers on their own hero
+      if (!forceAdvance && phase === 'levelup' && ready) {
+        const party = updatedRun.statsJson.party ?? [];
+        const hasPendingOffers = party.some((h) => {
+          const isOwner = h.ownerPlayerId
+            ? h.ownerPlayerId === authUser.id
+            : room.hostPlayerId === authUser.id;
+          return (
+            isOwner &&
+            Array.isArray(h.pendingRandomSkillOffers) &&
+            h.pendingRandomSkillOffers.length > 0
+          );
+        });
+        if (hasPendingOffers) {
+          res.status(400).json({
+            error:
+              'Escolha ou recuse a habilidade aleatória pendente do seu herói antes de marcar Pronto.',
+          });
+          return;
+        }
+      }
+
       if (ready || forceAdvance) {
         readySet.add(authUser.id);
       } else {
@@ -4484,8 +4613,23 @@ router.post('/:code/ready-check', async (req, res, next) => {
           // shop, campfire, event_result, levelup -> complete node & advance to 'map' (or 'area_cleared'/'campaign_victory' after Boss levelup)
           const wasBossNode = nextSync.activeNodeType === 'boss';
           const completedMap = markMapNodeCompleted(updatedRun.mapStateJson);
+          const clearedAutoLearnedParty =
+            phase === 'levelup'
+              ? (updatedRun.statsJson.party ?? []).map((h) => ({
+                  ...h,
+                  recentlyAutoLearnedSkillIds: [],
+                }))
+              : null;
           pendingRunUpdate = {
             mapStateJson: completedMap,
+            ...(clearedAutoLearnedParty
+              ? {
+                  statsJson: {
+                    ...updatedRun.statsJson,
+                    party: clearedAutoLearnedParty,
+                  },
+                }
+              : {}),
             updatedAt: new Date(),
           };
 
@@ -4501,6 +4645,14 @@ router.post('/:code/ready-check', async (req, res, next) => {
               const victoryBossId = BIOMES[currentBiomeId].bossId;
               pendingRunUpdate = {
                 mapStateJson: completedMap,
+                ...(clearedAutoLearnedParty
+                  ? {
+                      statsJson: {
+                        ...updatedRun.statsJson,
+                        party: clearedAutoLearnedParty,
+                      },
+                    }
+                  : {}),
                 status: 'victory',
                 currentBiome: currentBiomeId,
                 campaignRoute: completedRoute,

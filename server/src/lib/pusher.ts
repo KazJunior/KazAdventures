@@ -12,7 +12,28 @@ import type {
 
 export type RoomUpdatePayload = RoomPusherUpdatePayload;
 
-const PUSHER_MAX_DIRECT_BYTES = 8500; // Safe margin below Pusher's 10 KB wire limit
+export const PUSHER_MAX_DIRECT_BYTES = 8500; // Safe margin below Pusher's 10 KB wire limit
+
+/**
+ * Enforces Pusher's 8,500-byte direct payload cap (vital for 5-enemy Elite fights).
+ * If serialized UTF-8 byte length >= 8500 bytes, strips heavy state and sets `needsFullSync: true`.
+ */
+export function enforcePusherPayloadLimit(
+  payload: RoomPusherUpdatePayload
+): RoomPusherUpdatePayload {
+  if (payload.needsFullSync) return payload;
+  const byteLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  if (byteLen >= PUSHER_MAX_DIRECT_BYTES) {
+    return {
+      version: payload.version,
+      reason: payload.reason,
+      actorUsername: payload.actorUsername,
+      roomStatus: payload.roomStatus,
+      needsFullSync: true,
+    };
+  }
+  return payload;
+}
 
 let cachedPusher: Pusher | null | undefined;
 let missingConfigWarned = false;
@@ -107,10 +128,11 @@ export function buildRoomPusherPayload(opts: {
 
 /**
  * Triggers a real-time notification on channel `room-<CODE>`.
- * If the serialized payload fits under 9,000 bytes (Pusher's limit is 10 KB),
+ * If the serialized payload fits under 8,500 bytes (Pusher's hard limit is 10 KB),
  * sends the updated state DIRECTLY inside the Pusher event so clients apply it
  * with ZERO extra GET /api/rooms/:code/sync round-trip!
- * Falls back to `{ version, reason, needsFullSync: true }` only when > 9 KB.
+ * Falls back to `{ version, reason, needsFullSync: true }` automatically when >= 8,500 bytes
+ * (e.g., 4-5 enemy Elite combat snapshots).
  */
 export async function notifyRoomUpdate(
   roomCode: string,
@@ -120,20 +142,7 @@ export async function notifyRoomUpdate(
   if (!client) return;
 
   const channel = `room-${roomCode.trim().toUpperCase()}`;
-
-  let finalPayload: RoomPusherUpdatePayload = payload;
-  if (!payload.needsFullSync) {
-    const byteLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
-    if (byteLen >= PUSHER_MAX_DIRECT_BYTES) {
-      finalPayload = {
-        version: payload.version,
-        reason: payload.reason,
-        actorUsername: payload.actorUsername,
-        roomStatus: payload.roomStatus,
-        needsFullSync: true,
-      };
-    }
-  }
+  const finalPayload = enforcePusherPayloadLimit(payload);
 
   try {
     await client.trigger(channel, 'room_updated', finalPayload);

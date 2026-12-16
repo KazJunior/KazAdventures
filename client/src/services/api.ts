@@ -355,8 +355,11 @@ export const api = {
       heroId?: string;
       statKey?: AllocatableStatKey;
       statDeltas?: Partial<AllocatedStats>;
-      classSkillId?: string;
-      milestoneSkillId?: string;
+      randomSkillPicks?: Array<{
+        heroId: string;
+        chosenSkillId: string | 'skip_for_stat_point';
+        replaceMasterySkillId?: string;
+      }>;
     }
   ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
     return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(

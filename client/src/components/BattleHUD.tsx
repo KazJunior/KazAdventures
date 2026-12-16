@@ -32,7 +32,8 @@ import { useMultiplayerStore } from '../store/multiplayerStore';
 import { getAreaConfig } from '@shared/data/areas';
 import { COMBAT_MODIFIER_LABELS } from '@shared/data/events';
 import { findEvolutionById } from '@shared/data/evolutions';
-import { getFullCoreSkillKit } from '@shared/utils/heroSkills';
+import { getKitSkillsForHero } from '@shared/utils/heroSkills';
+import { findGlobalRandomSkillById } from '@shared/utils/skillPool';
 import { sound } from '../utils/sound';
 import { StatusBadge } from './CombatantModel';
 
@@ -114,6 +115,20 @@ export function BattleHUD() {
   } | null>(null);
 
   const activeBossUnit = enemies.find((e) => e.isBoss && e.hp > 0) ?? null;
+  const activeInitChipRef = useRef<HTMLButtonElement | null>(null);
+  const activeSidebarRowRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    activeInitChipRef.current?.scrollIntoView({
+      behavior: 'smooth',
+      inline: 'center',
+      block: 'nearest',
+    });
+    activeSidebarRowRef.current?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'nearest',
+    });
+  }, [activeCombatantId, roundNumber]);
 
   useEffect(() => {
     const eventKey = bossPhaseEvent
@@ -300,12 +315,11 @@ export function BattleHUD() {
     (sum, a) => sum + a.unspentStatPoints,
     0
   );
-  const totalPendingMilestones = allies.reduce(
-    (sum, a) =>
-      sum + a.pendingSkillMilestones.length + (a.pendingClassSkillPicks ?? 0),
+  const totalPendingRandomOffers = allies.reduce(
+    (sum, a) => sum + (a.pendingRandomSkillOffers?.length ?? 0),
     0
   );
-  const totalPendingBadge = totalUnspentPoints + totalPendingMilestones;
+  const totalPendingBadge = totalUnspentPoints + totalPendingRandomOffers;
 
   const xpPct = displayedHero
     ? Math.max(
@@ -332,6 +346,12 @@ export function BattleHUD() {
   const displayedHeroAuraColor = displayedEvolution?.auraColor ?? null;
 
   const displayedMasterySet = new Set(displayedHero?.masterySkillIds ?? []);
+  const fullDisplayedKit = displayedHero
+    ? getKitSkillsForHero({
+        className: displayedHero.className,
+        evolutionId: displayedHero.evolutionId,
+      })
+    : [];
   const primarySkills = (displayedHero?.skills ?? []).filter(
     (sk) => !displayedMasterySet.has(sk.id) && !sk.isMilestone
   );
@@ -339,29 +359,107 @@ export function BattleHUD() {
     (sk) => displayedMasterySet.has(sk.id) || sk.isMilestone
   );
   const learnedPrimaryIds = new Set(primarySkills.map((sk) => sk.id));
-  const lockedCoreSkills = displayedHero
-    ? getFullCoreSkillKit(
-        displayedHero.className,
-        displayedHero.evolutionId
-      ).filter((sk) => !learnedPrimaryIds.has(sk.id))
-    : [];
+  const lockedCoreEntries = fullDisplayedKit
+    .map((skill, idx) => ({ skill, unlockLevel: idx + 1 }))
+    .filter(({ skill }) => !learnedPrimaryIds.has(skill.id));
+
+  const isEliteEncounter =
+    !activeBossUnit &&
+    (activeNodeType === 'elite' ||
+      enemies.some((e) => e.isMiniBoss || e.isElite));
+  const compactInitiativeMode = orderedUnits.length >= 7;
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 select-none">
       {/* ================================================================= */}
+      {/* TOPO CENTRAL: Tag de Perigo Elite + Fila Horizontal de Iniciativa */}
+      {/* ================================================================= */}
+      {!activeBossUnit && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-25 flex flex-col items-center gap-1.5 w-[min(calc(100vw-34rem),36rem)] max-w-[92vw] pointer-events-none">
+          {isEliteEncounter && (
+            <div className="inline-flex items-center gap-2 rounded-full border border-rose-400/75 bg-gradient-to-r from-rose-950/92 via-slate-950/92 to-amber-950/88 px-3.5 py-1 text-[11px] font-black tracking-wider text-rose-100 shadow-[0_0_24px_rgba(225,29,72,0.4)] backdrop-blur-md">
+              <Skull className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+              <span>
+                ☠ COMBATE ELITE • {enemies.length} Inimigos
+              </span>
+              {aliveEnemies.length < enemies.length && (
+                <span className="rounded-full bg-rose-500/25 border border-rose-400/50 px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-amber-200">
+                  {aliveEnemies.length} vivos
+                </span>
+              )}
+            </div>
+          )}
+
+          {/* Barra Horizontal Compacta de Iniciativa (suporta até 9 combatentes sem quebrar layout) */}
+          {orderedUnits.length > 0 && (
+            <div className="pointer-events-auto hidden lg:flex items-center gap-1 max-w-full overflow-x-auto rounded-full border border-white/10 bg-slate-950/78 px-2 py-1 backdrop-blur-md shadow-xl">
+              {orderedUnits.map((unit) => {
+                const isActing = unit.id === activeCombatantId;
+                const isEliteLeader = Boolean(
+                  unit.team === 'enemy' && (unit.isMiniBoss || unit.isElite)
+                );
+                const isTargetableChip =
+                  isMyActiveTurn &&
+                  phase === 'SELECT_TARGET' &&
+                  unit.team === pendingTargetTeam;
+                const shortLabel =
+                  unit.team === 'ally'
+                    ? unit.evolutionName ?? unit.className
+                    : unit.name;
+                return (
+                  <button
+                    key={`top-init-${unit.id}`}
+                    ref={isActing ? activeInitChipRef : null}
+                    type="button"
+                    onClick={() => {
+                      if (isTargetableChip) void selectTarget(unit.id);
+                    }}
+                    title={`${unit.name} (SPD ${getEffectiveSpeed(unit)} • HP ${unit.hp}/${unit.maxHp})`}
+                    className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold transition ${
+                      isActing
+                        ? 'border-amber-300 bg-amber-400/25 text-amber-100 shadow-[0_0_12px_rgba(251,191,36,0.35)] scale-[1.03]'
+                        : isEliteLeader
+                        ? 'border-rose-400/65 bg-rose-950/65 text-amber-200'
+                        : unit.team === 'ally'
+                        ? 'border-emerald-400/35 bg-emerald-950/40 text-emerald-100'
+                        : 'border-rose-500/35 bg-rose-950/40 text-rose-200'
+                    } ${isTargetableChip ? 'cursor-pointer hover:border-amber-300' : 'cursor-default'}`}
+                  >
+                    {isEliteLeader ? (
+                      <Crown className="h-2.5 w-2.5 text-amber-300 shrink-0" />
+                    ) : (
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                          unit.team === 'ally' ? 'bg-emerald-400' : 'bg-rose-400'
+                        }`}
+                      />
+                    )}
+                    <span className="max-w-[74px] truncate">{shortLabel}</span>
+                    <span className="font-mono text-[9px] text-slate-300/80">
+                      {getEffectiveSpeed(unit)}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
       {/* BANNER DRAMÁTICO DE COMBATE DE ELITE (Abertura da Luta)           */}
       {/* ================================================================= */}
       {eliteBannerVisible && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
+        <div className="fixed top-24 left-1/2 -translate-x-1/2 z-30 pointer-events-none">
           <div className="flex flex-col items-center rounded-2xl border-2 border-rose-400/80 bg-gradient-to-r from-rose-950/95 via-slate-950/95 to-amber-950/95 px-7 py-3 shadow-[0_0_40px_rgba(225,29,72,0.55)] backdrop-blur-xl animate-pulse">
             <div className="inline-flex items-center gap-2 font-display text-base sm:text-lg font-black tracking-[0.18em] text-amber-200">
               <Skull className="h-5 w-5 text-rose-400" />
-              COMBATE DE ELITE
+              COMBATE DE ELITE • {enemies.length} INIMIGOS
               <Skull className="h-5 w-5 text-rose-400" />
             </div>
             <span className="mt-0.5 text-[11px] font-semibold text-rose-200/95">
-              Inimigos +35% HP e +20% ATK/MAG • Recompensa: 1.8x XP, 2x Ouro, +1
-              Pt Status e Relíquia!
+              1 Mini-Chefe + {Math.max(0, enemies.length - 1)} Escoltas •
+              Recompensa: +1 Pt Status, Relíquia e Drops Garantidos!
             </span>
           </div>
         </div>
@@ -516,7 +614,7 @@ export function BattleHUD() {
         const acc = tg?.accumulatedDamage ?? 0;
         const thresh = tg?.interruptDamageThreshold ?? 1;
         const pct = Math.min(100, Math.round((acc / thresh) * 100));
-        const topOffsetClass = activeBossUnit ? 'top-24' : 'top-14';
+        const topOffsetClass = activeBossUnit || isEliteEncounter ? 'top-24' : 'top-16';
 
         return (
           <div
@@ -620,7 +718,7 @@ export function BattleHUD() {
             onClick={openProgressionModal}
             title="Inspecionar atributos da party e distribuir pontos / habilidades"
             className={`relative inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold backdrop-blur-md transition ${
-              totalPendingMilestones > 0
+              totalPendingRandomOffers > 0
                 ? 'border-fuchsia-400/80 bg-fuchsia-950/80 text-fuchsia-100 shadow-lg shadow-fuchsia-500/20'
                 : totalUnspentPoints > 0
                 ? 'border-amber-400/75 bg-amber-950/75 text-amber-100 shadow-lg shadow-amber-500/15'
@@ -632,7 +730,7 @@ export function BattleHUD() {
             {totalPendingBadge > 0 && (
               <span
                 className={`inline-flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[10px] font-black text-slate-950 animate-pulse ${
-                  totalPendingMilestones > 0 ? 'bg-fuchsia-400' : 'bg-amber-400'
+                  totalPendingRandomOffers > 0 ? 'bg-fuchsia-400' : 'bg-amber-400'
                 }`}
               >
                 {totalPendingBadge}
@@ -739,10 +837,17 @@ export function BattleHUD() {
           </span>
         </div>
 
-        <div className="space-y-1.5 max-h-[64vh] overflow-y-auto pr-0.5">
+        <div
+          className={`${
+            compactInitiativeMode ? 'space-y-1' : 'space-y-1.5'
+          } max-h-[68vh] overflow-y-auto pr-0.5`}
+        >
           {orderedUnits.map((unit) => {
             const isActing = unit.id === activeCombatantId;
             const ownedByMe = isCoop && isHeroMine(unit);
+            const isEliteLeader = Boolean(
+              unit.team === 'enemy' && (unit.isMiniBoss || unit.isElite)
+            );
             const isTargetableNow =
               isMyActiveTurn &&
               phase === 'SELECT_TARGET' &&
@@ -763,16 +868,21 @@ export function BattleHUD() {
             return (
               <div
                 key={unit.id}
+                ref={isActing ? activeSidebarRowRef : null}
                 onClick={() => {
                   if (isTargetableNow) void selectTarget(unit.id);
                 }}
-                className={`rounded-xl border px-2.5 py-2 transition-all ${
+                className={`rounded-xl border ${
+                  compactInitiativeMode ? 'px-2 py-1.5' : 'px-2.5 py-2'
+                } transition-all ${
                   isActing
                     ? 'border-amber-400/90 bg-amber-500/15 shadow-[0_0_16px_rgba(245,158,11,0.22)]'
                     : isTargetableNow
                     ? unit.team === 'ally'
                       ? 'border-emerald-400/60 bg-emerald-950/35 hover:border-emerald-300 cursor-pointer'
                       : 'border-rose-400/60 bg-rose-950/35 hover:border-amber-300 cursor-pointer'
+                    : isEliteLeader
+                    ? 'border-rose-400/55 bg-rose-950/30'
                     : ownedByMe
                     ? 'border-sky-400/45 bg-sky-950/25'
                     : 'border-white/5 bg-slate-900/55'
@@ -780,19 +890,27 @@ export function BattleHUD() {
               >
                 <div className="flex items-center justify-between gap-1.5 mb-1">
                   <div className="flex items-center gap-1.5 min-w-0">
+                    {isEliteLeader ? (
+                      <Crown className="h-3 w-3 shrink-0 text-amber-300" />
+                    ) : (
+                      <span
+                        className={`h-2 w-2 shrink-0 rounded-full ${
+                          unit.team === 'ally'
+                            ? ownedByMe
+                              ? 'bg-sky-400'
+                              : 'bg-emerald-400'
+                            : 'bg-rose-500'
+                        } ${isActing ? 'animate-pulse ring-2 ring-amber-300/60' : ''}`}
+                      />
+                    )}
                     <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        unit.team === 'ally'
-                          ? ownedByMe
-                            ? 'bg-sky-400'
-                            : 'bg-emerald-400'
-                          : 'bg-rose-500'
-                      } ${isActing ? 'animate-pulse ring-2 ring-amber-300/60' : ''}`}
-                    />
-                    <span
-                      className={`truncate text-xs font-semibold ${
+                      className={`truncate ${
+                        compactInitiativeMode ? 'text-[11px]' : 'text-xs'
+                      } font-semibold ${
                         isActing
                           ? 'text-amber-100'
+                          : isEliteLeader
+                          ? 'text-amber-200'
                           : ownedByMe
                           ? 'text-sky-100'
                           : 'text-slate-200'
@@ -819,8 +937,7 @@ export function BattleHUD() {
                   </div>
                   <div className="flex items-center gap-1 shrink-0">
                     {unit.team === 'ally' &&
-                      (unit.pendingSkillMilestones.length > 0 ||
-                        (unit.pendingClassSkillPicks ?? 0) > 0 ||
+                      ((unit.pendingRandomSkillOffers?.length ?? 0) > 0 ||
                         unit.unspentStatPoints > 0) && (
                         <button
                           type="button"
@@ -828,17 +945,15 @@ export function BattleHUD() {
                             e.stopPropagation();
                             openProgressionModal();
                           }}
-                          title="Este herói possui pontos de status ou nova habilidade pendente!"
+                          title="Este herói possui pontos de status ou oferta de habilidade aleatória pendente!"
                           className={`rounded px-1.5 py-0.5 font-mono text-[8px] font-black uppercase tracking-wider animate-pulse ${
-                            unit.pendingSkillMilestones.length > 0 ||
-                            (unit.pendingClassSkillPicks ?? 0) > 0
+                            (unit.pendingRandomSkillOffers?.length ?? 0) > 0
                               ? 'bg-fuchsia-400 text-slate-950'
                               : 'bg-amber-400 text-slate-950'
                           }`}
                         >
-                          {unit.pendingSkillMilestones.length > 0 ||
-                          (unit.pendingClassSkillPicks ?? 0) > 0
-                            ? '★ Skill'
+                          {(unit.pendingRandomSkillOffers?.length ?? 0) > 0
+                            ? '🎲 Skill'
                             : `+${unit.unspentStatPoints} pts`}
                         </button>
                       )}
@@ -1023,42 +1138,36 @@ export function BattleHUD() {
                   );
                 })}
 
-                {/* Locked Class Skill Slots (unlocked at Levels 2, 3, 4) */}
-                {lockedCoreSkills.map((lockedSkill, idx) => {
-                  const unlockLevel = Math.min(
-                    4,
-                    primarySkills.length + idx + 1
-                  );
-                  return (
-                    <div
-                      key={`locked-${lockedSkill.id}`}
-                      title={`Libera ao subir de nível (Nv. ${unlockLevel}): ${lockedSkill.name} — ${lockedSkill.description}`}
-                      className="flex flex-col justify-between rounded-xl border border-dashed border-white/10 bg-slate-950/60 px-3 py-2 opacity-60 select-none"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 truncate">
-                          <Lock className="h-3 w-3 shrink-0 text-slate-500" />
-                          <span className="truncate">{lockedSkill.name}</span>
-                        </span>
-                        <span className="shrink-0 rounded-md border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] font-bold text-slate-400">
-                          🔒 Libera no Nv. {unlockLevel}
-                        </span>
-                      </div>
-                      <p className="text-[10px] text-slate-500 mt-0.5 line-clamp-1">
-                        Escolha esta habilidade ao subir de nível.
-                      </p>
+                {/* Locked Class Skill Slots (auto-unlocked at Levels 2, 3, 4) */}
+                {lockedCoreEntries.map(({ skill: lockedSkill, unlockLevel }) => (
+                  <div
+                    key={`locked-${lockedSkill.id}`}
+                    title={`Desbloqueada automaticamente no Nv. ${unlockLevel}: ${lockedSkill.name} — ${lockedSkill.description}`}
+                    className="flex flex-col justify-between rounded-xl border border-dashed border-white/10 bg-slate-950/60 px-3 py-2 opacity-60 select-none"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-400 truncate">
+                        <Lock className="h-3 w-3 shrink-0 text-slate-500" />
+                        <span className="truncate">{lockedSkill.name}</span>
+                      </span>
+                      <span className="shrink-0 rounded-md border border-slate-700/80 bg-slate-900 px-1.5 py-0.5 font-mono text-[9px] font-bold text-slate-400">
+                        🔒 Nv. {unlockLevel}
+                      </span>
                     </div>
-                  );
-                })}
+                    <p className="text-[10px] text-slate-500 mt-0.5 line-clamp-1">
+                      Aprendida automaticamente ao atingir o Nível {unlockLevel}.
+                    </p>
+                  </div>
+                ))}
               </div>
 
-              {/* Visually Separated ★ Maestria Section (Preserved Level 5+ Milestone Talents) */}
+              {/* Visually Separated ★ Aleatória / Maestria Section (Level 5+ Global Random Skills, max 4) */}
               {masterySkills.length > 0 && (
                 <div className="pt-2 border-t border-fuchsia-400/25">
                   <div className="flex items-center gap-1.5 px-1 mb-1.5">
                     <Star className="h-3 w-3 text-fuchsia-300 fill-fuchsia-300" />
                     <span className="text-[10px] font-black uppercase tracking-wider text-fuchsia-300">
-                      ★ Maestria (Talentos Preservados)
+                      ★ Aleatória / Maestria ({masterySkills.length}/4)
                     </span>
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -1068,6 +1177,9 @@ export function BattleHUD() {
                         displayedHero.skillCooldowns[skill.id] ?? 0;
                       const onCooldown = cdRemaining > 0;
                       const isDisabled = !canAfford || onCooldown;
+                      const poolMeta = findGlobalRandomSkillById(skill.id);
+                      const originClass =
+                        skill.originClassName ?? poolMeta?.originClassName;
                       return (
                         <button
                           key={skill.id}
@@ -1088,7 +1200,9 @@ export function BattleHUD() {
                             >
                               <span className="truncate">{skill.name}</span>
                               <span className="shrink-0 rounded border border-fuchsia-400/55 bg-fuchsia-500/20 px-1 py-0.5 text-[8.5px] font-black text-fuchsia-200">
-                                ★ Maestria
+                                {originClass
+                                  ? `★ ${originClass}`
+                                  : '★ Aleatória'}
                               </span>
                             </span>
                             <div className="flex items-center gap-1 shrink-0">
@@ -1291,9 +1405,9 @@ export function BattleHUD() {
                 <button
                   type="button"
                   onClick={openProgressionModal}
-                  title="Abrir ficha de evolução, atributos e habilidades de marco"
+                  title="Abrir ficha de evolução, atributos e habilidades aleatórias"
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-bold transition ${
-                    totalPendingMilestones > 0
+                    totalPendingRandomOffers > 0
                       ? 'border-fuchsia-400 bg-fuchsia-500/20 text-fuchsia-200 animate-pulse shadow-lg shadow-fuchsia-500/20'
                       : totalUnspentPoints > 0
                       ? 'border-amber-400 bg-amber-500/20 text-amber-200 shadow-lg shadow-amber-500/15'
@@ -1302,7 +1416,7 @@ export function BattleHUD() {
                 >
                   <ArrowUpCircle className="h-3.5 w-3.5" />
                   <span>
-                    {totalPendingMilestones > 0
+                    {totalPendingRandomOffers > 0
                       ? `Skill! (${totalUnspentPoints} pts)`
                       : totalUnspentPoints > 0
                       ? `Evoluir (+${totalUnspentPoints})`

@@ -17,9 +17,12 @@ import {
 } from '@shared/data/classes';
 import { findEvolutionById } from '@shared/data/evolutions';
 import {
-  getFullCoreSkillKit,
+  getKitSkillsForHero,
   resolveLearnedClassSkillIds,
 } from '@shared/utils/heroSkills';
+import {
+  findGlobalRandomSkillById,
+} from '@shared/utils/skillPool';
 import {
   findUnlockableSkillById,
   type SharedCombatSkill,
@@ -170,11 +173,12 @@ export function buildSkillsForHero(
   upgradedSkillIds: string[] = [],
   evolutionId?: string | null,
   masterySkillIds?: string[],
-  learnedClassSkillIds?: string[]
+  learnedClassSkillIds?: string[],
+  heroLevel?: number
 ): CombatSkill[] {
-  const fullKit = getFullCoreSkillKit(className, evolutionId);
+  const fullKit = getKitSkillsForHero({ className, evolutionId });
   const learnedSet = new Set(
-    resolveLearnedClassSkillIds(className, evolutionId, learnedClassSkillIds)
+    resolveLearnedClassSkillIds(className, evolutionId, learnedClassSkillIds, heroLevel)
   );
   const coreSkills: CombatSkill[] = fullKit.filter((s) => learnedSet.has(s.id));
 
@@ -189,7 +193,7 @@ export function buildSkillsForHero(
 
   const unlocked: CombatSkill[] = [];
   for (const id of mergedMasteryIds) {
-    const raw = findUnlockableSkillById(id);
+    const raw = findGlobalRandomSkillById(id) ?? findUnlockableSkillById(id);
     if (!raw) continue;
     const upgCount = upgradeCounts.get(id) ?? 0;
     const multBoost = 1 + upgCount * 0.2; // +20% per milestone upgrade

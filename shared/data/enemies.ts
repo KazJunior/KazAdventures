@@ -549,7 +549,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     fallbackModel: '/models/enemy_chefe_barbaro.glb',
     scale: 1.0,
     hudHeight: 2.85,
-    escortVariants: [['rato_clareira']],
+    escortVariants: [
+      ['lobo_musgoso', 'brotinho_carnivoro'],
+      ['rato_clareira', 'lobo_musgoso', 'fada_ilusoria'],
+      ['brotinho_carnivoro', 'lobo_musgoso', 'fada_ilusoria', 'rato_clareira'],
+    ],
     skills: [
       {
         id: 'pele_espinhosa',
@@ -617,8 +621,9 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     scale: 1.0,
     hudHeight: 2.55,
     escortVariants: [
-      ['lobo_musgoso'],
-      ['rato_clareira', 'rato_clareira'],
+      ['lobo_musgoso', 'fada_ilusoria'],
+      ['rato_clareira', 'lobo_musgoso', 'brotinho_carnivoro'],
+      ['lobo_musgoso', 'lobo_musgoso', 'fada_ilusoria', 'pedrinha_runica'],
     ],
     skills: [
       {
@@ -1058,7 +1063,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     tintColor: '#06b6d4',
     scale: 1.26,
     hudHeight: 2.75,
-    escortVariants: [['aranha_cristal', 'aranha_cristal']],
+    escortVariants: [
+      ['aranha_cristal', 'aranha_cristal'],
+      ['aranha_cristal', 'morcego_sonico', 'fungo_esporifero'],
+      ['aranha_cristal', 'aranha_cristal', 'morcego_sonico', 'fungo_esporifero'],
+    ],
     skills: [
       {
         id: 'invocar_aranha',
@@ -1126,6 +1135,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     tintColor: '#1e1b4b',
     scale: 1.32,
     hudHeight: 3.1,
+    escortVariants: [
+      ['morcego_sonico', 'fungo_esporifero'],
+      ['aranha_cristal', 'morcego_sonico', 'fungo_esporifero'],
+      ['aranha_cristal', 'morcego_sonico', 'fungo_esporifero', 'golem_estalactite'],
+    ],
     skills: [
       {
         id: 'punho_basalto',
@@ -1572,7 +1586,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     tintColor: '#f59e0b',
     scale: 1.24,
     hudHeight: 2.95,
-    escortVariants: [['elemental_duna']],
+    escortVariants: [
+      ['elemental_duna', 'escorpiao_areia'],
+      ['elemental_duna', 'vibora_solar', 'hiena_saqueadora'],
+      ['elemental_duna', 'escorpiao_areia', 'vibora_solar', 'hiena_saqueadora'],
+    ],
     skills: [
       {
         id: 'pilar_arenito',
@@ -1643,7 +1661,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     tintColor: '#fbbf24',
     scale: 1.24,
     hudHeight: 2.85,
-    escortVariants: [['mumia_errante', 'mumia_errante']],
+    escortVariants: [
+      ['mumia_errante', 'vibora_solar'],
+      ['mumia_errante', 'escorpiao_areia', 'elemental_duna'],
+      ['mumia_errante', 'vibora_solar', 'escorpiao_areia', 'hiena_saqueadora'],
+    ],
     skills: [
       {
         id: 'maldicao_farao',
@@ -2076,7 +2098,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     scale: 1.3,
     hudHeight: 3.0,
     floating: true,
-    escortVariants: [['olho_abissal']],
+    escortVariants: [
+      ['olho_abissal', 'sombra_rastejante'],
+      ['olho_abissal', 'sanguessuga_eterea', 'devorador_mentes'],
+      ['olho_abissal', 'olho_abissal', 'sombra_rastejante', 'devorador_mentes'],
+    ],
     skills: [
       {
         id: 'manto_explosivo',
@@ -2146,6 +2172,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     tintColor: '#581c87',
     scale: 0.96,
     hudHeight: 3.15,
+    escortVariants: [
+      ['sombra_rastejante', 'sanguessuga_eterea'],
+      ['sombra_rastejante', 'olho_abissal', 'devorador_mentes'],
+      ['sombra_rastejante', 'sombra_rastejante', 'olho_abissal', 'sanguessuga_eterea'],
+    ],
     skills: [
       {
         id: 'mordida_hidra',
@@ -2583,7 +2614,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     tintColor: '#b91c1c',
     scale: 1.28,
     hudHeight: 3.1,
-    escortVariants: [['diabrete_cinzas']],
+    escortVariants: [
+      ['diabrete_cinzas', 'salamandra_magma'],
+      ['diabrete_cinzas', 'diabrete_cinzas', 'elemental_lava'],
+      ['diabrete_cinzas', 'salamandra_magma', 'falcao_brasa', 'elemental_lava'],
+    ],
     skills: [
       {
         id: 'forja_viva',
@@ -2656,6 +2691,11 @@ export const ENEMIES_CATALOG: Record<string, EnemyDefinition> = {
     scale: 0.94,
     hudHeight: 3.15,
     floating: true,
+    escortVariants: [
+      ['falcao_brasa', 'diabrete_cinzas'],
+      ['falcao_brasa', 'salamandra_magma', 'elemental_lava'],
+      ['falcao_brasa', 'falcao_brasa', 'diabrete_cinzas', 'salamandra_magma'],
+    ],
     skills: [
       {
         id: 'voo_rasante',

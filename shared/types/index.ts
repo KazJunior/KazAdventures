@@ -177,9 +177,10 @@ export interface PartyMemberState {
   evolutionName?: string | null;
   evolutionPassiveId?: string | null;
   evolutionPassiveDesc?: string | null;
-  learnedClassSkillIds?: string[]; // Starts with [classDef.skills[0].id]; undefined on legacy runs = all 4 skills
-  pendingClassSkillPicks?: number; // +1 at levels 2, 3, 4 while unlearned skills remain
-  masterySkillIds?: string[];
+  learnedClassSkillIds?: string[]; // Fixed auto-learned kit skills: Lv1=[kit[0]], Lv2..4 auto-add kit[lv-1]
+  recentlyAutoLearnedSkillIds?: string[]; // Transient IDs auto-learned on Lv2-4 for LevelUpModal banner
+  masterySkillIds?: string[]; // Extra skills learned from Lv5+ global random offers (max 4)
+  pendingRandomSkillOffers?: string[][]; // Queued 3-skill offers rolled at Lv5, 6, 7... (persisted anti-reroll)
   level: number;
   xp: number;
   xpToNext: number;
@@ -210,6 +211,12 @@ export interface PartyMemberState {
 }
 
 export type Hero = PartyMemberState;
+
+export interface RandomSkillPickInput {
+  heroId: string;
+  chosenSkillId: string | 'skip_for_stat_point';
+  replaceMasterySkillId?: string;
+}
 
 export interface CharacterStats {
   atk: number;
