@@ -349,6 +349,8 @@ export function buildCoopPartyStats(
       name: heroName,
       ownerPlayerId: entry.ownerPlayerId,
       ownerUsername: entry.ownerUsername,
+      controllerPlayerId: entry.ownerPlayerId,
+      controllerUsername: entry.ownerUsername,
       evolutionId: null,
       evolutionName: null,
       evolutionPassiveId: null,

@@ -3,6 +3,7 @@ import type {
   PartyMemberState,
   RoomClassUnlockedPayload,
   RoomMemberSummaryDTO,
+  RoomPausedPayload,
   RoomPusherUpdatePayload,
   RoomReadyChecksState,
   RoomStatus,
@@ -29,6 +30,7 @@ export function enforcePusherPayloadLimit(
       reason: payload.reason,
       actorUsername: payload.actorUsername,
       roomStatus: payload.roomStatus,
+      hostPlayerId: payload.hostPlayerId,
       needsFullSync: true,
     };
   }
@@ -74,6 +76,7 @@ export function buildRoomPusherPayload(opts: {
   room: {
     version: number;
     status: RoomStatus;
+    hostPlayerId?: string;
     syncStateJson: RoomSyncState | null;
     voteStateJson: RoomVoteState | null;
     readyChecksJson: RoomReadyChecksState;
@@ -84,6 +87,7 @@ export function buildRoomPusherPayload(opts: {
     username: string;
     selectedClassesJson: RoomMemberSummaryDTO['selectedClassesJson'];
     isReady: boolean;
+    isPresent?: boolean;
     gold: number;
   }>;
   party?: PartyMemberState[];
@@ -97,6 +101,7 @@ export function buildRoomPusherPayload(opts: {
       reason: opts.reason,
       actorUsername: opts.actorUsername,
       roomStatus: opts.room.status,
+      hostPlayerId: opts.room.hostPlayerId,
       needsFullSync: true,
     };
   }
@@ -108,6 +113,7 @@ export function buildRoomPusherPayload(opts: {
       username: m.username,
       selectedClassesJson: m.selectedClassesJson ?? [],
       isReady: Boolean(m.isReady),
+      isPresent: m.isPresent ?? true,
       gold: m.gold ?? 0,
     })
   );
@@ -117,6 +123,7 @@ export function buildRoomPusherPayload(opts: {
     reason: opts.reason,
     actorUsername: opts.actorUsername,
     roomStatus: opts.room.status,
+    hostPlayerId: opts.room.hostPlayerId,
     needsFullSync: false,
     syncState: opts.room.syncStateJson,
     voteState: opts.room.voteStateJson,
@@ -166,5 +173,24 @@ export async function notifyClassUnlocked(
     await client.trigger(channel, 'class_unlocked', payload);
   } catch (err) {
     console.warn(`[Pusher] Falha ao notificar class_unlocked em ${channel}:`, err);
+  }
+}
+
+/**
+ * Broadcasts room pause/save event on channel `room-<CODE>` so all connected
+ * members gracefully return to the main menu with a "Partida salva!" notice.
+ */
+export async function notifyRoomPaused(
+  roomCode: string,
+  payload: RoomPausedPayload
+): Promise<void> {
+  const client = getPusherClient();
+  if (!client) return;
+
+  const channel = `room-${roomCode.trim().toUpperCase()}`;
+  try {
+    await client.trigger(channel, 'room_paused', payload);
+  } catch (err) {
+    console.warn(`[Pusher] Falha ao notificar room_paused em ${channel}:`, err);
   }
 }

@@ -25,6 +25,7 @@ import {
 import {
   createEmptyHeroEquipment,
   createEmptyPublicInventory,
+  getHeroControllerId,
   mergeMaterialStacks,
   type EquipmentInstance,
   type EquipmentSlot,
@@ -92,6 +93,8 @@ function toMemberDTO(row: RoomMemberRow): RoomMemberDTO {
     username: row.username,
     selectedClassesJson: row.selectedClassesJson ?? [],
     isReady: row.isReady,
+    isPresent: row.isPresent ?? true,
+    leftAt: row.leftAt ? row.leftAt.toISOString() : null,
     gold: row.gold,
     inventoryJson: row.inventoryJson ?? [],
     relicsJson: row.relicsJson ?? [],
@@ -253,6 +256,8 @@ router.get('/state', async (req, res, next) => {
           evolutionName: h.evolutionName ?? null,
           ownerPlayerId: h.ownerPlayerId ?? null,
           ownerUsername: h.ownerUsername ?? null,
+          controllerPlayerId: getHeroControllerId(h) ?? null,
+          controllerUsername: h.controllerUsername ?? h.ownerUsername ?? null,
           level: h.level,
           hp: h.hp,
           maxHp: h.maxHp,
@@ -676,10 +681,11 @@ router.post('/equip', async (req, res, next) => {
     }
 
     const hero = party[heroIdx];
-    if (room && hero.ownerPlayerId && hero.ownerPlayerId !== authUser.id) {
+    const heroControllerId = getHeroControllerId(hero);
+    if (room && heroControllerId && heroControllerId !== authUser.id) {
       res.status(403).json({
         code: 'NOT_HERO_OWNER',
-        error: 'Você só pode equipar itens nos seus próprios heróis.',
+        error: 'Você só pode equipar itens nos heróis que você controla.',
       });
       return;
     }

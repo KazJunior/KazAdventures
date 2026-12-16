@@ -207,6 +207,8 @@ const partyMemberSchema = z.object({
   name: z.string(),
   ownerPlayerId: z.string().uuid().optional(),
   ownerUsername: z.string().optional(),
+  controllerPlayerId: z.string().uuid().optional(),
+  controllerUsername: z.string().optional(),
   evolutionId: z.string().nullable().optional(),
   evolutionName: z.string().nullable().optional(),
   evolutionPassiveId: z.string().nullable().optional(),
@@ -1179,43 +1181,46 @@ router.post('/:id/buy-shop-offer', requireAuth, async (req, res, next) => {
       }
     }
 
-    const updatedRun = await db.transaction(async (tx) => {
-      if (offer.kind === 'recipe') {
-        await tx
+    const runUpdateQuery = db
+      .update(runs)
+      .set({
+        gold: nextGold,
+        equipmentBagJson: nextBag,
+        materialsJson: nextMaterials,
+        relicsJson: nextRelics,
+        statsJson: nextStats,
+        hp: nextHp,
+        maxHp: nextMaxHp,
+        mana: nextMana,
+        maxMana: nextMaxMana,
+        mapStateJson: nextMapState,
+        updatedAt: new Date(),
+      })
+      .where(eq(runs.id, existingRun.id))
+      .returning();
+
+    let updatedRun: RunRow;
+    if (offer.kind === 'recipe') {
+      const [, [saved]] = await db.batch([
+        db
           .insert(playerDiscoveredRecipes)
           .values({
             playerId,
             recipeId: offer.itemId,
           })
-          .onConflictDoNothing();
-
-        const rows = await tx
-          .select({ recipeId: playerDiscoveredRecipes.recipeId })
-          .from(playerDiscoveredRecipes)
-          .where(eq(playerDiscoveredRecipes.playerId, playerId));
-        discoveredRecipeIds = rows.map((r) => r.recipeId);
-      }
-
-      const [saved] = await tx
-        .update(runs)
-        .set({
-          gold: nextGold,
-          equipmentBagJson: nextBag,
-          materialsJson: nextMaterials,
-          relicsJson: nextRelics,
-          statsJson: nextStats,
-          hp: nextHp,
-          maxHp: nextMaxHp,
-          mana: nextMana,
-          maxMana: nextMaxMana,
-          mapStateJson: nextMapState,
-          updatedAt: new Date(),
-        })
-        .where(eq(runs.id, existingRun.id))
-        .returning();
-
-      return saved;
-    });
+          .onConflictDoNothing(),
+        runUpdateQuery,
+      ]);
+      updatedRun = saved;
+      const rows = await db
+        .select({ recipeId: playerDiscoveredRecipes.recipeId })
+        .from(playerDiscoveredRecipes)
+        .where(eq(playerDiscoveredRecipes.playerId, playerId));
+      discoveredRecipeIds = rows.map((r) => r.recipeId);
+    } else {
+      const [saved] = await runUpdateQuery;
+      updatedRun = saved;
+    }
 
     const [player] = await db
       .select()

@@ -29,6 +29,7 @@ import {
   type BattleCombatant,
 } from '../store/battleStore';
 import { useMultiplayerStore } from '../store/multiplayerStore';
+import { getHeroControllerId } from '@shared/types';
 import { getAreaConfig } from '@shared/data/areas';
 import { COMBAT_MODIFIER_LABELS } from '@shared/data/events';
 import { findEvolutionById } from '@shared/data/evolutions';
@@ -235,8 +236,9 @@ export function BattleHUD() {
   const isHeroMine = (u: BattleCombatant | undefined): boolean => {
     if (!u || u.team !== 'ally') return false;
     if (!isCoop) return true;
-    if (!u.ownerPlayerId) return mpIsHost;
-    return u.ownerPlayerId === myPlayerId;
+    const ctrlId = getHeroControllerId(u);
+    if (!ctrlId) return mpIsHost;
+    return ctrlId === myPlayerId;
   };
 
   const allUnitsMap = new Map<string, BattleCombatant>();
@@ -935,6 +937,18 @@ export function BattleHUD() {
                       </span>
                     </span>
                   </div>
+                  {isCoop &&
+                    unit.team === 'ally' &&
+                    unit.controllerPlayerId &&
+                    unit.ownerPlayerId &&
+                    unit.controllerPlayerId !== unit.ownerPlayerId && (
+                      <span className="shrink-0 rounded-md border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-200">
+                        Assumido por{' '}
+                        {unit.controllerPlayerId === myPlayerId
+                          ? '@Você'
+                          : `@${unit.controllerUsername ?? 'Host'}`}
+                      </span>
+                    )}
                   <div className="flex items-center gap-1 shrink-0">
                     {unit.team === 'ally' &&
                       ((unit.pendingRandomSkillOffers?.length ?? 0) > 0 ||
@@ -1029,6 +1043,18 @@ export function BattleHUD() {
                 >
                   Habilidades — {displayedHeroClassTitle} ({displayedHero.name})
                 </span>
+                {isCoop &&
+                  displayedHero.controllerPlayerId &&
+                  displayedHero.ownerPlayerId &&
+                  displayedHero.controllerPlayerId !==
+                    displayedHero.ownerPlayerId && (
+                    <span className="shrink-0 rounded-full border border-amber-400/50 bg-amber-500/15 px-2 py-0.5 text-[9.5px] font-bold text-amber-200">
+                      Assumido por{' '}
+                      {displayedHero.controllerPlayerId === myPlayerId
+                        ? '@Você'
+                        : `@${displayedHero.controllerUsername ?? 'Host'}`}
+                    </span>
+                  )}
                 {displayedHero.evolutionId && (
                   <span
                     className="shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider"

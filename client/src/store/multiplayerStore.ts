@@ -1,16 +1,19 @@
 import { create } from 'zustand';
 import Pusher, { type Channel } from 'pusher-js';
-import type {
-  HeroClassName,
-  RoomClassUnlockedPayload,
-  RoomDTO,
-  RoomMemberDTO,
-  RoomPusherUpdatePayload,
-  RoomReadyPhase,
-  RoomVoteTopic,
-  RunDTO,
+import {
+  getHeroControllerId,
+  type HeroClassName,
+  type RoomClassUnlockedPayload,
+  type RoomDTO,
+  type RoomMemberDTO,
+  type RoomPausedPayload,
+  type RoomPusherUpdatePayload,
+  type RoomReadyPhase,
+  type RoomVoteTopic,
+  type RunDTO,
+  type SavedRoomSummaryDTO,
 } from '@shared/types';
-import { api } from '../services/api';
+import { api, sendMarkAbsentOnPageHide } from '../services/api';
 import { sound } from '../utils/sound';
 import { useAuthStore } from './authStore';
 import { useBattleStore } from './battleStore';
@@ -27,6 +30,7 @@ let activePusherClient: Pusher | null = null;
 let activePusherChannel: Channel | null = null;
 let activeChannelName: string | null = null;
 let visibilityHandler: (() => void) | null = null;
+let pagehideHandler: (() => void) | null = null;
 let missingKeyWarned = false;
 let lastPlayedActionId: string | null = null;
 let lastAnimatedMapVoteContextId: string | null = null;
@@ -58,6 +62,11 @@ function cleanupRealtimeConnection() {
   if (visibilityHandler && typeof document !== 'undefined') {
     document.removeEventListener('visibilitychange', visibilityHandler);
     visibilityHandler = null;
+  }
+
+  if (pagehideHandler && typeof window !== 'undefined') {
+    window.removeEventListener('pagehide', pagehideHandler);
+    pagehideHandler = null;
   }
 
   if (activePusherChannel) {
@@ -140,8 +149,35 @@ export interface MultiplayerStoreState {
   ) => void;
   lastUnlockedClassBanner: RoomClassUnlockedPayload | null;
   clearUnlockedClassBanner: () => void;
+  savedRooms: SavedRoomSummaryDTO[];
+  savedRoomsLoading: boolean;
+  roomPausedNotice: string | null;
+  clearRoomPausedNotice: () => void;
+  fetchSavedRooms: () => Promise<SavedRoomSummaryDTO[]>;
+  loadSavedRooms: () => Promise<SavedRoomSummaryDTO[]>;
+  reopenSavedRoom: (code: string) => Promise<boolean>;
+  pauseRoomForAll: () => Promise<boolean>;
+  pauseCurrentRoom: () => Promise<boolean>;
+  leaveWithoutAbandoning: () => Promise<boolean>;
+  markMemberAbsent: (targetPlayerId?: string) => Promise<boolean>;
+  delegateHero: (
+    heroId: string,
+    targetPlayerId: string
+  ) => Promise<boolean>;
+  resumeFromLobby: () => Promise<boolean>;
+  resumeRoomStart: () => Promise<boolean>;
 
-  isMyHero: (heroId: string) => boolean;
+  isMyHero: (
+    heroOrId:
+      | string
+      | {
+          id?: string;
+          controllerPlayerId?: string | null;
+          ownerPlayerId?: string | null;
+        }
+      | null
+      | undefined
+  ) => boolean;
   getMyMember: () => RoomMemberDTO | null;
   getMaxClassesAllowed: () => number;
 }
@@ -302,6 +338,7 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
           ...existing,
           selectedClassesJson: ms.selectedClassesJson,
           isReady: ms.isReady,
+          isPresent: ms.isPresent ?? existing.isPresent ?? true,
           gold: ms.gold,
         };
       });
@@ -318,6 +355,7 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
 
     const nextRoom: RoomDTO = {
       ...prevRoom,
+      hostPlayerId: payload.hostPlayerId ?? prevRoom.hostPlayerId,
       version: payload.version,
       status: payload.roomStatus ?? prevRoom.status,
       syncStateJson: nextSyncState,
@@ -448,9 +486,13 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
     pendingMapTransition: null,
     pendingBranchTransition: null,
     lastUnlockedClassBanner: null,
+    savedRooms: [],
+    savedRoomsLoading: false,
+    roomPausedNotice: null,
 
     clearError: () => set({ errorMessage: null }),
     clearUnlockedClassBanner: () => set({ lastUnlockedClassBanner: null }),
+    clearRoomPausedNotice: () => set({ roomPausedNotice: null }),
 
     setPendingJoinCode: (code) =>
       set({ pendingJoinCode: code ? code.trim().toUpperCase() : null }),
@@ -554,6 +596,22 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
           }
         };
         document.addEventListener('visibilitychange', visibilityHandler);
+      }
+
+      // 2b. Friendly best-effort keepalive notification if player abruptly closes tab
+      if (typeof window !== 'undefined') {
+        pagehideHandler = () => {
+          const st = get();
+          if (
+            st.mode === 'multiplayer' &&
+            st.roomCode === code &&
+            (st.room?.status === 'in_progress' ||
+              st.room?.status === 'resume_lobby')
+          ) {
+            sendMarkAbsentOnPageHide(code);
+          }
+        };
+        window.addEventListener('pagehide', pagehideHandler);
       }
 
       // 3. Subscribe to Pusher channel `room-${code}` for direct real-time updates (zero extra GET /sync)
@@ -661,6 +719,20 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
             set({ lastUnlockedClassBanner: null });
           }
         }, 6500);
+      });
+
+      channel.bind('room_paused', (_payload: RoomPausedPayload) => {
+        sound.playClick();
+        const notice =
+          '💾 Partida multiplayer salva pelo Host. Vocês podem continuar depois!';
+        get().resetToSolo();
+        useBattleStore.getState().returnToMenu();
+        set({ roomPausedNotice: notice });
+        window.setTimeout(() => {
+          if (get().roomPausedNotice === notice) {
+            set({ roomPausedNotice: null });
+          }
+        }, 7000);
       });
     },
 
@@ -997,15 +1069,175 @@ export const useMultiplayerStore = create<MultiplayerStoreState>((set, get) => {
       applySyncedPayload(room, members, run);
     },
 
-    isMyHero: (heroId: string) => {
+    fetchSavedRooms: async () => {
+      set({ savedRoomsLoading: true });
+      try {
+        const res = await api.getSavedRooms();
+        set({ savedRooms: res.rooms, savedRoomsLoading: false });
+        return res.rooms;
+      } catch (err) {
+        set({
+          savedRoomsLoading: false,
+          errorMessage:
+            err instanceof Error
+              ? err.message
+              : 'Erro ao carregar partidas salvas.',
+        });
+        return [];
+      }
+    },
+
+    loadSavedRooms: async () => {
+      return get().fetchSavedRooms();
+    },
+
+    reopenSavedRoom: async (code: string) => {
+      set({ isBusy: true, errorMessage: null, roomPausedNotice: null });
+      try {
+        const res = await api.reopenRoom(code);
+        applySyncedPayload(res.room, res.members, res.run ?? null);
+        await get().connectToRoom(res.room.code);
+        set({ isBusy: false });
+        return true;
+      } catch (err) {
+        set({
+          isBusy: false,
+          errorMessage:
+            err instanceof Error ? err.message : 'Erro ao reabrir sala salva.',
+        });
+        return false;
+      }
+    },
+
+    pauseRoomForAll: async () => {
+      const code = get().roomCode;
+      if (!code) return false;
+      set({ isBusy: true, errorMessage: null });
+      try {
+        await api.pauseRoom(code);
+        const notice =
+          '💾 Partida multiplayer salva pelo Host. Vocês podem continuar depois!';
+        get().resetToSolo();
+        useBattleStore.getState().returnToMenu();
+        set({ roomPausedNotice: notice });
+        window.setTimeout(() => {
+          if (get().roomPausedNotice === notice) {
+            set({ roomPausedNotice: null });
+          }
+        }, 7000);
+        return true;
+      } catch (err) {
+        set({
+          isBusy: false,
+          errorMessage:
+            err instanceof Error ? err.message : 'Erro ao salvar e pausar sala.',
+        });
+        return false;
+      }
+    },
+
+    pauseCurrentRoom: async () => {
+      return get().pauseRoomForAll();
+    },
+
+    leaveWithoutAbandoning: async () => {
+      return get().markMemberAbsent(undefined);
+    },
+
+    markMemberAbsent: async (targetPlayerId?: string) => {
+      const code = get().roomCode;
+      const myId = get().myPlayerId ?? useAuthStore.getState().user?.id;
+      if (!code) return false;
+      set({ isBusy: true, errorMessage: null });
+      try {
+        const res = await api.markRoomMemberAbsent(code, targetPlayerId);
+        const isSelf = !targetPlayerId || targetPlayerId === myId;
+        if (isSelf || res.paused) {
+          const notice = res.paused
+            ? '💾 Partida salva automaticamente! Vocês podem continuar depois.'
+            : 'Você saiu da sala. O Host assumiu seu herói temporariamente e você pode voltar quando quiser!';
+          get().resetToSolo();
+          useBattleStore.getState().returnToMenu();
+          set({ roomPausedNotice: notice });
+          window.setTimeout(() => {
+            if (get().roomPausedNotice === notice) {
+              set({ roomPausedNotice: null });
+            }
+          }, 7000);
+          return true;
+        }
+        applySyncedPayload(res.room, res.members, res.run ?? null);
+        set({ isBusy: false });
+        return true;
+      } catch (err) {
+        set({
+          isBusy: false,
+          errorMessage:
+            err instanceof Error
+              ? err.message
+              : 'Erro ao marcar ausência na sala.',
+        });
+        return false;
+      }
+    },
+
+    delegateHero: async (heroId: string, targetPlayerId: string) => {
+      const code = get().roomCode;
+      if (!code) return false;
+      set({ isBusy: true, errorMessage: null });
+      try {
+        const res = await api.delegateRoomHero(code, {
+          heroId,
+          newControllerPlayerId: targetPlayerId,
+        });
+        applySyncedPayload(res.room, res.members, res.run);
+        set({ isBusy: false });
+        return true;
+      } catch (err) {
+        set({
+          isBusy: false,
+          errorMessage:
+            err instanceof Error ? err.message : 'Erro ao delegar herói.',
+        });
+        return false;
+      }
+    },
+
+    resumeFromLobby: async () => {
+      const code = get().roomCode;
+      if (!code) return false;
+      set({ isBusy: true, errorMessage: null });
+      try {
+        const res = await api.resumeRoomStart(code);
+        applySyncedPayload(res.room, res.members, res.run);
+        set({ isBusy: false });
+        return true;
+      } catch (err) {
+        set({
+          isBusy: false,
+          errorMessage:
+            err instanceof Error ? err.message : 'Erro ao retomar expedição.',
+        });
+        return false;
+      }
+    },
+
+    resumeRoomStart: async () => {
+      return get().resumeFromLobby();
+    },
+
+    isMyHero: (heroOrId) => {
       if (get().mode !== 'multiplayer') return true;
       const myId = get().myPlayerId ?? useAuthStore.getState().user?.id;
-      if (!myId) return false;
-      const allies = useBattleStore.getState().allies;
-      const hero = allies.find((a) => a.id === heroId);
+      if (!myId || !heroOrId) return false;
+      const hero =
+        typeof heroOrId === 'string'
+          ? useBattleStore.getState().allies.find((a) => a.id === heroOrId)
+          : heroOrId;
       if (!hero) return false;
-      if (!hero.ownerPlayerId) return get().isHost;
-      return hero.ownerPlayerId === myId;
+      const ctrlId = getHeroControllerId(hero);
+      if (!ctrlId) return get().isHost;
+      return ctrlId === myId;
     },
 
     getMyMember: () => {

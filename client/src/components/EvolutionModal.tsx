@@ -12,6 +12,7 @@ import {
   Star,
   Swords,
 } from 'lucide-react';
+import { getHeroControllerId } from '@shared/types';
 import { getClassIdFromName } from '@shared/data/classes';
 import {
   findEvolutionById,
@@ -89,14 +90,16 @@ export function EvolutionModal() {
 
   const myEligibleHeroes = allEligibleHeroes.filter((h) => {
     if (!isMultiplayer) return true;
-    return !h.ownerPlayerId || h.ownerPlayerId === myPlayerId;
+    const ctrlId = getHeroControllerId(h);
+    return !ctrlId || ctrlId === myPlayerId;
   });
 
   const myOwnedSameClassCount = allies.filter((h) => {
     const baseId = h.baseClassId ?? getClassIdFromName(h.className);
     if (baseId !== currentEvolutionEvent.baseClassId) return false;
     if (!isMultiplayer) return true;
-    return !h.ownerPlayerId || h.ownerPlayerId === myPlayerId;
+    const ctrlId = getHeroControllerId(h);
+    return !ctrlId || ctrlId === myPlayerId;
   }).length;
 
   const activeHeroToEvolve = myEligibleHeroes[0] ?? null;
@@ -113,7 +116,7 @@ export function EvolutionModal() {
   const pendingOwnerNames = Array.from(
     new Set(
       allEligibleHeroes
-        .map((h) => h.ownerUsername)
+        .map((h) => h.controllerUsername ?? h.ownerUsername)
         .filter((name): name is string => Boolean(name))
     )
   );
@@ -236,6 +239,18 @@ export function EvolutionModal() {
                           (@{highlightedHero.ownerUsername})
                         </span>
                       )}
+                      {isMultiplayer &&
+                        highlightedHero.controllerPlayerId &&
+                        highlightedHero.ownerPlayerId &&
+                        highlightedHero.controllerPlayerId !==
+                          highlightedHero.ownerPlayerId && (
+                          <span className="ml-1.5 rounded border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-bold text-amber-200">
+                            Assumido por{' '}
+                            {highlightedHero.controllerPlayerId === myPlayerId
+                              ? '@Você'
+                              : `@${highlightedHero.controllerUsername ?? 'Host'}`}
+                          </span>
+                        )}
                     </div>
                   </div>
                 </div>

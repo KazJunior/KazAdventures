@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   EQUIPMENT_SLOTS,
+  getHeroControllerId,
   type EquipmentItemDefinition,
   type EquipmentSlot,
   type EquipmentStats,
@@ -215,12 +216,13 @@ export function InventoryModal() {
       .catch(() => {});
   }, [screenPhase, mapModalOpen, isMultiplayer, roomCode, run?.id, setDiscoveredRecipes]);
 
-  // Filter heroes owned by this player (all in Solo, own heroes in Co-op)
+  // Filter heroes controlled by this player (all in Solo, own + delegated heroes in Co-op)
   const ownedHeroes: BattleCombatant[] = useMemo(() => {
     if (!isMultiplayer) return allies;
     const mine = allies.filter((h) => {
-      if (!h.ownerPlayerId) return isHost;
-      return h.ownerPlayerId === resolvedPlayerId;
+      const ctrlId = getHeroControllerId(h);
+      if (!ctrlId) return isHost;
+      return ctrlId === resolvedPlayerId;
     });
     return mine.length > 0 ? mine : allies;
   }, [allies, isMultiplayer, isHost, resolvedPlayerId]);
@@ -484,6 +486,14 @@ export function InventoryModal() {
                       }`}
                     >
                       {hero.evolutionName ?? hero.className} Nv.{hero.level}
+                      {isMultiplayer &&
+                        hero.controllerPlayerId &&
+                        hero.ownerPlayerId &&
+                        hero.controllerPlayerId !== hero.ownerPlayerId && (
+                          <span className="ml-1.5 rounded bg-amber-500/20 px-1 py-0.5 text-[9px] font-bold text-amber-200">
+                            @{hero.ownerUsername} (Assumido)
+                          </span>
+                        )}
                     </button>
                   );
                 })}
@@ -501,6 +511,19 @@ export function InventoryModal() {
                       {selectedHero.evolutionName ?? selectedHero.className} • Nível{' '}
                       {selectedHero.level}
                     </div>
+                    {isMultiplayer &&
+                      selectedHero.controllerPlayerId &&
+                      selectedHero.ownerPlayerId &&
+                      selectedHero.controllerPlayerId !==
+                        selectedHero.ownerPlayerId && (
+                        <div className="mt-1 inline-flex items-center rounded-md border border-amber-400/45 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                          @{selectedHero.ownerUsername} (Assumido por{' '}
+                          {selectedHero.controllerPlayerId === resolvedPlayerId
+                            ? '@Você'
+                            : `@${selectedHero.controllerUsername ?? 'Host'}`}
+                          )
+                        </div>
+                      )}
                   </div>
                   <div className="text-right text-[11px] text-slate-400">
                     <div>

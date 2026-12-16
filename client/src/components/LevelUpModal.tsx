@@ -23,11 +23,12 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import type {
-  AllocatableStatKey,
-  AllocatedStats,
-  HeroClassName,
-  RandomSkillPickInput,
+import {
+  getHeroControllerId,
+  type AllocatableStatKey,
+  type AllocatedStats,
+  type HeroClassName,
+  type RandomSkillPickInput,
 } from '@shared/types';
 import type { SharedCombatSkill } from '@shared/data/unlockableSkills';
 import { getActiveArtifactFromList } from '@shared/data/areas';
@@ -289,8 +290,9 @@ export function LevelUpModal() {
   const isHeroEditable = (member: BattleCombatant | undefined): boolean => {
     if (!member) return false;
     if (!isCoop) return true;
-    if (!member.ownerPlayerId) return mpIsHost;
-    return member.ownerPlayerId === myPlayerId;
+    const ctrlId = getHeroControllerId(member);
+    if (!ctrlId) return mpIsHost;
+    return ctrlId === myPlayerId;
   };
 
   const isCoopPostCombatLevelUp =
@@ -304,7 +306,10 @@ export function LevelUpModal() {
   const amIReadyForMap = Boolean(
     myPlayerId && readyPlayerIds.includes(myPlayerId)
   );
-  const totalCoopPlayers = Math.max(1, mpMembers.length);
+  const totalCoopPlayers = Math.max(
+    1,
+    mpMembers.filter((m) => m.isPresent ?? true).length
+  );
 
   const [selectedHeroId, setSelectedHeroId] = useState<string>('');
   const [activeOfferIdxByHero, setActiveOfferIdxByHero] = useState<
@@ -340,13 +345,11 @@ export function LevelUpModal() {
       setForcingReturn(false);
       setLocalError(null);
 
-      const editableAllies = allies.filter((a) =>
-        !isCoop
-          ? true
-          : a.ownerPlayerId
-          ? a.ownerPlayerId === myPlayerId
-          : mpIsHost
-      );
+      const editableAllies = allies.filter((a) => {
+        if (!isCoop) return true;
+        const ctrlId = getHeroControllerId(a);
+        return ctrlId ? ctrlId === myPlayerId : mpIsHost;
+      });
       const searchPool = editableAllies.length > 0 ? editableAllies : allies;
 
       const withRandomOffer = searchPool.find(
@@ -981,6 +984,17 @@ export function LevelUpModal() {
                     ? `${member.evolutionName ?? member.className} • @${member.ownerUsername}`
                     : member.name}
                 </span>
+                {isCoop &&
+                  member.controllerPlayerId &&
+                  member.ownerPlayerId &&
+                  member.controllerPlayerId !== member.ownerPlayerId && (
+                    <span className="rounded-md border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 text-[9.5px] font-bold text-amber-200">
+                      Assumido por{' '}
+                      {member.controllerPlayerId === myPlayerId
+                        ? '@Você'
+                        : `@${member.controllerUsername ?? 'Host'}`}
+                    </span>
+                  )}
                 <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
                   Nv.{member.level}
                 </span>

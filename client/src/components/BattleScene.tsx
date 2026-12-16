@@ -2,7 +2,11 @@ import { Suspense, useEffect, useMemo, useRef } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Html, Sparkles, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
-import type { BiomeId, HeroClassName } from '@shared/types';
+import {
+  getHeroControllerId,
+  type BiomeId,
+  type HeroClassName,
+} from '@shared/types';
 import { getAreaConfig } from '@shared/data/areas';
 import { BIOMES, resolveBiomeId } from '@shared/data/biomes';
 import { findEvolutionById } from '@shared/data/evolutions';
@@ -18,7 +22,7 @@ import { useMultiplayerStore } from '../store/multiplayerStore';
 import { CombatantModel } from './CombatantModel';
 import { AttackVFX } from './AttackVFX';
 
-export type BattleSceneMode = 'menu' | 'setup' | 'battle' | 'campfire';
+export type BattleSceneMode = 'menu' | 'setup' | 'battle' | 'campfire' | 'resume';
 
 // Preload all 10 Blender-exported GLB assets (including arena_fogueira.glb!)
 const MODEL_PATHS = [
@@ -112,7 +116,7 @@ function CinematicCameraRig({ mode }: { mode: BattleSceneMode }) {
       return;
     }
 
-    if (mode === 'setup') {
+    if (mode === 'setup' || mode === 'resume') {
       // Elevated panoramic showcase framing the selected party in the upper-center arena
       desiredPosRef.current.set(
         -0.4 + Math.sin(t * 0.24) * 1.45,
@@ -1297,7 +1301,7 @@ export function BattleScene({ mode }: BattleSceneProps) {
   const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
   const mpIsHost = useMultiplayerStore((s) => s.isHost);
   const activeBiomeId: BiomeId =
-    mode === 'battle'
+    mode === 'battle' || mode === 'resume'
       ? resolveBiomeId(
           run?.currentBiome ??
             run?.mapStateJson?.biomeId ??
@@ -1308,7 +1312,7 @@ export function BattleScene({ mode }: BattleSceneProps) {
       : 'floresta';
   const activeBiomeDef = BIOMES[activeBiomeId];
   const areaTheme = getAreaConfig(
-    mode === 'battle' ? run?.currentAct ?? 1 : 1,
+    mode === 'battle' || mode === 'resume' ? run?.currentAct ?? 1 : 1,
     activeBiomeId
   );
   const isCampfire = mode === 'campfire';
@@ -1329,13 +1333,14 @@ export function BattleScene({ mode }: BattleSceneProps) {
   const hideBars = mode !== 'battle';
 
   const activeHeroUnit = allies.find((a) => a.id === activeCombatantId);
+  const activeHeroCtrlId = activeHeroUnit
+    ? getHeroControllerId(activeHeroUnit)
+    : undefined;
   const canControlActiveHero =
     mpMode !== 'multiplayer' ||
     Boolean(
       activeHeroUnit &&
-        (activeHeroUnit.ownerPlayerId
-          ? activeHeroUnit.ownerPlayerId === myPlayerId
-          : mpIsHost)
+        (activeHeroCtrlId ? activeHeroCtrlId === myPlayerId : mpIsHost)
     );
 
   const canTargetEnemy =
@@ -1389,7 +1394,7 @@ export function BattleScene({ mode }: BattleSceneProps) {
   const activeEnemies =
     mode === 'menu'
       ? MENU_SHOWCASE_ACTORS.slice(4)
-      : mode === 'setup'
+      : mode === 'setup' || mode === 'resume'
       ? []
       : enemies;
 
@@ -1499,7 +1504,7 @@ export function BattleScene({ mode }: BattleSceneProps) {
                       isOwnedByMe={
                         isBattle &&
                         mpMode === 'multiplayer' &&
-                        Boolean(myPlayerId && ally.ownerPlayerId === myPlayerId)
+                        Boolean(myPlayerId && getHeroControllerId(ally) === myPlayerId)
                       }
                       hideFloatingBar={hideBars}
                       onSelect={(id) => void selectTarget(id)}

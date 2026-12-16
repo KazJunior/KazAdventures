@@ -1,9 +1,12 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   BookOpen,
+  Check,
   Clock,
   Compass,
+  Copy,
   Crosshair,
+  FolderOpen,
   Heart,
   KeyRound,
   Loader2,
@@ -22,11 +25,49 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
+import type { RoomStatus } from '@shared/types';
 import { HERO_CLASSES } from '../data/gameData';
 import { useAuthStore } from '../store/authStore';
 import { useBattleStore } from '../store/battleStore';
 import { useMultiplayerStore } from '../store/multiplayerStore';
 import { sound } from '../utils/sound';
+
+function formatSavedTimestamp(iso: string | null | undefined): string {
+  if (!iso) return 'Save recente';
+  try {
+    const dt = new Date(iso);
+    return dt.toLocaleString('pt-BR', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return 'Save recente';
+  }
+}
+
+function getSavedStatusBadge(status: RoomStatus): {
+  label: string;
+  className: string;
+} {
+  if (status === 'paused') {
+    return {
+      label: 'Pausada',
+      className: 'border-amber-400/45 bg-amber-500/15 text-amber-200',
+    };
+  }
+  if (status === 'resume_lobby') {
+    return {
+      label: 'Aguardando Grupo',
+      className: 'border-sky-400/45 bg-sky-500/15 text-sky-200',
+    };
+  }
+  return {
+    label: 'Em Andamento',
+    className: 'border-emerald-400/45 bg-emerald-500/15 text-emerald-200',
+  };
+}
 
 function ClassIcon({ name, className }: { name: string; className?: string }) {
   if (name === 'Cavaleiro') return <Shield className={className} />;
@@ -53,6 +94,9 @@ export function TitleScreen() {
   const mpBusy = useMultiplayerStore((s) => s.isBusy);
   const mpError = useMultiplayerStore((s) => s.errorMessage);
   const clearMpError = useMultiplayerStore((s) => s.clearError);
+  const savedRooms = useMultiplayerStore((s) => s.savedRooms);
+  const fetchSavedRooms = useMultiplayerStore((s) => s.fetchSavedRooms);
+  const reopenSavedRoom = useMultiplayerStore((s) => s.reopenSavedRoom);
   const createRoom = useMultiplayerStore((s) => s.createRoom);
   const joinRoom = useMultiplayerStore((s) => s.joinRoom);
   const setPendingJoinCode = useMultiplayerStore((s) => s.setPendingJoinCode);
@@ -63,6 +107,38 @@ export function TitleScreen() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [joinCodeOpen, setJoinCodeOpen] = useState(false);
   const [joinCodeInput, setJoinCodeInput] = useState('');
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const [reopeningCode, setReopeningCode] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isAuthenticated && user) {
+      void fetchSavedRooms();
+    }
+  }, [isAuthenticated, user, fetchSavedRooms]);
+
+  const handleReopenSavedRoom = async (code: string) => {
+    sound.playClick();
+    clearMpError();
+    setReopeningCode(code);
+    try {
+      await reopenSavedRoom(code);
+    } finally {
+      setReopeningCode(null);
+    }
+  };
+
+  const handleCopySavedCode = async (code: string) => {
+    sound.playClick();
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(code);
+      window.setTimeout(() => {
+        setCopiedCode((prev) => (prev === code ? null : prev));
+      }, 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const handleToggleMute = () => {
     const nextMuted = sound.toggleMute();
@@ -352,6 +428,119 @@ export function TitleScreen() {
               </form>
             )}
           </div>
+
+          {/* Saved Multiplayer Adventures Section */}
+          {isAuthenticated && savedRooms.length > 0 && (
+            <div className="mt-2 w-full rounded-2xl border border-amber-400/40 bg-slate-950/82 p-3.5 text-left backdrop-blur-xl shadow-2xl">
+              <div className="flex items-center justify-between gap-2 mb-2.5 px-0.5">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.12em] text-amber-200">
+                  <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+                  📂 Continuar Aventura Multiplayer
+                </span>
+                <span className="rounded-full border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-bold text-amber-200">
+                  {savedRooms.length}
+                </span>
+              </div>
+
+              <div className="space-y-2 max-h-56 overflow-y-auto pr-0.5">
+                {savedRooms.map((sr) => {
+                  const badge = getSavedStatusBadge(sr.status);
+                  const summary = sr.saveSummaryJson;
+                  const onlineCount = sr.members.filter((m) => m.isPresent).length;
+                  const isThisReopening = reopeningCode === sr.code;
+                  const isCopied = copiedCode === sr.code;
+
+                  return (
+                    <div
+                      key={sr.code}
+                      className="rounded-xl border border-white/12 bg-slate-900/85 p-3 transition hover:border-amber-400/45"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                        <div className="flex items-center gap-2">
+                          <span className="rounded-md border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 font-mono text-xs font-black tracking-[0.14em] text-amber-200">
+                            {sr.code}
+                          </span>
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${badge.className}`}
+                          >
+                            {badge.label}
+                          </span>
+                        </div>
+                        <span className="inline-flex items-center gap-1 text-[10px] text-slate-400">
+                          <Clock className="h-3 w-3" />
+                          {formatSavedTimestamp(sr.savedAt ?? sr.updatedAt)}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-semibold text-slate-200 mb-1.5">
+                        <span className="inline-flex items-center gap-1 text-emerald-200">
+                          <Compass className="h-3 w-3 text-emerald-400" />
+                          {summary
+                            ? `Ato ${summary.act} • ${summary.biome}`
+                            : 'Expedição Cooperativa'}
+                        </span>
+                        <span className="text-[10px] text-slate-400">
+                          {onlineCount}/{sr.members.length} online
+                        </span>
+                      </div>
+
+                      {summary && summary.heroSummaries.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mb-2.5">
+                          {summary.heroSummaries.map((h, idx) => (
+                            <span
+                              key={`${sr.code}-h-${idx}`}
+                              className="rounded-md border border-white/10 bg-slate-950/75 px-1.5 py-0.5 text-[10px] text-slate-300"
+                            >
+                              <strong className="text-slate-100">
+                                {h.evolutionName ?? h.className}
+                              </strong>{' '}
+                              Nv.{h.level}{' '}
+                              <span className="text-slate-400">
+                                (@{h.ownerUsername})
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={mpBusy || isBusy}
+                          onClick={() => void handleReopenSavedRoom(sr.code)}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-teal-400 px-3 py-1.5 text-xs font-black text-slate-950 shadow hover:brightness-110 transition disabled:opacity-50"
+                        >
+                          {isThisReopening ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5 fill-slate-950" />
+                          )}
+                          ▶ Continuar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopySavedCode(sr.code)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] font-bold text-slate-200 hover:border-amber-400/50 hover:text-amber-200 transition"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-400" />
+                              Copiado
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3 w-3" />
+                              Copiar Código
+                            </>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       </section>
 

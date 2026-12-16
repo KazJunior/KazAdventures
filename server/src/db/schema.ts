@@ -24,6 +24,7 @@ import type {
   RecipeIngredient,
   RelicDTO,
   RoomReadyChecksState,
+  RoomSaveSummary,
   RoomStatus,
   RoomSyncState,
   RoomVoteState,
@@ -144,6 +145,8 @@ export const rooms = pgTable('rooms', {
     .$type<PublicInventoryState>()
     .notNull()
     .default({ materials: [], equipment: [] }),
+  savedAt: timestamp('saved_at', { withTimezone: true }),
+  saveSummaryJson: jsonb('save_summary_json').$type<RoomSaveSummary | null>(),
   createdAt: timestamp('created_at', { withTimezone: true })
     .defaultNow()
     .notNull(),
@@ -168,6 +171,8 @@ export const roomMembers = pgTable(
       .notNull()
       .default([]),
     isReady: boolean('is_ready').notNull().default(false),
+    isPresent: boolean('is_present').notNull().default(true),
+    leftAt: timestamp('left_at', { withTimezone: true }),
     gold: integer('gold').notNull().default(30),
     inventoryJson: jsonb('inventory_json')
       .$type<InventoryItem[]>()

@@ -192,6 +192,8 @@ export interface PartyMemberState {
   name: string;
   ownerPlayerId?: string;
   ownerUsername?: string;
+  controllerPlayerId?: string;
+  controllerUsername?: string;
   evolutionId?: string | null;
   evolutionName?: string | null;
   evolutionPassiveId?: string | null;
@@ -230,6 +232,18 @@ export interface PartyMemberState {
 }
 
 export type Hero = PartyMemberState;
+
+/**
+ * Returns the playerId currently controlling `hero`.
+ * Falls back to permanent `ownerPlayerId` when not delegated (or in legacy saves).
+ */
+export function getHeroControllerId(hero: {
+  controllerPlayerId?: string | null;
+  ownerPlayerId?: string | null;
+}): string | undefined {
+  const id = hero.controllerPlayerId || hero.ownerPlayerId;
+  return id ? id : undefined;
+}
 
 export interface RandomSkillPickInput {
   heroId: string;
@@ -477,7 +491,50 @@ export interface LeaderboardEntryDTO {
 // CO-OP MULTIPLAYER ROOMS (Pusher Channels + NeonDB)
 // =========================================================================
 
-export type RoomStatus = 'lobby' | 'in_progress' | 'finished';
+export type RoomStatus =
+  | 'lobby'
+  | 'in_progress'
+  | 'paused'
+  | 'resume_lobby'
+  | 'finished';
+
+export interface RoomSaveHeroSummary {
+  className: string;
+  evolutionName?: string | null;
+  level: number;
+  ownerUsername: string;
+}
+
+export interface RoomSaveSummary {
+  act: number;
+  biome: string;
+  row: number;
+  heroSummaries: RoomSaveHeroSummary[];
+}
+
+export interface SavedRoomMemberSummary {
+  playerId: string;
+  username: string;
+  isPresent: boolean;
+}
+
+export interface SavedRoomSummaryDTO {
+  code: string;
+  status: RoomStatus;
+  savedAt: string | null;
+  updatedAt: string;
+  saveSummaryJson: RoomSaveSummary | null;
+  hostPlayerId: string;
+  members: SavedRoomMemberSummary[];
+}
+
+export interface RoomPausedPayload {
+  code: string;
+  version: number;
+  savedAt: string;
+  pausedByUsername: string;
+  message: string;
+}
 
 export type RoomVoteTopic =
   | 'map_node'
@@ -596,6 +653,8 @@ export interface RoomMemberDTO {
   username: string;
   selectedClassesJson: HeroClassName[];
   isReady: boolean;
+  isPresent: boolean;
+  leftAt?: string | null;
   gold: number;
   inventoryJson: InventoryItem[];
   relicsJson: RelicDTO[];
@@ -615,6 +674,8 @@ export interface RoomDTO {
   readyChecksJson: RoomReadyChecksState;
   syncStateJson: RoomSyncState | null;
   publicInventoryJson?: import('./crafting.js').PublicInventoryState;
+  savedAt?: string | null;
+  saveSummaryJson?: RoomSaveSummary | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -633,6 +694,7 @@ export interface RoomMemberSummaryDTO {
   username: string;
   selectedClassesJson: HeroClassName[];
   isReady: boolean;
+  isPresent?: boolean;
   gold: number;
 }
 
@@ -641,6 +703,7 @@ export interface RoomPusherUpdatePayload {
   reason: string;
   actorUsername?: string;
   roomStatus?: RoomStatus;
+  hostPlayerId?: string;
   needsFullSync?: boolean;
   syncState?: RoomSyncState | null;
   voteState?: RoomVoteState | null;

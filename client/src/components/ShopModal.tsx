@@ -23,11 +23,12 @@ import {
   Sword,
   X,
 } from 'lucide-react';
-import type {
-  EquipmentSlot,
-  EquipmentStats,
-  RelicDTO,
-  ShopOffer,
+import {
+  getHeroControllerId,
+  type EquipmentSlot,
+  type EquipmentStats,
+  type RelicDTO,
+  type ShopOffer,
 } from '@shared/types';
 import {
   MAX_ARTIFACTS_PER_PLAYER,
@@ -197,7 +198,10 @@ export function ShopModal() {
   const amIReady = Boolean(
     effectivePlayerId && readyPlayerIds.includes(effectivePlayerId)
   );
-  const totalMembers = Math.max(1, mpMembers.length);
+  const totalMembers = Math.max(
+    1,
+    mpMembers.filter((m) => m.isPresent ?? true).length
+  );
 
   const getOwnedMaterialQty = (materialId: string): number =>
     myMaterials.find((m) => m.materialId === materialId)?.quantity ?? 0;
@@ -842,10 +846,11 @@ export function ShopModal() {
                 const isFallen = hero.hp <= 0;
                 const isFull = !isFallen && hero.hp >= hero.maxHp;
                 const servicePrice = isFallen ? revivePrice : healPrice;
+                const ctrlId = getHeroControllerId(hero);
                 const isMine =
                   !isMultiplayer ||
-                  !hero.ownerPlayerId ||
-                  hero.ownerPlayerId === effectivePlayerId;
+                  !ctrlId ||
+                  ctrlId === effectivePlayerId;
                 const heroSlot = hero.slot ?? idx;
                 const canHeal =
                   isMine &&

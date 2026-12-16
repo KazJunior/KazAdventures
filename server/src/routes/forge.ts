@@ -84,6 +84,8 @@ function toMemberDTO(row: RoomMemberRow): RoomMemberDTO {
     username: row.username,
     selectedClassesJson: row.selectedClassesJson ?? [],
     isReady: row.isReady,
+    isPresent: row.isPresent ?? true,
+    leftAt: row.leftAt ? row.leftAt.toISOString() : null,
     gold: row.gold,
     inventoryJson: row.inventoryJson ?? [],
     relicsJson: row.relicsJson ?? [],

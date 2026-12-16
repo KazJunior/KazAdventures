@@ -50,6 +50,13 @@
       "when": 1797424025328,
       "tag": "0006_harsh_miracleman",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1797449659864,
+      "tag": "0007_kind_mister_fear",
+      "breakpoints": true
     }
   ]
 }

@@ -33,6 +33,7 @@ import type {
   RoomVoteTopic,
   RunDTO,
   RunEventLogDTO,
+  SavedRoomSummaryDTO,
   UnlockableClassId,
   HeroClassId,
   UpdateRunRequest,
@@ -81,6 +82,31 @@ export function getApiAuthToken(): string | null {
     return localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Best-effort keepalive notification sent on `pagehide` when a player abruptly
+ * closes the browser tab during an active multiplayer room (zero polling/timers).
+ */
+export function sendMarkAbsentOnPageHide(code: string): void {
+  const token = getApiAuthToken();
+  if (!token || !code) return;
+  const url = `${API_BASE}/api/rooms/${encodeURIComponent(
+    code.trim().toUpperCase()
+  )}/mark-absent`;
+  try {
+    void fetch(url, {
+      method: 'POST',
+      keepalive: true,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: '{}',
+    });
+  } catch {
+    // Ignore unload transport errors
   }
 }
 
@@ -286,6 +312,10 @@ export const api = {
   // =========================================================================
   // Co-op Multiplayer Rooms (/api/rooms)
   // =========================================================================
+  getSavedRooms(): Promise<{ rooms: SavedRoomSummaryDTO[] }> {
+    return request<{ rooms: SavedRoomSummaryDTO[] }>('/api/rooms/saved');
+  },
+
   createRoom(): Promise<{ room: RoomDTO; members: RoomMemberDTO[] }> {
     return request<{ room: RoomDTO; members: RoomMemberDTO[] }>('/api/rooms', {
       method: 'POST',
@@ -477,6 +507,81 @@ export const api = {
     );
   },
 
+  reopenRoom(
+    code: string
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO | null }> {
+    return request<{
+      room: RoomDTO;
+      members: RoomMemberDTO[];
+      run: RunDTO | null;
+    }>(`/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/reopen`, {
+      method: 'POST',
+    });
+  },
+
+  pauseRoom(code: string): Promise<{
+    room: RoomDTO;
+    members: RoomMemberDTO[];
+    run: RunDTO | null;
+    message: string;
+  }> {
+    return request<{
+      room: RoomDTO;
+      members: RoomMemberDTO[];
+      run: RunDTO | null;
+      message: string;
+    }>(`/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/pause`, {
+      method: 'POST',
+    });
+  },
+
+  markRoomMemberAbsent(
+    code: string,
+    targetPlayerId?: string
+  ): Promise<{
+    room: RoomDTO;
+    members: RoomMemberDTO[];
+    run: RunDTO | null;
+    paused: boolean;
+  }> {
+    return request<{
+      room: RoomDTO;
+      members: RoomMemberDTO[];
+      run: RunDTO | null;
+      paused: boolean;
+    }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/mark-absent`,
+      {
+        method: 'POST',
+        body: JSON.stringify(targetPlayerId ? { targetPlayerId } : {}),
+      }
+    );
+  },
+
+  delegateRoomHero(
+    code: string,
+    payload: { heroId: string; newControllerPlayerId: string }
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/delegate-hero`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  resumeRoomStart(
+    code: string
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/resume-start`,
+      {
+        method: 'POST',
+      }
+    );
+  },
+
   unlockPlayerClass(classId: UnlockableClassId): Promise<{
     unlocked: boolean;
     classId: UnlockableClassId;
@@ -529,6 +634,8 @@ export const api = {
       evolutionName: string | null;
       ownerPlayerId: string | null;
       ownerUsername: string | null;
+      controllerPlayerId?: string | null;
+      controllerUsername?: string | null;
       level: number;
       hp: number;
       maxHp: number;

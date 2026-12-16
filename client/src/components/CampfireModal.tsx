@@ -11,6 +11,7 @@ import {
   Sparkles,
   Swords,
 } from 'lucide-react';
+import { getHeroControllerId } from '@shared/types';
 import { getAreaConfig } from '@shared/data/areas';
 import { useBattleStore } from '../store/battleStore';
 import { useMultiplayerStore } from '../store/multiplayerStore';
@@ -161,13 +162,11 @@ export function CampfireModal() {
               Math.min(100, (hero.mana / Math.max(1, hero.maxMana)) * 100)
             );
             const isFallen = hero.hp <= 0;
-            const isMine =
-              !isMultiplayer ||
-              !hero.ownerPlayerId ||
-              hero.ownerPlayerId === myPlayerId;
+            const ctrlId = getHeroControllerId(hero);
+            const isMine = !isMultiplayer || !ctrlId || ctrlId === myPlayerId;
             const ownerActed =
-              isMultiplayer && hero.ownerPlayerId
-                ? usedByIds.includes(hero.ownerPlayerId)
+              isMultiplayer && ctrlId
+                ? usedByIds.includes(ctrlId)
                 : campfireActionUsed;
 
             return (

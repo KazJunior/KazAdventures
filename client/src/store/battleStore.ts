@@ -3,6 +3,7 @@ import {
   UNLOCKABLE_CLASS_IDS,
   createEmptyHeroEquipment,
   evaluateEventCondition,
+  getHeroControllerId,
   mergeMaterialStacks,
   pickWeightedRandomOutcome,
   resolveEventItemById,
@@ -225,6 +226,8 @@ export interface BattleCombatant {
   baseClassId?: HeroClassId;
   ownerPlayerId?: string;
   ownerUsername?: string;
+  controllerPlayerId?: string;
+  controllerUsername?: string;
   name: string;
   className: string;
   title: string;
@@ -1038,6 +1041,8 @@ function normalizePartyMember(
     name: m.name ?? fallbackName,
     ownerPlayerId: m.ownerPlayerId,
     ownerUsername: m.ownerUsername,
+    controllerPlayerId: m.controllerPlayerId ?? m.ownerPlayerId,
+    controllerUsername: m.controllerUsername ?? m.ownerUsername,
     evolutionId: evo?.id ?? null,
     evolutionName: evo?.name ?? m.evolutionName ?? null,
     evolutionPassiveId: evo?.passiveId ?? m.evolutionPassiveId ?? null,
@@ -1164,6 +1169,8 @@ function buildAlliesFromRun(
       baseClassId: member.baseClassId ?? getClassIdFromName(member.className),
       ownerPlayerId: member.ownerPlayerId,
       ownerUsername: member.ownerUsername,
+      controllerPlayerId: member.controllerPlayerId ?? member.ownerPlayerId,
+      controllerUsername: member.controllerUsername ?? member.ownerUsername,
       name: member.name,
       className: member.className,
       title: `${evo?.name ?? member.className} Nv.${member.level}`,
@@ -1924,6 +1931,8 @@ function applyPostCombatSustain(
       name: live.name,
       ownerPlayerId: live.ownerPlayerId,
       ownerUsername: live.ownerUsername,
+      controllerPlayerId: live.controllerPlayerId ?? live.ownerPlayerId,
+      controllerUsername: live.controllerUsername ?? live.ownerUsername,
       evolutionId: live.evolutionId ?? null,
       evolutionName: live.evolutionName ?? null,
       evolutionPassiveId: live.evolutionPassiveId ?? null,
@@ -2228,8 +2237,9 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     if (!mp.isMultiplayer()) return true;
     const myId = mp.getMyPlayerId();
     if (!myId) return false;
-    if (!actor.ownerPlayerId) return mp.isHost();
-    return actor.ownerPlayerId === myId;
+    const ctrlId = getHeroControllerId(actor);
+    if (!ctrlId) return mp.isHost();
+    return ctrlId === myId;
   }
 
   function buildSerializableCombatState(overrides?: {
@@ -2468,6 +2478,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       name: live.name,
       ownerPlayerId: live.ownerPlayerId,
       ownerUsername: live.ownerUsername,
+      controllerPlayerId: live.controllerPlayerId ?? live.ownerPlayerId,
+      controllerUsername: live.controllerUsername ?? live.ownerUsername,
       evolutionId: live.evolutionId ?? null,
       evolutionName: live.evolutionName ?? null,
       evolutionPassiveId: live.evolutionPassiveId ?? null,
