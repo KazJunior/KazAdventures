@@ -30,6 +30,7 @@ import type {
   RandomSkillPickInput,
 } from '@shared/types';
 import type { SharedCombatSkill } from '@shared/data/unlockableSkills';
+import { getActiveArtifactFromList } from '@shared/data/areas';
 import { getKitSkillsForHero } from '@shared/utils/heroSkills';
 import {
   MAX_MASTERY_SKILLS,
@@ -264,6 +265,7 @@ export function LevelUpModal() {
   const pendingEventAfterLevelUp = useBattleStore(
     (s) => s.pendingEventAfterLevelUp
   );
+  const run = useBattleStore((s) => s.run);
   const allies = useBattleStore((s) => s.allies);
   const activeCombatantId = useBattleStore((s) => s.activeCombatantId);
   const closeProgressionModal = useBattleStore((s) => s.closeProgressionModal);
@@ -396,13 +398,22 @@ export function LevelUpModal() {
       fort: hero.allocatedStats.fort + heroDraft.statDeltas.fort,
       agi: hero.allocatedStats.agi + heroDraft.statDeltas.agi,
     };
+    const activeArtifact = isCoop
+      ? getActiveArtifactFromList(
+          (hero.ownerPlayerId
+            ? mpMembers.find((m) => m.playerId === hero.ownerPlayerId)
+            : mpMembers[0]
+          )?.relicsJson
+        )
+      : getActiveArtifactFromList(run?.relicsJson);
     const nextStats = recalculateHeroStats(
       normClass,
       hero.level,
       nextAllocated,
       hero.eventBonuses,
       hero.evolutionId,
-      hero.equipment
+      hero.equipment,
+      activeArtifact
     );
     const vitAdded = heroDraft.statDeltas.vit;
     const strAdded = heroDraft.statDeltas.str;
@@ -419,7 +430,7 @@ export function LevelUpModal() {
           : hero.hp,
       nextMana: Math.min(nextStats.maxMana, hero.mana + manaGain),
     };
-  }, [hero, heroDraft]);
+  }, [hero, heroDraft, isCoop, mpMembers, run]);
 
   if (!progressionModalOpen || !hero || !preview) return null;
 

@@ -685,7 +685,7 @@ router.patch('/:id', requireAuth, async (req, res, next) => {
         data.nextCombatModifiersJson as NextCombatModifiers;
     }
     if (data.relicsJson !== undefined) {
-      updatePayload.relicsJson = data.relicsJson as RelicDTO[];
+      updatePayload.relicsJson = (data.relicsJson as RelicDTO[]).slice(0, 1);
     }
     if (data.materialsJson !== undefined) {
       updatePayload.materialsJson = data.materialsJson;

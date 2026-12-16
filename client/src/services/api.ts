@@ -390,7 +390,12 @@ export const api = {
     code: string,
     payload:
       | { action: 'shop_buy_consumable'; item: InventoryItem; price: number }
-      | { action: 'shop_buy_relic'; relicId: string; price: number }
+      | {
+          action: 'shop_buy_relic';
+          relicId: string;
+          price: number;
+          replaceExisting?: boolean;
+        }
       | { action: 'shop_heal_hero'; heroSlot: number; price: number }
       | { action: 'shop_revive_hero'; heroSlot: number; price: number }
       | { action: 'campfire_rest' }

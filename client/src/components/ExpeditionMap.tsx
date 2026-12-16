@@ -8,7 +8,6 @@ import {
   Crown,
   Dices,
   Flame,
-  Gem,
   Hammer,
   HelpCircle,
   Home,
@@ -23,7 +22,12 @@ import {
   X,
 } from 'lucide-react';
 import type { MapNode, MapNodeDifficulty } from '@shared/types';
-import { getAreaConfig } from '@shared/data/areas';
+import {
+  formatArtifactBonusesSummary,
+  getActiveArtifactFromList,
+  getAreaConfig,
+} from '@shared/data/areas';
+import { ArtifactIcon } from './ShopModal';
 import {
   CRAFTING_RECIPES,
   STARTER_RECIPE_IDS,
@@ -355,7 +359,12 @@ export function ExpeditionMap() {
     act,
     run.currentBiome ?? map.biomeId ?? map.areaId ?? run.biome
   );
-  const relics = isMultiplayer ? (myMember?.relicsJson ?? []) : (run.relicsJson ?? []);
+  const activeArtifact = getActiveArtifactFromList(
+    isMultiplayer ? myMember?.relicsJson : run.relicsJson
+  );
+  const activeArtifactBonuses = activeArtifact
+    ? formatArtifactBonusesSummary(activeArtifact)
+    : [];
   const displayGold = isMultiplayer ? (myMember?.gold ?? 0) : run.gold;
   const nextMods = run.nextCombatModifiersJson ?? {};
   const hasNextMod = Boolean(
@@ -551,18 +560,27 @@ export function ExpeditionMap() {
             </span>
           </div>
 
-          {(relics.length > 0 || hasNextMod) && (
+          {(activeArtifact || hasNextMod) && (
             <div className="flex flex-wrap items-center gap-1">
-              {relics.map((relic) => (
+              {activeArtifact && (
                 <div
-                  key={relic.id}
-                  title={`${relic.name}: ${relic.description}`}
-                  className="inline-flex items-center gap-1 rounded-lg border border-amber-400/35 bg-amber-950/75 px-2 py-0.5 text-[10px] font-semibold text-amber-200 backdrop-blur-md cursor-help"
+                  title={`${activeArtifact.name} (Artefato Ativo 1/1)\n${activeArtifact.description}${
+                    activeArtifactBonuses.length > 0
+                      ? `\nBônus: ${activeArtifactBonuses.join(' • ')}`
+                      : ''
+                  }`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-950/80 px-2.5 py-0.5 text-[10px] font-bold text-amber-100 backdrop-blur-md cursor-help shadow"
                 >
-                  <Gem className="h-2.5 w-2.5 text-amber-300" />
-                  {relic.name}
+                  <ArtifactIcon
+                    icon={activeArtifact.icon}
+                    className="h-3 w-3 text-amber-300 shrink-0"
+                  />
+                  <span>{activeArtifact.name}</span>
+                  <span className="rounded bg-amber-400/20 px-1 font-mono text-[9px] text-amber-300">
+                    1/1
+                  </span>
                 </div>
-              ))}
+              )}
               {hasNextMod && (
                 <div className="inline-flex items-center gap-1 rounded-lg border border-sky-400/45 bg-sky-950/80 px-2 py-0.5 text-[10px] font-semibold text-sky-200 backdrop-blur-md">
                   <Sparkles className="h-2.5 w-2.5 text-sky-300" />

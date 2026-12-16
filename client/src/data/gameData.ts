@@ -5,7 +5,9 @@ import type {
   HeroClassName,
   HeroEquipmentSlots,
   MapNodeDifficulty,
+  RelicDTO,
 } from '@shared/types';
+import { getArtifactStatBonuses } from '@shared/data/areas';
 import { sumHeroEquipmentStats } from '@shared/data/itemsAndCrafting';
 import {
   BASE_CLASSES,
@@ -238,8 +240,9 @@ export interface HeroEventBonuses {
 
 /**
  * Deterministic hero attribute computation:
- * (Base + floor((level - 1) * AutoGrowth) + AllocatedStats + EventBonuses) + EvolutionStatBonuses
- * Eliminates cumulative rounding drift cleanly!
+ * (Base + floor((level - 1) * AutoGrowth) + AllocatedStats + EventBonuses)
+ * + EvolutionStatBonuses + 6-Slot Equipment + Single Active Player Artifact
+ * NEVER mutates base stats, so swapping Artifact A -> Artifact B cleanly removes A and applies B!
  */
 export function recalculateHeroStats(
   className: HeroClassName,
@@ -247,12 +250,14 @@ export function recalculateHeroStats(
   allocated: AllocatedStats = DEFAULT_ALLOCATED_STATS,
   bonuses: HeroEventBonuses = {},
   evolutionId?: string | null,
-  equipment?: HeroEquipmentSlots | null
+  equipment?: HeroEquipmentSlots | null,
+  activeArtifact?: RelicDTO | null
 ) {
   const meta = getClassMeta(className);
   const evo = findEvolutionById(evolutionId);
   const evoBonus = evo?.statBonuses;
   const eq = sumHeroEquipmentStats(equipment);
+  const art = getArtifactStatBonuses(activeArtifact);
   const lv = Math.max(0, Math.floor(level) - 1);
 
   const preEvoMaxHp = Math.max(
@@ -263,10 +268,16 @@ export function recalculateHeroStats(
       allocated.str * 2 +
       (bonuses.maxHp ?? 0)
   );
-  const maxHp =
+  const preArtifactMaxHp =
     (evoBonus?.maxHpPct
       ? Math.round(preEvoMaxHp * (1 + evoBonus.maxHpPct))
       : preEvoMaxHp) + eq.maxHp;
+  const maxHp = Math.max(
+    20,
+    preArtifactMaxHp +
+      art.maxHp +
+      (art.maxHpPct ? Math.round(preArtifactMaxHp * art.maxHpPct) : 0)
+  );
 
   const maxMana = Math.max(
     3,
@@ -275,7 +286,8 @@ export function recalculateHeroStats(
       Math.floor(allocated.int / 2) +
       (bonuses.maxMana ?? 0) +
       (evoBonus?.maxMana ?? 0) +
-      eq.maxMana
+      eq.maxMana +
+      art.maxMana
   );
   const atk = Math.max(
     1,
@@ -284,7 +296,8 @@ export function recalculateHeroStats(
       allocated.str * 2 +
       (bonuses.atk ?? 0) +
       (evoBonus?.atk ?? 0) +
-      eq.atk
+      eq.atk +
+      art.atk
   );
   const mag = Math.max(
     1,
@@ -293,7 +306,8 @@ export function recalculateHeroStats(
       allocated.int * 2 +
       (bonuses.mag ?? 0) +
       (evoBonus?.mag ?? 0) +
-      eq.mag
+      eq.mag +
+      art.mag
   );
   const def = Math.max(
     0,
@@ -303,7 +317,8 @@ export function recalculateHeroStats(
       allocated.fort * 2 +
       (bonuses.def ?? 0) +
       (evoBonus?.def ?? 0) +
-      eq.def
+      eq.def +
+      art.def
   );
   const res = Math.max(
     0,
@@ -313,7 +328,8 @@ export function recalculateHeroStats(
       allocated.fort * 2 +
       (bonuses.res ?? 0) +
       (evoBonus?.res ?? 0) +
-      eq.res
+      eq.res +
+      art.res
   );
   const spd = Math.max(
     1,
@@ -322,7 +338,8 @@ export function recalculateHeroStats(
       allocated.agi * 1 +
       (bonuses.spd ?? 0) +
       (evoBonus?.spd ?? 0) +
-      eq.spd
+      eq.spd +
+      art.spd
   );
   const crit = Math.min(
     0.95,
@@ -331,7 +348,8 @@ export function recalculateHeroStats(
       allocated.agi * 0.01 +
       (bonuses.crit ?? 0) +
       (evoBonus?.crit ?? 0) +
-      eq.crit
+      eq.crit +
+      art.crit
     ).toFixed(4)
   );
 

@@ -145,7 +145,9 @@ export interface RelicDTO {
     critBonus?: number;
     maxHpBonus?: number;
     maxHpBonusPct?: number;
+    maxManaBonus?: number;
     startManaBonus?: number;
+    startShieldFlat?: number;
     thornsReflectPct?: number;
     startShieldPct?: number;
     postCombatHealPct?: number;

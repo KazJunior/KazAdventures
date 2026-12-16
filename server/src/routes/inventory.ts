@@ -17,6 +17,7 @@ import {
   normalizeClassName,
   recalculateServerHeroStats,
 } from '../data/classes.js';
+import { getActiveArtifactFromList } from '../../../shared/data/areas.js';
 import {
   getEquipmentDef,
   getMaterialDef,
@@ -733,6 +734,9 @@ router.post('/equip', async (req, res, next) => {
     const hpRatio = hero.hp > 0 ? Math.min(1, hero.hp / prevMaxHp) : 0;
     const manaRatio = Math.min(1, hero.mana / prevMaxMana);
 
+    const activeArtifact = getActiveArtifactFromList(
+      member ? member.relicsJson : runRow.relicsJson
+    );
     const computed = recalculateServerHeroStats(
       normalizeClassName(hero.className),
       hero.level,
@@ -748,7 +752,8 @@ router.post('/equip', async (req, res, next) => {
         crit: hero.bonusCrit,
       },
       hero.evolutionId,
-      nextEquipment
+      nextEquipment,
+      activeArtifact
     );
 
     const nextHp =

@@ -27,6 +27,11 @@ import {
   getMaterialDef,
   sumHeroEquipmentStats,
 } from '@shared/data/itemsAndCrafting';
+import {
+  formatArtifactBonusesSummary,
+  getActiveArtifactFromList,
+} from '@shared/data/areas';
+import { ArtifactIcon } from './ShopModal';
 import { ApiError, api } from '../services/api';
 import { useAuthStore } from '../store/authStore';
 import { useBattleStore, type BattleCombatant } from '../store/battleStore';
@@ -371,7 +376,44 @@ export function InventoryModal() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {(() => {
+              const myActiveArtifact = getActiveArtifactFromList(
+                isMultiplayer ? myMember?.relicsJson : run?.relicsJson
+              );
+              const artBonuses = myActiveArtifact
+                ? formatArtifactBonusesSummary(myActiveArtifact)
+                : [];
+              return myActiveArtifact ? (
+                <div
+                  title={`${myActiveArtifact.name} (Artefato Ativo 1/1)\n${myActiveArtifact.description}${
+                    artBonuses.length > 0
+                      ? `\nBônus: ${artBonuses.join(' • ')}`
+                      : ''
+                  }`}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/50 bg-amber-950/60 px-3 py-1.5 text-xs font-bold text-amber-100 cursor-help"
+                >
+                  <ArtifactIcon
+                    icon={myActiveArtifact.icon}
+                    className="h-3.5 w-3.5 text-amber-300 shrink-0"
+                  />
+                  <span className="max-w-[140px] truncate">
+                    {myActiveArtifact.name}
+                  </span>
+                  <span className="rounded bg-amber-400/20 px-1 font-mono text-[9.5px] text-amber-300">
+                    1/1
+                  </span>
+                </div>
+              ) : (
+                <div
+                  title="Você pode equipar até 1 artefato passivo na Loja."
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-semibold text-slate-400"
+                >
+                  <Gem className="h-3.5 w-3.5 text-slate-500" />
+                  Artefato 0/1
+                </div>
+              );
+            })()}
             <button
               type="button"
               onClick={openForgeModal}

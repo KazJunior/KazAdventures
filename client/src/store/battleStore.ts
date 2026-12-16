@@ -40,7 +40,13 @@ import {
   type TelegraphedAttack,
   type UnlockableClassId,
 } from '@shared/types';
-import { getAreaConfig, pickRandomRelic } from '@shared/data/areas';
+import {
+  MAX_ARTIFACTS_PER_PLAYER,
+  getActiveArtifactFromList,
+  getAreaConfig,
+  getArtifactStatBonuses,
+  pickRandomRelic,
+} from '@shared/data/areas';
 import {
   BIOMES,
   getBiomeConfig,
@@ -795,6 +801,26 @@ function computeInitiativeOrder(
 }
 
 /**
+ * Resolves the SINGLE active artifact for a specific hero (strictly owner-scoped):
+ * - Multiplayer: looks up `hero.ownerPlayerId` in `room_members.relics_json` (NEVER leaks across players!)
+ * - Solo: uses `soloRelics[0]` (always capped at MAX_ARTIFACTS_PER_PLAYER = 1)
+ */
+function resolveHeroActiveArtifact(
+  hero: { ownerPlayerId?: string },
+  soloRelics?: RelicDTO[] | null
+): RelicDTO | null {
+  const mp = getMpBridge();
+  if (mp.isMultiplayer()) {
+    const members = mp.getMembers();
+    const owner = hero.ownerPlayerId
+      ? members.find((m) => m.playerId === hero.ownerPlayerId)
+      : members[0];
+    return owner ? getActiveArtifactFromList(owner.relicsJson) : null;
+  }
+  return getActiveArtifactFromList(soloRelics);
+}
+
+/**
  * Applies a mid-run class evolution to a Hero / PartyMemberState:
  * - Applies +12% Max HP, +1 Max Mana, and evolution-specific stat bonuses
  * - Immediately heals the Max HP gain (+1 Mana gain)
@@ -803,7 +829,8 @@ function computeInitiativeOrder(
  */
 export function applyHeroEvolution<T extends PartyMemberState>(
   hero: T,
-  evolutionId: string
+  evolutionId: string,
+  soloRelics?: RelicDTO[] | null
 ): T {
   const evo = findEvolutionById(evolutionId);
   if (!evo) return hero;
@@ -836,7 +863,8 @@ export function applyHeroEvolution<T extends PartyMemberState>(
     hero.allocatedStats ?? DEFAULT_ALLOCATED_STATS,
     bonuses,
     evo.id,
-    hero.equipment
+    hero.equipment,
+    resolveHeroActiveArtifact(hero, soloRelics)
   );
 
   const hpGain = Math.max(0, computed.maxHp - prevMaxHp);
@@ -881,7 +909,8 @@ export function applyHeroEvolution<T extends PartyMemberState>(
  */
 export function applyCombatantEvolution(
   hero: BattleCombatant,
-  evolutionId: string
+  evolutionId: string,
+  soloRelics?: RelicDTO[] | null
 ): BattleCombatant {
   const evo = findEvolutionById(evolutionId);
   if (!evo) return hero;
@@ -900,7 +929,8 @@ export function applyCombatantEvolution(
     hero.allocatedStats,
     hero.eventBonuses,
     evo.id,
-    hero.equipment
+    hero.equipment,
+    resolveHeroActiveArtifact(hero, soloRelics)
   );
 
   const hpGain = Math.max(0, computed.maxHp - prevMaxHp);
@@ -950,7 +980,8 @@ function normalizePartyMember(
   m: Partial<PartyMemberState>,
   idx: number,
   fallbackLevel: number,
-  fallbackName: string
+  fallbackName: string,
+  soloRelics?: RelicDTO[] | null
 ): PartyMemberState {
   const className = normalizeClassName(m.className ?? 'Cavaleiro');
   const baseClassId = m.baseClassId ?? getClassIdFromName(className);
@@ -982,7 +1013,8 @@ function normalizePartyMember(
     allocated,
     bonuses,
     evo?.id ?? null,
-    normalizedEquipment
+    normalizedEquipment,
+    resolveHeroActiveArtifact(m, soloRelics)
   );
   const masteryIds = Array.from(
     new Set([...(m.masterySkillIds ?? []), ...(m.unlockedSkillIds ?? [])])
@@ -1059,7 +1091,8 @@ function ensurePartyInRun(run: RunDTO, username?: string): PartyMemberState[] {
           m,
           idx,
           run.level,
-          idx === 0 ? username ?? run.username ?? m.className : m.name
+          idx === 0 ? username ?? run.username ?? m.className : m.name,
+          run.relicsJson
         )
       );
   }
@@ -1091,7 +1124,8 @@ function ensurePartyInRun(run: RunDTO, username?: string): PartyMemberState[] {
       },
       0,
       run.level,
-      username ?? run.username ?? leaderClass
+      username ?? run.username ?? leaderClass,
+      run.relicsJson
     ),
     normalizePartyMember(
       {
@@ -1101,7 +1135,8 @@ function ensurePartyInRun(run: RunDTO, username?: string): PartyMemberState[] {
       },
       1,
       run.level,
-      `${compMeta.defaultCompanionName} (${companionClass})`
+      `${compMeta.defaultCompanionName} (${companionClass})`,
+      run.relicsJson
     ),
   ];
 }
@@ -1441,48 +1476,14 @@ function spawnSpecialCombatEnemies(
   });
 }
 
-function getRelicBonuses(relics: RelicDTO[] = []) {
-  return relics.reduce(
-    (acc, r) => {
-      acc.atk += r.effect.atkBonus ?? 0;
-      acc.mag += r.effect.magBonus ?? 0;
-      acc.def += r.effect.defBonus ?? 0;
-      acc.res += r.effect.resBonus ?? 0;
-      acc.spd += r.effect.spdBonus ?? 0;
-      acc.crit += r.effect.critBonus ?? 0;
-      acc.maxHp += r.effect.maxHpBonus ?? 0;
-      acc.maxHpPct += r.effect.maxHpBonusPct ?? 0;
-      acc.startMana += r.effect.startManaBonus ?? 0;
-      acc.thornsReflectPct += r.effect.thornsReflectPct ?? 0;
-      acc.startShieldPct += r.effect.startShieldPct ?? 0;
-      acc.postCombatHealPct += r.effect.postCombatHealPct ?? 0;
-      acc.goldBonusPct += r.effect.goldBonusPct ?? 0;
-      acc.xpBonusPct += r.effect.xpBonusPct ?? 0;
-      return acc;
-    },
-    {
-      atk: 0,
-      mag: 0,
-      def: 0,
-      res: 0,
-      spd: 0,
-      crit: 0,
-      maxHp: 0,
-      maxHpPct: 0,
-      startMana: 0,
-      thornsReflectPct: 0,
-      startShieldPct: 0,
-      postCombatHealPct: 0,
-      goldBonusPct: 0,
-      xpBonusPct: 0,
-    }
-  );
-}
-
 function buildShopStockForRun(run: RunDTO): ShopStock {
   const act = run.currentAct ?? 1;
   const priceScale = 1 + (act - 1) * 0.18;
-  const ownedIds = (run.relicsJson ?? []).map((r) => r.id);
+  const mp = getMpBridge();
+  const myActiveArtifact = mp.isMultiplayer()
+    ? getActiveArtifactFromList(mp.getMyMember()?.relicsJson)
+    : getActiveArtifactFromList(run.relicsJson);
+  const ownedIds = myActiveArtifact ? [myActiveArtifact.id] : [];
   const pickedRelic = pickRandomRelic(ownedIds, false);
 
   return {
@@ -1889,18 +1890,19 @@ function applyPostCombatSustain(
   run: RunDTO,
   alliesAfterCombat: BattleCombatant[]
 ): RunDTO {
-  const relicBonus = getRelicBonuses(run.relicsJson ?? []);
-  const healPct = 0.2 + relicBonus.postCombatHealPct;
-
   const nextParty: PartyMemberState[] = alliesAfterCombat.map((live, idx) => {
     const className = normalizeClassName(live.className);
+    const activeArtifact = resolveHeroActiveArtifact(live, run.relicsJson);
+    const artBonuses = getArtifactStatBonuses(activeArtifact);
+    const healPct = 0.2 + artBonuses.postCombatHealPct;
     const computed = recalculateHeroStats(
       className,
       live.level,
       live.allocatedStats,
       live.eventBonuses,
       live.evolutionId,
-      live.equipment
+      live.equipment,
+      activeArtifact
     );
     const masteryIds = Array.from(
       new Set([...(live.masterySkillIds ?? []), ...(live.unlockedSkillIds ?? [])])
@@ -2113,7 +2115,16 @@ export interface BattleStoreState {
   // Map / Shop / Campfire / Area Transition actions
   selectMapNode: (nodeId: string) => Promise<void>;
   buyShopConsumable: (item: InventoryItem, price: number) => Promise<void>;
-  buyShopRelic: (relic: RelicDTO, price: number) => Promise<void>;
+  buyShopRelic: (
+    relic: RelicDTO,
+    price: number,
+    replaceExisting?: boolean
+  ) => Promise<{
+    ok: boolean;
+    requiresConfirmation?: boolean;
+    currentArtifactId?: string;
+    error?: string;
+  }>;
   healHeroAtShop: (heroId: string) => Promise<void>;
   leaveShop: () => Promise<void>;
   chooseCampfireAction: (action: 'rest' | 'sharpen' | 'stories') => Promise<void>;
@@ -2534,8 +2545,6 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     let totalXpPool = 0;
 
     const currentRun = get().run;
-    const runRelics = currentRun?.relicsJson ?? [];
-    const xpRelicMult = 1 + getRelicBonuses(runRelics).xpBonusPct;
     const mp = getMpBridge();
     const isCoop = mp.isMultiplayer();
     const myPlayerId = mp.getMyPlayerId();
@@ -2549,7 +2558,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     ];
 
     for (const dead of newlySlain) {
-      const scaledXp = Math.round(dead.xpReward * xpRelicMult);
+      const scaledXp = dead.xpReward;
       totalXpPool += scaledXp;
       spawnDamagePopup(
         dead.position,
@@ -2774,8 +2783,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         );
       }
 
-      const gained =
-        lichHp > 0 ? totalXpPool : Math.round(totalXpPool * 0.5);
+      const heroArtifact = resolveHeroActiveArtifact(hero, currentRun?.relicsJson);
+      const heroXpMult = 1 + getArtifactStatBonuses(heroArtifact).xpBonusPct;
+      const gained = Math.round(
+        (lichHp > 0 ? totalXpPool : Math.round(totalXpPool * 0.5)) * heroXpMult
+      );
       const prevLevel = hero.level;
       let xp = hero.xp + gained;
       let level = hero.level;
@@ -2821,7 +2833,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         hero.allocatedStats,
         hero.eventBonuses,
         hero.evolutionId,
-        hero.equipment
+        hero.equipment,
+        heroArtifact
       );
 
       // Heal 15% of new maxHp per level gained (for alive heroes)
@@ -3159,8 +3172,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       triggerCounterAttack(target, attacker, dmgToTarget);
     }
 
-    // 4. Reflect damage: Relic Capa de Espinhos (15%) + Elmo do Geodo Vivo (12% reflect!)
-    const relicThornsPct = getRelicBonuses(get().run?.relicsJson ?? []).thornsReflectPct;
+    // 4. Reflect damage: Owner's Relic Capa de Espinhos (10%) + Elmo do Geodo Vivo (12% reflect!)
+    const relicThornsPct = getArtifactStatBonuses(
+      resolveHeroActiveArtifact(target, get().run?.relicsJson)
+    ).thornsReflectPct;
     const geodeHelmReflectPct = heroPassives.has('elmo_geodo_reflete') ? 0.12 : 0;
     const thornsPct = relicThornsPct + geodeHelmReflectPct;
     if (thornsPct > 0 && adjustedDmg > 0) {
@@ -3405,45 +3420,23 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           currentNode?.encounterEnemyIds
         );
 
-    // Apply passive Relics bonuses cleanly for this combat
-    const relicB = getRelicBonuses(run.relicsJson ?? []);
-    if (
-      relicB.atk ||
-      relicB.mag ||
-      relicB.def ||
-      relicB.res ||
-      relicB.spd ||
-      relicB.crit ||
-      relicB.maxHp ||
-      relicB.maxHpPct ||
-      relicB.startMana ||
-      relicB.startShieldPct
-    ) {
-      allies = allies.map((a) => {
-        const pctHpGain = Math.round(a.maxHp * relicB.maxHpPct);
-        const totalHpGain = relicB.maxHp + pctHpGain;
-        const nextMaxHp = a.maxHp + totalHpGain;
-        const startShield = Math.round(nextMaxHp * relicB.startShieldPct);
-        return {
-          ...a,
-          maxHp: nextMaxHp,
-          hp: Math.min(nextMaxHp, a.hp + totalHpGain),
-          mana: Math.min(a.maxMana + relicB.startMana, a.mana + relicB.startMana),
-          maxMana: a.maxMana + relicB.startMana,
-          atk: a.atk + relicB.atk,
-          mag: a.mag + relicB.mag,
-          def: a.def + relicB.def,
-          res: a.res + relicB.res,
-          spd: a.spd + relicB.spd,
-          crit: Math.min(0.95, +(a.crit + relicB.crit).toFixed(4)),
-          shield: a.shield + startShield,
-          statuses:
-            startShield > 0
-              ? addOrRefreshStatus(a.statuses, 'escudo', 3)
-              : a.statuses,
-        };
-      });
-    }
+    // Apply per-hero Turn 1 utility artifact effects (Shield on Turn 1).
+    // Note: stat bonuses (+HP/+Mana/+ATK/+MAG/+DEF/+RES/+SPD/+CRIT) are already computed
+    // deterministically in recalculateHeroStats per hero owner (ZERO double-counting or leakage!).
+    allies = allies.map((a) => {
+      const art = getArtifactStatBonuses(
+        resolveHeroActiveArtifact(a, run.relicsJson)
+      );
+      const startShield =
+        art.startShieldFlat +
+        (art.startShieldPct ? Math.round(a.maxHp * art.startShieldPct) : 0);
+      if (startShield <= 0) return a;
+      return {
+        ...a,
+        shield: a.shield + startShield,
+        statuses: addOrRefreshStatus(a.statuses, 'escudo', 3),
+      };
+    });
 
     // Apply Exclusive Equipment start-of-combat passives:
     // - Botas do Passo Fantasma (+12 Shield!)
@@ -4204,20 +4197,31 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           }))
         : allies;
 
-      const relicB = getRelicBonuses(run.relicsJson ?? []);
+      const soloArtifactBonuses = getArtifactStatBonuses(
+        getActiveArtifactFromList(run.relicsJson)
+      );
       const baseGold = enemies.reduce((sum, e) => sum + e.goldReward, 0);
       const hasCorsarioSolo = allies.some(
         (a) => a.evolutionPassiveId === 'corsario_fortuna'
       );
       const totalGold = Math.round(
-        baseGold * (1 + relicB.goldBonusPct + (!getMpBridge().isMultiplayer() && hasCorsarioSolo ? 0.3 : 0))
+        baseGold *
+          (1 +
+            (!getMpBridge().isMultiplayer()
+              ? soloArtifactBonuses.goldBonusPct + (hasCorsarioSolo ? 0.3 : 0)
+              : 0))
       );
       const afterSustain = applyPostCombatSustain(run, alliesWithEliteBonus);
 
-      // Relic drops from Elite or Boss battles
-      const nextRelics = [...(afterSustain.relicsJson ?? [])];
+      // Relic drops from Elite or Boss battles (strictly capped at MAX_ARTIFACTS_PER_PLAYER = 1)
+      const existingSoloArt = getActiveArtifactFromList(afterSustain.relicsJson);
+      const nextRelics = existingSoloArt ? [existingSoloArt] : [];
       let droppedRelic: RelicDTO | null = null;
-      if (isEliteBattle || isBossBattle) {
+      if (
+        !getMpBridge().isMultiplayer() &&
+        (isEliteBattle || isBossBattle) &&
+        nextRelics.length < MAX_ARTIFACTS_PER_PLAYER
+      ) {
         droppedRelic = pickRandomRelic(
           nextRelics.map((r) => r.id),
           isBossBattle
@@ -4378,14 +4382,17 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       if (isCoop) {
         const goldDeltaByPlayer: Record<string, number> = {};
         for (const m of mp.getMembers()) {
+          const memberGoldBonus = getArtifactStatBonuses(
+            getActiveArtifactFromList(m.relicsJson)
+          ).goldBonusPct;
           const ownsCorsario = allies.some(
             (a) =>
               a.ownerPlayerId === m.playerId &&
               a.evolutionPassiveId === 'corsario_fortuna'
           );
-          goldDeltaByPlayer[m.playerId] = ownsCorsario
-            ? Math.round(totalGold * 1.3)
-            : totalGold;
+          goldDeltaByPlayer[m.playerId] = Math.round(
+            baseGold * (1 + memberGoldBonus + (ownsCorsario ? 0.3 : 0))
+          );
         }
         const targetCoopPhase = hasPendingProgression
           ? 'levelup'
@@ -7871,16 +7878,26 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
               true,
               curNode?.encounterEnemyIds
             );
-        // Apply Exclusive Equipment start-of-combat passives in Co-op:
+        // Apply Exclusive Equipment + Per-Hero Owner Artifact Turn-1 passives in Co-op:
         // - Botas do Passo Fantasma (+12 Shield!)
         // - Sandálias da Miragem (+1 Mana on turn 1!)
+        // - Broche do Guardião / Núcleo Rúnico Carmesim (owner-only Turn 1 Shield!)
         nextAllies = nextAllies.map((a) => {
           const passives = getHeroEquipmentPassives(a.equipment);
+          const art = getArtifactStatBonuses(
+            resolveHeroActiveArtifact(a, normalizedRun.relicsJson)
+          );
           let updated = { ...a, firstUltCdReduced: false };
-          if (passives.has('botas_escudo_inicial')) {
+          const totalStartShield =
+            (passives.has('botas_escudo_inicial') ? 12 : 0) +
+            art.startShieldFlat +
+            (art.startShieldPct
+              ? Math.round(updated.maxHp * art.startShieldPct)
+              : 0);
+          if (totalStartShield > 0) {
             updated = {
               ...updated,
-              shield: updated.shield + 12,
+              shield: updated.shield + totalStartShield,
               statuses: addOrRefreshStatus(updated.statuses, 'escudo', 3),
             };
           }
@@ -8262,7 +8279,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         nextAllocated,
         hero.eventBonuses,
         hero.evolutionId,
-        hero.equipment
+        hero.equipment,
+        resolveHeroActiveArtifact(hero, run.relicsJson)
       );
 
       // Exact instant current resource adjustments:
@@ -8305,7 +8323,9 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       if (!hero || !evo) return;
 
       sound.playLevelUp();
-      updateCombatant(hero.id, (c) => applyCombatantEvolution(c, evolutionId));
+      updateCombatant(hero.id, (c) =>
+        applyCombatantEvolution(c, evolutionId, run.relicsJson)
+      );
       set((s) => ({
         combatLog: [
           ...s.combatLog,
@@ -8436,7 +8456,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           nextAllocated,
           hero.eventBonuses,
           hero.evolutionId,
-          hero.equipment
+          hero.equipment,
+          resolveHeroActiveArtifact(hero, run.relicsJson)
         );
 
         const hpDelta = validSpent > 0 ? deltaVit * 7 + deltaStr * 2 : 0;
@@ -9481,18 +9502,105 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       set({ isBusy: false });
     },
 
-    buyShopRelic: async (relic: RelicDTO, price: number) => {
-      const { run, shopStock, isBusy } = get();
-      if (!run || !shopStock || isBusy || run.gold < price) return;
-      if ((run.relicsJson ?? []).some((r) => r.id === relic.id)) return;
+    buyShopRelic: async (
+      relic: RelicDTO,
+      price: number,
+      replaceExisting = false
+    ) => {
+      const { run, allies, shopStock, isBusy } = get();
+      if (!run || !shopStock || isBusy) {
+        return { ok: false, error: 'Loja indisponível no momento.' };
+      }
+
+      const currentArtifact = getActiveArtifactFromList(run.relicsJson);
+      if (currentArtifact && currentArtifact.id === relic.id) {
+        return { ok: false, error: 'Você já possui este artefato equipado.' };
+      }
+
+      if (run.gold < price) {
+        return {
+          ok: false,
+          error: 'Ouro insuficiente para comprar este artefato.',
+        };
+      }
+
+      if (
+        currentArtifact &&
+        (run.relicsJson?.length ?? 0) >= MAX_ARTIFACTS_PER_PLAYER &&
+        !replaceExisting
+      ) {
+        return {
+          ok: false,
+          requiresConfirmation: true,
+          currentArtifactId: currentArtifact.id,
+        };
+      }
 
       sound.playLevelUp();
       set({ isBusy: true });
 
+      const nextRelicsList: RelicDTO[] = [relic];
+
+      // Deterministically recalculate ALL Solo heroes with the new single artifact
+      // (removing any previous artifact bonuses cleanly and clamping current HP/Mana!)
+      const recalculatedAllies = allies.map((hero) => {
+        const computed = recalculateHeroStats(
+          normalizeClassName(hero.className),
+          hero.level,
+          hero.allocatedStats,
+          hero.eventBonuses,
+          hero.evolutionId,
+          hero.equipment,
+          relic
+        );
+        const hpGain = Math.max(0, computed.maxHp - hero.maxHp);
+        const manaGain = Math.max(0, computed.maxMana - hero.maxMana);
+        const nextHp =
+          hero.hp > 0
+            ? Math.max(1, Math.min(computed.maxHp, hero.hp + hpGain))
+            : 0;
+        const nextMana = Math.max(
+          0,
+          Math.min(computed.maxMana, hero.mana + manaGain)
+        );
+        return {
+          ...hero,
+          hp: nextHp,
+          maxHp: computed.maxHp,
+          mana: nextMana,
+          maxMana: computed.maxMana,
+          atk: computed.atk,
+          mag: computed.mag,
+          def: computed.def,
+          res: computed.res,
+          spd: computed.spd,
+          crit: computed.crit,
+        };
+      });
+
+      const nextParty = recalculatedAllies.map((live, idx) =>
+        toPartyMemberState(live, idx)
+      );
+      const leader = nextParty[0];
+
       const updatedRun: RunDTO = {
         ...run,
         gold: run.gold - price,
-        relicsJson: [...(run.relicsJson ?? []), relic],
+        relicsJson: nextRelicsList,
+        hp: leader?.hp ?? run.hp,
+        maxHp: leader?.maxHp ?? run.maxHp,
+        mana: leader?.mana ?? run.mana,
+        maxMana: leader?.maxMana ?? run.maxMana,
+        statsJson: {
+          ...run.statsJson,
+          atk: leader?.atk ?? run.statsJson.atk,
+          mag: leader?.mag ?? run.statsJson.mag,
+          def: leader?.def ?? run.statsJson.def,
+          res: leader?.res ?? run.statsJson.res,
+          spd: leader?.spd ?? run.statsJson.spd,
+          crit: leader?.crit ?? run.statsJson.crit,
+          party: nextParty,
+        },
       };
 
       const nextStock: ShopStock = {
@@ -9502,8 +9610,15 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         ),
       };
 
-      await persistRun(updatedRun, `Relíquia ${relic.name} obtida!`);
+      set({ allies: recalculatedAllies, run: updatedRun });
+      await persistRun(
+        updatedRun,
+        currentArtifact
+          ? `Artefato substituído por ${relic.name}!`
+          : `Artefato ${relic.name} equipado!`
+      );
       set({ shopStock: nextStock, isBusy: false });
+      return { ok: true };
     },
 
     healHeroAtShop: async (heroId: string) => {
@@ -9646,7 +9761,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             hero.allocatedStats,
             hero.eventBonuses,
             hero.evolutionId,
-            hero.equipment
+            hero.equipment,
+            resolveHeroActiveArtifact(hero, run.relicsJson)
           );
           const baseHeal =
             hero.hp > 0 ? Math.round(computed.maxHp * 0.3) : 0;
@@ -10452,7 +10568,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
                 h.allocatedStats,
                 h.eventBonuses,
                 h.evolutionId,
-                h.equipment
+                h.equipment,
+                resolveHeroActiveArtifact(h, workRun.relicsJson)
               );
               const nextMastery = Array.from(
                 new Set([...(h.masterySkillIds ?? []), ...(h.unlockedSkillIds ?? [])])

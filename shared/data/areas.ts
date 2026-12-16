@@ -182,43 +182,47 @@ export function getAreaConfig(
   };
 }
 
+export const MAX_ARTIFACTS_PER_PLAYER = 1;
+
 export const RELICS_CATALOG: RelicDTO[] = [
   {
     id: 'amuleto_rubi',
     name: 'Amuleto de Rubi',
-    description: '+12% HP Máximo para todos os heróis da equipe.',
+    description: 'Seus heróis ganham +6% HP Máximo.',
     rarity: 'common',
     icon: 'heart',
-    effect: { maxHpBonusPct: 0.12 },
+    effect: { maxHpBonusPct: 0.06 },
   },
   {
     id: 'anel_runico',
     name: 'Anel Rúnico',
-    description: '+1 de Mana inicial extra no começo de cada combate.',
+    description: 'Seus heróis ganham +1 Mana Máxima.',
     rarity: 'common',
     icon: 'sparkles',
-    effect: { startManaBonus: 1 },
+    effect: { maxManaBonus: 1 },
   },
   {
     id: 'lamina_serrilhada',
     name: 'Lâmina Serrilhada',
-    description: '+8% de chance de Crítico para todos os heróis.',
+    description: 'Seus heróis ganham +4% de chance de Crítico.',
     rarity: 'rare',
     icon: 'sword',
-    effect: { critBonus: 0.08 },
+    effect: { critBonus: 0.04 },
   },
   {
     id: 'capa_espinhos',
     name: 'Capa de Espinhos',
-    description: 'Reflete 15% de todo dano recebido de volta ao atacante.',
+    description:
+      'Seus heróis ganham +1 DEF e refletem 10% do dano recebido ao atacante.',
     rarity: 'rare',
     icon: 'shield',
-    effect: { thornsReflectPct: 0.15 },
+    effect: { defBonus: 1, thornsReflectPct: 0.1 },
   },
   {
     id: 'amuleto_musgo',
     name: 'Amuleto de Musgo Vivo',
-    description: '+10% de cura adicional de HP após cada combate vencido.',
+    description:
+      'Seus heróis ganham +10% de cura adicional de HP após cada combate vencido.',
     rarity: 'common',
     icon: 'leaf',
     effect: { postCombatHealPct: 0.1 },
@@ -226,68 +230,183 @@ export const RELICS_CATALOG: RelicDTO[] = [
   {
     id: 'presa_obsidiana',
     name: 'Presa de Obsidiana',
-    description: '+4 ATK e +4% de chance de Crítico para todos os heróis.',
+    description: 'Seus heróis ganham +2 ATK e +3% de chance de Crítico.',
     rarity: 'common',
     icon: 'sword',
-    effect: { atkBonus: 4, critBonus: 0.04 },
+    effect: { atkBonus: 2, critBonus: 0.03 },
   },
   {
     id: 'prisma_lunar',
     name: 'Prisma Lunar',
-    description: '+5 MAG e +3 RES para todos os heróis da party.',
+    description: 'Seus heróis ganham +2 MAG e +2 RES.',
     rarity: 'common',
     icon: 'sparkles',
-    effect: { magBonus: 5, resBonus: 3 },
+    effect: { magBonus: 2, resBonus: 2 },
   },
   {
     id: 'broche_guardiao',
     name: 'Broche do Guardião',
-    description: 'Toda a party inicia combates com Escudo igual a 15% do HP Máx.',
+    description:
+      'Seus heróis ganham +2 DEF e iniciam cada combate com 10 de Escudo no 1º turno.',
     rarity: 'rare',
     icon: 'shield',
-    effect: { startShieldPct: 0.15, defBonus: 3 },
+    effect: { defBonus: 2, startShieldFlat: 10 },
   },
   {
     id: 'bolsa_mercador_dourado',
     name: 'Selo do Mercador Dourado',
-    description: '+25% de Ouro ganho em todos os combates.',
+    description: 'Você ganha +15% de Ouro individual ao vencer combates.',
     rarity: 'common',
     icon: 'coins',
-    effect: { goldBonusPct: 0.25 },
+    effect: { goldBonusPct: 0.15 },
   },
   {
     id: 'tomo_experiencia',
     name: 'Tomo dos Anciões',
-    description: '+20% de XP ganho ao abater inimigos.',
+    description: 'Seus heróis ganham +12% de XP adicional ao abater inimigos.',
     rarity: 'rare',
     icon: 'book',
-    effect: { xpBonusPct: 0.2 },
+    effect: { xpBonusPct: 0.12 },
   },
   {
     id: 'coracao_floresta',
     name: 'Coração da Floresta',
-    description: '+18 HP Máx e +4 DEF/RES para todos os heróis.',
+    description: 'Seus heróis ganham +12 HP Máximo, +1 DEF e +1 RES.',
     rarity: 'boss',
     icon: 'heart',
-    effect: { maxHpBonus: 18, defBonus: 4, resBonus: 4 },
+    effect: { maxHpBonus: 12, defBonus: 1, resBonus: 1 },
   },
   {
     id: 'coroa_espectro',
     name: 'Coroa do Espectro',
-    description: '+8 MAG, +6 ATK e +2 SPD para toda a equipe.',
+    description: 'Seus heróis ganham +2 ATK, +3 MAG e +1 SPD.',
     rarity: 'boss',
     icon: 'crown',
-    effect: { atkBonus: 6, magBonus: 8, spdBonus: 2 },
+    effect: { atkBonus: 2, magBonus: 3, spdBonus: 1 },
   },
   {
     id: 'nucleo_runico',
     name: 'Núcleo Rúnico Carmesim',
-    description: '+8% CRIT, +6 ATK/MAG e Escudo inicial de 20% HP Máx.',
+    description:
+      'Seus heróis ganham +3 ATK, +3 MAG, +3% CRIT e 12 de Escudo no 1º turno.',
     rarity: 'boss',
     icon: 'flame',
-    effect: { atkBonus: 6, magBonus: 6, critBonus: 0.08, startShieldPct: 0.2 },
+    effect: { atkBonus: 3, magBonus: 3, critBonus: 0.03, startShieldFlat: 12 },
   },
 ];
+
+export interface ActiveArtifactBonuses {
+  atk: number;
+  mag: number;
+  def: number;
+  res: number;
+  spd: number;
+  crit: number;
+  maxHp: number;
+  maxHpPct: number;
+  maxMana: number;
+  startMana: number;
+  startShieldFlat: number;
+  startShieldPct: number;
+  thornsReflectPct: number;
+  postCombatHealPct: number;
+  goldBonusPct: number;
+  xpBonusPct: number;
+}
+
+const ZERO_ARTIFACT_BONUSES: ActiveArtifactBonuses = {
+  atk: 0,
+  mag: 0,
+  def: 0,
+  res: 0,
+  spd: 0,
+  crit: 0,
+  maxHp: 0,
+  maxHpPct: 0,
+  maxMana: 0,
+  startMana: 0,
+  startShieldFlat: 0,
+  startShieldPct: 0,
+  thornsReflectPct: 0,
+  postCombatHealPct: 0,
+  goldBonusPct: 0,
+  xpBonusPct: 0,
+};
+
+/**
+ * Resolves the single active artifact for a player (enforcing MAX_ARTIFACTS_PER_PLAYER = 1
+ * and upgrading any legacy saved RelicDTO snapshot to its canonical rebalanced catalog stats).
+ */
+export function getActiveArtifactFromList(
+  relics?: RelicDTO[] | null
+): RelicDTO | null {
+  if (!Array.isArray(relics) || relics.length === 0) return null;
+  const first = relics[0];
+  if (!first || !first.id) return null;
+  const canonical = RELICS_CATALOG.find((r) => r.id === first.id);
+  return canonical ?? first;
+}
+
+/**
+ * Deterministically extracts stat & utility bonuses from at most 1 active artifact.
+ */
+export function getArtifactStatBonuses(
+  artifactOrList?: RelicDTO | RelicDTO[] | null
+): ActiveArtifactBonuses {
+  const artifact = Array.isArray(artifactOrList)
+    ? getActiveArtifactFromList(artifactOrList)
+    : artifactOrList
+    ? RELICS_CATALOG.find((r) => r.id === artifactOrList.id) ?? artifactOrList
+    : null;
+  if (!artifact?.effect) return { ...ZERO_ARTIFACT_BONUSES };
+  const e = artifact.effect;
+  return {
+    atk: e.atkBonus ?? 0,
+    mag: e.magBonus ?? 0,
+    def: e.defBonus ?? 0,
+    res: e.resBonus ?? 0,
+    spd: e.spdBonus ?? 0,
+    crit: e.critBonus ?? 0,
+    maxHp: e.maxHpBonus ?? 0,
+    maxHpPct: e.maxHpBonusPct ?? 0,
+    maxMana: e.maxManaBonus ?? e.startManaBonus ?? 0,
+    startMana: e.startManaBonus ?? 0,
+    startShieldFlat: e.startShieldFlat ?? 0,
+    startShieldPct: e.startShieldPct ?? 0,
+    thornsReflectPct: e.thornsReflectPct ?? 0,
+    postCombatHealPct: e.postCombatHealPct ?? 0,
+    goldBonusPct: e.goldBonusPct ?? 0,
+    xpBonusPct: e.xpBonusPct ?? 0,
+  };
+}
+
+/**
+ * Formats concise human-readable bonus chips for tooltips and replacement modals.
+ */
+export function formatArtifactBonusesSummary(artifact: RelicDTO): string[] {
+  const b = getArtifactStatBonuses(artifact);
+  const pills: string[] = [];
+  if (b.maxHp) pills.push(`+${b.maxHp} HP Máx`);
+  if (b.maxHpPct) pills.push(`+${Math.round(b.maxHpPct * 100)}% HP Máx`);
+  if (b.maxMana) pills.push(`+${b.maxMana} Mana Máx`);
+  if (b.atk) pills.push(`+${b.atk} ATK`);
+  if (b.mag) pills.push(`+${b.mag} MAG`);
+  if (b.def) pills.push(`+${b.def} DEF`);
+  if (b.res) pills.push(`+${b.res} RES`);
+  if (b.spd) pills.push(`+${b.spd} SPD`);
+  if (b.crit) pills.push(`+${Math.round(b.crit * 100)}% CRIT`);
+  if (b.startShieldFlat) pills.push(`${b.startShieldFlat} Escudo (1º turno)`);
+  if (b.startShieldPct)
+    pills.push(`${Math.round(b.startShieldPct * 100)}% Escudo (1º turno)`);
+  if (b.thornsReflectPct)
+    pills.push(`Reflete ${Math.round(b.thornsReflectPct * 100)}% dano`);
+  if (b.postCombatHealPct)
+    pills.push(`+${Math.round(b.postCombatHealPct * 100)}% cura pós-combate`);
+  if (b.goldBonusPct)
+    pills.push(`+${Math.round(b.goldBonusPct * 100)}% Ouro individual`);
+  if (b.xpBonusPct) pills.push(`+${Math.round(b.xpBonusPct * 100)}% XP`);
+  return pills;
+}
 
 export function pickRandomRelic(
   ownedRelicIds: string[],

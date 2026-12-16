@@ -58,7 +58,9 @@ import {
 } from '../../../shared/data/enemies.js';
 import { pickNextEvent } from '../../../shared/utils/eventDirector.js';
 import {
+  MAX_ARTIFACTS_PER_PLAYER,
   RELICS_CATALOG,
+  getActiveArtifactFromList,
   getAreaConfig,
   pickRandomRelic,
 } from '../../../shared/data/areas.js';
@@ -397,7 +399,8 @@ async function applyBranchingEventEffectToRoom(
             crit: h.bonusCrit,
           },
           h.evolutionId,
-          h.equipment
+          h.equipment,
+          getServerHeroActiveArtifact(h, members)
         );
         maxHp = computed.maxHp;
         maxMana = computed.maxMana;
@@ -1038,7 +1041,20 @@ function buildNextAreaTransition(
   };
 }
 
-function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState {
+function getServerHeroActiveArtifact(
+  hero: Pick<PartyMemberState, 'ownerPlayerId'>,
+  members: Array<Pick<RoomMemberRow, 'playerId' | 'relicsJson'>>
+): RelicDTO | null {
+  if (!hero.ownerPlayerId) return null;
+  const owner = members.find((m) => m.playerId === hero.ownerPlayerId);
+  return owner ? getActiveArtifactFromList(owner.relicsJson) : null;
+}
+
+function applyXpToHero(
+  hero: PartyMemberState,
+  xpGain: number,
+  activeArtifact?: RelicDTO | null
+): PartyMemberState {
   if (xpGain <= 0) return hero;
   const prevLevel = hero.level;
   let level = hero.level;
@@ -1099,7 +1115,8 @@ function applyXpToHero(hero: PartyMemberState, xpGain: number): PartyMemberState
       crit: hero.bonusCrit,
     },
     hero.evolutionId,
-    hero.equipment
+    hero.equipment,
+    activeArtifact
   );
 
   const levelHeal =
@@ -1299,6 +1316,7 @@ const playerActionSchema = z.discriminatedUnion('action', [
     action: z.literal('shop_buy_relic'),
     relicId: z.string().min(1),
     price: z.number().int().min(0),
+    replaceExisting: z.boolean().optional(),
   }),
   z.object({
     action: z.literal('shop_heal_hero'),
@@ -2638,6 +2656,7 @@ router.post('/:code/hero-progression', async (req, res, next) => {
             agi: prevAlloc.agi + deltas.agi,
           };
 
+          const heroActiveArtifact = getServerHeroActiveArtifact(hero, members);
           const className = normalizeClassName(hero.className);
           const prevComputed = recalculateServerHeroStats(
             className,
@@ -2654,7 +2673,8 @@ router.post('/:code/hero-progression', async (req, res, next) => {
               crit: hero.bonusCrit,
             },
             hero.evolutionId,
-            hero.equipment
+            hero.equipment,
+            heroActiveArtifact
           );
           const nextComputed = recalculateServerHeroStats(
             className,
@@ -2671,7 +2691,8 @@ router.post('/:code/hero-progression', async (req, res, next) => {
               crit: hero.bonusCrit,
             },
             hero.evolutionId,
-            hero.equipment
+            hero.equipment,
+            heroActiveArtifact
           );
 
           const hpGain = Math.max(0, nextComputed.maxHp - prevComputed.maxHp);
@@ -3885,29 +3906,170 @@ router.post('/:code/player-action', async (req, res, next) => {
         })
         .where(eq(roomMembers.id, member.id));
     } else if (body.action === 'shop_buy_relic') {
-      if (member.gold < body.price) {
-        res.status(400).json({ error: 'Ouro insuficiente para comprar esta relíquia.' });
-        return;
-      }
       const relicDef = RELICS_CATALOG.find((r) => r.id === body.relicId);
       if (!relicDef) {
-        res.status(404).json({ error: 'Relíquia não encontrada no catálogo.' });
+        res.status(404).json({ error: 'Artefato não encontrado no catálogo.' });
         return;
       }
-      const currentRelics: RelicDTO[] = [...(member.relicsJson ?? [])];
-      if (currentRelics.some((r) => r.id === relicDef.id)) {
-        res.status(409).json({ error: 'Você já possui esta relíquia.' });
+
+      const currentArtifact = getActiveArtifactFromList(member.relicsJson);
+      if (currentArtifact && currentArtifact.id === relicDef.id) {
+        res.status(409).json({
+          code: 'ARTIFACT_ALREADY_EQUIPPED',
+          error: 'Você já possui este artefato equipado.',
+        });
         return;
       }
-      currentRelics.push(relicDef);
+
+      if (member.gold < body.price) {
+        res
+          .status(400)
+          .json({ error: 'Ouro insuficiente para comprar este artefato.' });
+        return;
+      }
+
+      if (
+        currentArtifact &&
+        (member.relicsJson?.length ?? 0) >= MAX_ARTIFACTS_PER_PLAYER &&
+        body.replaceExisting !== true
+      ) {
+        res.status(409).json({
+          code: 'ARTIFACT_REPLACEMENT_REQUIRED',
+          requiresConfirmation: true,
+          currentArtifactId: currentArtifact.id,
+          error:
+            'Você já tem um artefato equipado. Confirme a substituição para continuar.',
+        });
+        return;
+      }
+
+      // Replace relics_json strictly with [relicDef] (max 1 artifact per player)
+      const nextRelicsList: RelicDTO[] = [relicDef];
+
+      // Deterministically recalculate ONLY the buyer's own heroes (zero leakage to other players!)
+      const party = (run.statsJson.party ?? []).map((hero) => {
+        const isOwner = hero.ownerPlayerId
+          ? hero.ownerPlayerId === authUser.id
+          : room.hostPlayerId === authUser.id;
+        if (!isOwner) return hero;
+
+        const computed = recalculateServerHeroStats(
+          normalizeClassName(hero.className),
+          hero.level,
+          hero.allocatedStats ?? { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
+          {
+            maxHp: hero.bonusMaxHp,
+            maxMana: hero.bonusMaxMana,
+            atk: hero.bonusAtk,
+            mag: hero.bonusMag,
+            def: hero.bonusDef,
+            res: hero.bonusRes,
+            spd: hero.bonusSpd,
+            crit: hero.bonusCrit,
+          },
+          hero.evolutionId,
+          hero.equipment,
+          relicDef
+        );
+
+        const hpGain = Math.max(0, computed.maxHp - hero.maxHp);
+        const manaGain = Math.max(0, computed.maxMana - hero.maxMana);
+        const nextHp =
+          hero.hp > 0
+            ? Math.max(1, Math.min(computed.maxHp, hero.hp + hpGain))
+            : 0;
+        const nextMana = Math.max(
+          0,
+          Math.min(computed.maxMana, hero.mana + manaGain)
+        );
+
+        return {
+          ...hero,
+          hp: nextHp,
+          maxHp: computed.maxHp,
+          mana: nextMana,
+          maxMana: computed.maxMana,
+          atk: computed.atk,
+          mag: computed.mag,
+          def: computed.def,
+          res: computed.res,
+          spd: computed.spd,
+          crit: computed.crit,
+        };
+      });
+
+      const leader = party[0];
 
       await db
         .update(roomMembers)
         .set({
           gold: member.gold - body.price,
-          relicsJson: currentRelics,
+          relicsJson: nextRelicsList,
         })
         .where(eq(roomMembers.id, member.id));
+
+      const [savedRun] = await db
+        .update(runs)
+        .set({
+          hp: leader?.hp ?? run.hp,
+          maxHp: leader?.maxHp ?? run.maxHp,
+          mana: leader?.mana ?? run.mana,
+          maxMana: leader?.maxMana ?? run.maxMana,
+          statsJson: {
+            ...run.statsJson,
+            atk: leader?.atk ?? run.statsJson.atk,
+            mag: leader?.mag ?? run.statsJson.mag,
+            def: leader?.def ?? run.statsJson.def,
+            res: leader?.res ?? run.statsJson.res,
+            spd: leader?.spd ?? run.statsJson.spd,
+            crit: leader?.crit ?? run.statsJson.crit,
+            party,
+          },
+          updatedAt: new Date(),
+        })
+        .where(eq(runs.id, run.id))
+        .returning();
+      if (savedRun) updatedRun = savedRun;
+
+      // Mirror updated stats into syncState.combatState.allies if present
+      if (
+        nextSync?.combatState &&
+        Array.isArray((nextSync.combatState as { allies?: unknown[] }).allies)
+      ) {
+        const cs = nextSync.combatState as Record<string, unknown> & {
+          allies: Array<Record<string, unknown>>;
+        };
+        const patchedAllies = cs.allies.map((a, idx) => {
+          const matched = party.find((p, pIdx) =>
+            typeof a.slot === 'number' ? a.slot === p.slot : pIdx === idx
+          );
+          if (!matched) return a;
+          const isOwner = matched.ownerPlayerId
+            ? matched.ownerPlayerId === authUser.id
+            : room.hostPlayerId === authUser.id;
+          if (!isOwner) return a;
+          return {
+            ...a,
+            hp: matched.hp,
+            maxHp: matched.maxHp,
+            mana: matched.mana,
+            maxMana: matched.maxMana,
+            atk: matched.atk,
+            mag: matched.mag,
+            def: matched.def,
+            res: matched.res,
+            spd: matched.spd,
+            crit: matched.crit,
+          };
+        });
+        nextSync = {
+          ...nextSync,
+          combatState: {
+            ...cs,
+            allies: patchedAllies,
+          },
+        };
+      }
     } else if (
       body.action === 'shop_heal_hero' ||
       body.action === 'shop_revive_hero'
@@ -3995,7 +4157,11 @@ router.post('/:code/player-action', async (req, res, next) => {
           hero.maxMana,
           hero.mana + Math.round(hero.maxMana * 0.7)
         );
-        return applyXpToHero({ ...hero, hp: healedHp, mana: healedMana }, xpGain);
+        return applyXpToHero(
+          { ...hero, hp: healedHp, mana: healedMana },
+          xpGain,
+          getActiveArtifactFromList(member.relicsJson)
+        );
       });
 
       const nextMods =
@@ -4174,7 +4340,8 @@ router.post('/:code/evolve-hero', async (req, res, next) => {
         crit: hero.bonusCrit,
       },
       evo.id,
-      hero.equipment
+      hero.equipment,
+      getServerHeroActiveArtifact(hero, members)
     );
 
     const hpGain = Math.max(0, computed.maxHp - hero.maxHp);
@@ -4411,7 +4578,13 @@ router.post('/:code/ready-check', async (req, res, next) => {
           const xpBonus = evoEventDef?.supportXpReward ?? 30;
           const callerMember = members.find((m) => m.playerId === authUser.id);
           const nextParty = party.map((h) =>
-            h.ownerPlayerId === authUser.id ? applyXpToHero(h, xpBonus) : h
+            h.ownerPlayerId === authUser.id
+              ? applyXpToHero(
+                  h,
+                  xpBonus,
+                  getActiveArtifactFromList(callerMember?.relicsJson)
+                )
+              : h
           );
           const leader = nextParty[0];
 
