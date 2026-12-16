@@ -24,8 +24,10 @@ import {
   useBattleStore,
   type BattleCombatant,
 } from '../store/battleStore';
+import { useMultiplayerStore } from '../store/multiplayerStore';
 import { getAreaConfig } from '@shared/data/areas';
 import { COMBAT_MODIFIER_LABELS } from '@shared/data/events';
+import { findEvolutionById } from '@shared/data/evolutions';
 import { StatusBadge } from './CombatantModel';
 
 export function BattleHUD() {
@@ -61,7 +63,24 @@ export function BattleHUD() {
   const openLeaderboard = useBattleStore((s) => s.openLeaderboard);
   const returnToMenu = useBattleStore((s) => s.returnToMenu);
 
+  const mpMode = useMultiplayerStore((s) => s.mode);
+  const mpMembers = useMultiplayerStore((s) => s.members);
+  const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
+  const mpIsHost = useMultiplayerStore((s) => s.isHost);
+
   if (!run) return null;
+
+  const isCoop = mpMode === 'multiplayer';
+  const myMember = isCoop
+    ? mpMembers.find((m) => m.playerId === myPlayerId) ?? null
+    : null;
+  const displayedGold = isCoop ? myMember?.gold ?? 0 : run.gold;
+  const isHeroMine = (u: BattleCombatant | undefined): boolean => {
+    if (!u || u.team !== 'ally') return false;
+    if (!isCoop) return true;
+    if (!u.ownerPlayerId) return mpIsHost;
+    return u.ownerPlayerId === myPlayerId;
+  };
 
   const allUnitsMap = new Map<string, BattleCombatant>();
   [...allies, ...enemies].forEach((u) => allUnitsMap.set(u.id, u));
@@ -73,19 +92,35 @@ export function BattleHUD() {
   const activeUnit = activeCombatantId
     ? allUnitsMap.get(activeCombatantId)
     : undefined;
-  const primaryAlly = allies.find((a) => a.id === 'ally-main') ?? allies[0];
+  const primaryAlly =
+    (isCoop ? allies.find((a) => isHeroMine(a)) : undefined) ??
+    allies.find((a) => a.id === 'ally-main') ??
+    allies[0];
   const displayedHero =
     activeUnit && activeUnit.team === 'ally' ? activeUnit : primaryAlly;
 
+  const isMyActiveTurn =
+    !isCoop ||
+    Boolean(activeUnit && activeUnit.team === 'ally' && isHeroMine(activeUnit));
+
   const isPlayerControllable =
-    phase === 'PLAYER_TURN' ||
-    phase === 'SELECT_SKILL' ||
-    phase === 'SELECT_TARGET';
+    isMyActiveTurn &&
+    (phase === 'PLAYER_TURN' ||
+      phase === 'SELECT_SKILL' ||
+      phase === 'SELECT_TARGET');
+
+  const isWaitingForTeammate =
+    isCoop &&
+    Boolean(activeUnit && activeUnit.team === 'ally' && !isMyActiveTurn) &&
+    phase !== 'EXECUTING_ANIMATION';
 
   const pendingSkill =
     displayedHero?.skills.find((sk) => sk.id === pendingSkillId) ?? null;
 
-  const consumables = run.inventoryJson.filter(
+  const activeInventory = isCoop
+    ? myMember?.inventoryJson ?? []
+    : run.inventoryJson;
+  const consumables = activeInventory.filter(
     (item) => item.type === 'consumable' && item.quantity > 0
   );
 
@@ -138,6 +173,28 @@ export function BattleHUD() {
         )
       )
     : 0;
+
+  const displayedEvolution = displayedHero?.evolutionId
+    ? findEvolutionById(displayedHero.evolutionId) ?? null
+    : null;
+  const displayedHeroClassTitle =
+    displayedHero?.evolutionName ??
+    displayedEvolution?.name ??
+    displayedHero?.className ??
+    '';
+  const displayedHeroPassiveDesc =
+    displayedHero?.evolutionPassiveDesc ??
+    displayedEvolution?.passiveDescription ??
+    null;
+  const displayedHeroAuraColor = displayedEvolution?.auraColor ?? null;
+
+  const displayedMasterySet = new Set(displayedHero?.masterySkillIds ?? []);
+  const primarySkills = (displayedHero?.skills ?? []).filter(
+    (sk) => !displayedMasterySet.has(sk.id) && !sk.isMilestone
+  );
+  const masterySkills = (displayedHero?.skills ?? []).filter(
+    (sk) => displayedMasterySet.has(sk.id) || sk.isMilestone
+  );
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 select-none">
@@ -324,8 +381,11 @@ export function BattleHUD() {
         <div className="space-y-1.5 max-h-[64vh] overflow-y-auto pr-0.5">
           {orderedUnits.map((unit) => {
             const isActing = unit.id === activeCombatantId;
+            const ownedByMe = isCoop && isHeroMine(unit);
             const isTargetableNow =
-              phase === 'SELECT_TARGET' && unit.team === pendingTargetTeam;
+              isMyActiveTurn &&
+              phase === 'SELECT_TARGET' &&
+              unit.team === pendingTargetTeam;
             const hpPct = Math.max(
               0,
               Math.min(100, (unit.hp / Math.max(1, unit.maxHp)) * 100)
@@ -352,6 +412,8 @@ export function BattleHUD() {
                     ? unit.team === 'ally'
                       ? 'border-emerald-400/60 bg-emerald-950/35 hover:border-emerald-300 cursor-pointer'
                       : 'border-rose-400/60 bg-rose-950/35 hover:border-amber-300 cursor-pointer'
+                    : ownedByMe
+                    ? 'border-sky-400/45 bg-sky-950/25'
                     : 'border-white/5 bg-slate-900/55'
                 }`}
               >
@@ -359,15 +421,36 @@ export function BattleHUD() {
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span
                       className={`h-2 w-2 shrink-0 rounded-full ${
-                        unit.team === 'ally' ? 'bg-emerald-400' : 'bg-rose-500'
+                        unit.team === 'ally'
+                          ? ownedByMe
+                            ? 'bg-sky-400'
+                            : 'bg-emerald-400'
+                          : 'bg-rose-500'
                       } ${isActing ? 'animate-pulse ring-2 ring-amber-300/60' : ''}`}
                     />
                     <span
                       className={`truncate text-xs font-semibold ${
-                        isActing ? 'text-amber-100' : 'text-slate-200'
+                        isActing
+                          ? 'text-amber-100'
+                          : ownedByMe
+                          ? 'text-sky-100'
+                          : 'text-slate-200'
                       }`}
+                      style={
+                        unit.team === 'ally' && unit.evolutionId
+                          ? {
+                              color:
+                                findEvolutionById(unit.evolutionId)?.auraColor ??
+                                undefined,
+                            }
+                          : undefined
+                      }
                     >
-                      {unit.name}{' '}
+                      {unit.team === 'ally' && unit.ownerUsername
+                        ? `${unit.evolutionName ?? unit.className} • @${unit.ownerUsername}`
+                        : unit.evolutionName
+                        ? `${unit.evolutionName}`
+                        : unit.name}{' '}
                       <span className="font-mono text-[10px] text-slate-400">
                         ({getEffectiveSpeed(unit)})
                       </span>
@@ -454,101 +537,201 @@ export function BattleHUD() {
           </div>
         )}
 
-        {/* Submenu 1: SELECT_SKILL */}
+        {/* Submenu 1: SELECT_SKILL (4 Primary/Evolved Skills + Separated ★ Maestria Section) */}
         {phase === 'SELECT_SKILL' && displayedHero && (
-          <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-amber-400/30 bg-slate-950/90 p-3 backdrop-blur-xl shadow-2xl">
+          <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-amber-400/30 bg-slate-950/92 p-3 backdrop-blur-xl shadow-2xl">
             <div className="flex items-center justify-between mb-2 px-1">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
-                Habilidades — {displayedHero.className} ({displayedHero.name})
-              </span>
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className="text-[11px] font-bold uppercase tracking-wider truncate"
+                  style={{
+                    color: displayedHeroAuraColor ?? '#fcd34d',
+                  }}
+                >
+                  Habilidades — {displayedHeroClassTitle} ({displayedHero.name})
+                </span>
+                {displayedHero.evolutionId && (
+                  <span
+                    className="shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] font-black uppercase tracking-wider"
+                    style={{
+                      color: displayedHeroAuraColor ?? '#fbbf24',
+                      borderColor: `${displayedHeroAuraColor ?? '#fbbf24'}65`,
+                      backgroundColor: `${displayedHeroAuraColor ?? '#fbbf24'}18`,
+                    }}
+                  >
+                    Evoluído
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={cancelSelection}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 hover:bg-white/10 hover:text-slate-100 transition"
+                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] text-slate-400 hover:bg-white/10 hover:text-slate-100 transition shrink-0"
               >
                 <X className="h-3 w-3" /> Voltar
               </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
-              {displayedHero.skills.map((skill) => {
-                const canAfford = displayedHero.mana >= skill.manaCost;
-                const cdRemaining = displayedHero.skillCooldowns[skill.id] ?? 0;
-                const onCooldown = cdRemaining > 0;
-                const isDisabled = !canAfford || onCooldown;
-                const vengeanceHot = Boolean(
-                  !onCooldown &&
-                    skill.vengeanceBonus &&
-                    displayedHero.tookDamageSinceLastTurn
-                );
-                return (
-                  <button
-                    key={skill.id}
-                    type="button"
-                    disabled={isDisabled}
-                    onClick={() => void chooseSkill(skill)}
-                    className={`flex flex-col text-left rounded-xl border px-3 py-2 transition ${
-                      onCooldown
-                        ? 'border-slate-700/75 bg-slate-950/75 opacity-55 cursor-not-allowed'
-                        : vengeanceHot
-                        ? 'border-rose-400/75 bg-rose-950/40 hover:bg-slate-800/80 disabled:opacity-40'
-                        : skill.isMilestone
-                        ? 'border-fuchsia-400/45 bg-fuchsia-950/25 hover:border-amber-300/80 hover:bg-slate-800/80 disabled:opacity-40'
-                        : 'border-white/10 bg-slate-900/80 hover:border-amber-400/60 hover:bg-slate-800/80 disabled:opacity-40'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 w-full">
-                      <span
-                        className={`inline-flex items-center gap-1 text-xs font-bold ${
-                          onCooldown ? 'text-slate-400' : 'text-slate-100'
-                        }`}
-                      >
-                        {skill.isMilestone && (
-                          <Star className="h-3 w-3 shrink-0 text-fuchsia-300 fill-fuchsia-300" />
-                        )}
-                        {skill.name}
-                        {vengeanceHot && (
-                          <span className="ml-1 text-[9px] text-rose-300">
-                            (+35%!)
-                          </span>
-                        )}
-                      </span>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {onCooldown ? (
-                          <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-950/80 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
-                            <Clock className="h-2.5 w-2.5" />
-                            Recarga: {cdRemaining}t
-                          </span>
-                        ) : (
-                          skill.cooldown > 0 && (
-                            <span
-                              title={`Tempo de recarga: ${skill.cooldown} ${
-                                skill.cooldown === 1 ? 'turno' : 'turnos'
-                              }`}
-                              className="rounded-md bg-slate-800/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-slate-400"
-                            >
-                              CD {skill.cooldown}t
-                            </span>
-                          )
-                        )}
+
+            <div className="max-h-64 overflow-y-auto pr-1 space-y-2.5">
+              {/* Core 4 Class / Evolution Skills */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                {primarySkills.map((skill) => {
+                  const canAfford = displayedHero.mana >= skill.manaCost;
+                  const cdRemaining = displayedHero.skillCooldowns[skill.id] ?? 0;
+                  const onCooldown = cdRemaining > 0;
+                  const isDisabled = !canAfford || onCooldown;
+                  const vengeanceHot = Boolean(
+                    !onCooldown &&
+                      skill.vengeanceBonus &&
+                      displayedHero.tookDamageSinceLastTurn
+                  );
+                  return (
+                    <button
+                      key={skill.id}
+                      type="button"
+                      disabled={isDisabled}
+                      onClick={() => void chooseSkill(skill)}
+                      className={`flex flex-col text-left rounded-xl border px-3 py-2 transition ${
+                        onCooldown
+                          ? 'border-slate-700/75 bg-slate-950/75 opacity-55 cursor-not-allowed'
+                          : vengeanceHot
+                          ? 'border-rose-400/75 bg-rose-950/40 hover:bg-slate-800/80 disabled:opacity-40'
+                          : skill.isEvolutionSkill
+                          ? 'border-amber-400/35 bg-slate-900/90 hover:border-amber-300/80 hover:bg-slate-800/85 disabled:opacity-40'
+                          : 'border-white/10 bg-slate-900/80 hover:border-amber-400/60 hover:bg-slate-800/80 disabled:opacity-40'
+                      }`}
+                      style={
+                        !onCooldown &&
+                        skill.isEvolutionSkill &&
+                        displayedHeroAuraColor
+                          ? { borderColor: `${displayedHeroAuraColor}55` }
+                          : undefined
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-2 w-full">
                         <span
-                          className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                            skill.manaCost === 0
-                              ? 'bg-slate-800 text-slate-300'
-                              : canAfford
-                              ? 'bg-blue-500/20 text-sky-300 border border-sky-400/30'
-                              : 'bg-rose-950 text-rose-400'
+                          className={`inline-flex items-center gap-1 text-xs font-bold ${
+                            onCooldown ? 'text-slate-400' : 'text-slate-100'
                           }`}
                         >
-                          {skill.manaCost} MP
+                          {skill.name}
+                          {vengeanceHot && (
+                            <span className="ml-1 text-[9px] text-rose-300">
+                              (+35%!)
+                            </span>
+                          )}
                         </span>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {onCooldown ? (
+                            <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-950/80 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                              <Clock className="h-2.5 w-2.5" />
+                              Recarga: {cdRemaining}t
+                            </span>
+                          ) : (
+                            skill.cooldown > 0 && (
+                              <span
+                                title={`Tempo de recarga: ${skill.cooldown} ${
+                                  skill.cooldown === 1 ? 'turno' : 'turnos'
+                                }`}
+                                className="rounded-md bg-slate-800/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-slate-400"
+                              >
+                                CD {skill.cooldown}t
+                              </span>
+                            )
+                          )}
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                              skill.manaCost === 0
+                                ? 'bg-slate-800 text-slate-300'
+                                : canAfford
+                                ? 'bg-blue-500/20 text-sky-300 border border-sky-400/30'
+                                : 'bg-rose-950 text-rose-400'
+                            }`}
+                          >
+                            {skill.manaCost} MP
+                          </span>
+                        </div>
                       </div>
-                    </div>
-                    <p className="text-[10px] text-slate-400 mt-0.5 leading-snug">
-                      {skill.description}
-                    </p>
-                  </button>
-                );
-              })}
+                      <p className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        {skill.description}
+                      </p>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Visually Separated ★ Maestria Section (Preserved Level 5+ Milestone Talents) */}
+              {masterySkills.length > 0 && (
+                <div className="pt-2 border-t border-fuchsia-400/25">
+                  <div className="flex items-center gap-1.5 px-1 mb-1.5">
+                    <Star className="h-3 w-3 text-fuchsia-300 fill-fuchsia-300" />
+                    <span className="text-[10px] font-black uppercase tracking-wider text-fuchsia-300">
+                      ★ Maestria (Talentos Preservados)
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {masterySkills.map((skill) => {
+                      const canAfford = displayedHero.mana >= skill.manaCost;
+                      const cdRemaining =
+                        displayedHero.skillCooldowns[skill.id] ?? 0;
+                      const onCooldown = cdRemaining > 0;
+                      const isDisabled = !canAfford || onCooldown;
+                      return (
+                        <button
+                          key={skill.id}
+                          type="button"
+                          disabled={isDisabled}
+                          onClick={() => void chooseSkill(skill)}
+                          className={`flex flex-col text-left rounded-xl border px-3 py-2 transition ${
+                            onCooldown
+                              ? 'border-slate-700/75 bg-slate-950/75 opacity-55 cursor-not-allowed'
+                              : 'border-fuchsia-400/50 bg-fuchsia-950/28 hover:border-amber-300/80 hover:bg-fuchsia-950/45 disabled:opacity-40'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 w-full">
+                            <span
+                              className={`inline-flex items-center gap-1 text-xs font-bold min-w-0 ${
+                                onCooldown ? 'text-slate-400' : 'text-fuchsia-100'
+                              }`}
+                            >
+                              <span className="truncate">{skill.name}</span>
+                              <span className="shrink-0 rounded border border-fuchsia-400/55 bg-fuchsia-500/20 px-1 py-0.5 text-[8.5px] font-black text-fuchsia-200">
+                                ★ Maestria
+                              </span>
+                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {onCooldown ? (
+                                <span className="inline-flex items-center gap-1 rounded-md border border-amber-500/45 bg-amber-950/80 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300">
+                                  <Clock className="h-2.5 w-2.5" />
+                                  {cdRemaining}t
+                                </span>
+                              ) : (
+                                skill.cooldown > 0 && (
+                                  <span className="rounded-md bg-slate-800/90 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-slate-400">
+                                    CD {skill.cooldown}t
+                                  </span>
+                                )
+                              )}
+                              <span
+                                className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold ${
+                                  canAfford
+                                    ? 'bg-blue-500/20 text-sky-300 border border-sky-400/30'
+                                    : 'bg-rose-950 text-rose-400'
+                                }`}
+                              >
+                                {skill.manaCost} MP
+                              </span>
+                            </div>
+                          </div>
+                          <p className="text-[10px] text-slate-300/90 mt-0.5 leading-snug">
+                            {skill.description}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -659,13 +842,47 @@ export function BattleHUD() {
           <div className="pointer-events-auto w-full max-w-xl rounded-2xl border border-white/12 bg-slate-950/80 px-5 py-3.5 backdrop-blur-xl shadow-2xl">
             <div className="flex items-center justify-between gap-3 mb-2">
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <span className="font-display text-sm md:text-base font-bold text-slate-100 truncate">
-                    {displayedHero.className} Nível {displayedHero.level}{' '}
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span
+                    className="font-display text-sm md:text-base font-bold text-slate-100 truncate"
+                    style={
+                      displayedHeroAuraColor
+                        ? {
+                            color: displayedHeroAuraColor,
+                            textShadow: `0 0 14px ${displayedHeroAuraColor}60`,
+                          }
+                        : undefined
+                    }
+                  >
+                    {displayedHeroClassTitle} Nível {displayedHero.level}{' '}
                     <span className="font-mono text-xs font-medium text-slate-400">
                       ({displayedHero.xp}/{displayedHero.xpToNext})
                     </span>
                   </span>
+                  {displayedHeroPassiveDesc && (
+                    <span
+                      title={`Passiva da Evolução (${displayedHeroClassTitle}): ${displayedHeroPassiveDesc}`}
+                      className="group relative inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold cursor-help"
+                      style={{
+                        color: displayedHeroAuraColor ?? '#fde047',
+                        borderColor: `${displayedHeroAuraColor ?? '#fde047'}65`,
+                        backgroundColor: `${displayedHeroAuraColor ?? '#fde047'}18`,
+                      }}
+                    >
+                      <Star className="h-3 w-3 fill-current" />
+                      <span className="hidden sm:inline">Passiva</span>
+                      {/* Rich Hover Tooltip */}
+                      <span className="pointer-events-none invisible group-hover:visible opacity-0 group-hover:opacity-100 transition-opacity absolute bottom-full left-1/2 -translate-x-1/2 mb-2 w-60 rounded-xl border border-white/15 bg-slate-950/96 p-2.5 text-left text-[11px] font-normal text-slate-200 shadow-2xl z-50">
+                        <span
+                          className="block text-[10px] font-black uppercase tracking-wider mb-0.5"
+                          style={{ color: displayedHeroAuraColor ?? '#fde047' }}
+                        >
+                          ★ Passiva — {displayedHeroClassTitle}
+                        </span>
+                        {displayedHeroPassiveDesc}
+                      </span>
+                    </span>
+                  )}
                   <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-semibold text-slate-300 truncate max-w-[130px]">
                     {displayedHero.name}
                   </span>
@@ -700,9 +917,12 @@ export function BattleHUD() {
                       : 'Atributos'}
                   </span>
                 </button>
-                <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1 font-mono text-xs font-bold text-amber-300">
+                <span
+                  title={isCoop ? 'Seu Ouro individual na expedição' : 'Ouro da jornada'}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1 font-mono text-xs font-bold text-amber-300"
+                >
                   <Coins className="h-3.5 w-3.5 text-amber-400" />
-                  {run.gold}
+                  {displayedGold}
                 </span>
               </div>
             </div>
@@ -752,6 +972,15 @@ export function BattleHUD() {
                 </div>
               </div>
             </div>
+
+            {/* Co-op Waiting Banner when another player is taking their turn */}
+            {isWaitingForTeammate && activeUnit && (
+              <div className="mb-2.5 flex items-center justify-center gap-2 rounded-xl border border-amber-400/40 bg-amber-950/55 px-3 py-1.5 text-xs font-bold text-amber-200">
+                <span>
+                  ⏳ Turno de @{activeUnit.ownerUsername ?? 'Aliado'} ({activeUnit.className})...
+                </span>
+              </div>
+            )}
 
             {/* 3 Main Action Buttons: Luta, Itens, Foco */}
             <div className="grid grid-cols-3 gap-2.5">

@@ -1,20 +1,23 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
   Coins,
   Compass,
   Crosshair,
   Crown,
+  Dices,
   Flame,
   Gem,
   HelpCircle,
   Home,
   Lock,
+  RefreshCw,
   ShoppingBag,
   Skull,
   Sparkles,
   Swords,
   Users,
+  Vote,
   X,
 } from 'lucide-react';
 import type { MapNode, MapNodeDifficulty } from '@shared/types';
@@ -25,6 +28,7 @@ import {
   normalizeMapState,
 } from '@shared/utils/mapGenerator';
 import { useBattleStore } from '../store/battleStore';
+import { useMultiplayerStore } from '../store/multiplayerStore';
 import { getMapMaxRow } from '../utils/parchmentTexture';
 import { sound } from '../utils/sound';
 import {
@@ -162,11 +166,40 @@ export function ExpeditionMap() {
   const openProgressionModal = useBattleStore((s) => s.openProgressionModal);
   const returnToMenu = useBattleStore((s) => s.returnToMenu);
 
+  // Multiplayer co-op state
+  const mpMode = useMultiplayerStore((s) => s.mode);
+  const mpRoom = useMultiplayerStore((s) => s.room);
+  const mpMembers = useMultiplayerStore((s) => s.members);
+  const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
+  const pendingMapTransition = useMultiplayerStore(
+    (s) => s.pendingMapTransition
+  );
+  const castVote = useMultiplayerStore((s) => s.castVote);
+  const completePendingMapTransition = useMultiplayerStore(
+    (s) => s.completePendingMapTransition
+  );
+  const leaveRoom = useMultiplayerStore((s) => s.leaveRoom);
+  const manualSync = useMultiplayerStore((s) => s.manualSync);
+  const pusherConfigured = useMultiplayerStore((s) => s.pusherConfigured);
+
+  const isMultiplayer = mpMode === 'multiplayer' && Boolean(mpRoom);
+  const myMember = useMemo(
+    () =>
+      isMultiplayer
+        ? mpMembers.find((m) => m.playerId === myPlayerId) ?? null
+        : null,
+    [isMultiplayer, mpMembers, myPlayerId]
+  );
+
   const [hoveredInfo, setHoveredInfo] = useState<HoveredMapNodeInfo | null>(null);
   const [cameraCommand, setCameraCommand] =
     useState<TabletopCameraCommand | null>(null);
   const [legendOpen, setLegendOpen] = useState(false);
   const [transitioning, setTransitioning] = useState(false);
+  const [tieBannerLabel, setTieBannerLabel] = useState<string | null>(null);
+  const [forcedLeapTargetId, setForcedLeapTargetId] = useState<string | null>(
+    null
+  );
 
   const map = useMemo(
     () => (run?.mapStateJson ? normalizeMapState(run.mapStateJson) : null),
@@ -190,10 +223,63 @@ export function ExpeditionMap() {
     [map]
   );
 
+  // When a co-op map vote resolves, show 1.8s tiebreaker notice (if tie) and trigger synchronized leap!
+  useEffect(() => {
+    if (!isMultiplayer || !pendingMapTransition || !map || !run) {
+      setTieBannerLabel(null);
+      setForcedLeapTargetId(null);
+      return;
+    }
+
+    const actNum = run.currentAct ?? map.act ?? 1;
+    const areaCfg = getAreaConfig(actNum);
+    const winningNode = map.nodes.find(
+      (n) => n.id === pendingMapTransition.toNodeId
+    );
+    const winningTitle = winningNode
+      ? getTooltipMeta(winningNode, areaCfg.boss.name).title
+      : 'Próxima Casa';
+
+    let timer: number | undefined;
+    if (pendingMapTransition.wasTie) {
+      sound.playDiceRoll();
+      setTieBannerLabel(winningTitle);
+      timer = window.setTimeout(() => {
+        setTieBannerLabel(null);
+        setForcedLeapTargetId(pendingMapTransition.toNodeId);
+      }, 1800);
+    } else {
+      setTieBannerLabel(null);
+      setForcedLeapTargetId(pendingMapTransition.toNodeId);
+    }
+
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [isMultiplayer, pendingMapTransition, map, run]);
+
   const handleJumpCamera = useCallback((target: 'party' | 'boss') => {
     sound.playClick();
     setCameraCommand((prev) => ({ target, seq: (prev?.seq ?? 0) + 1 }));
   }, []);
+
+  const handleVoteNode = useCallback(
+    (nodeId: string) => {
+      if (!currentNode || pendingMapTransition) return;
+      void castVote('map_node', currentNode.id, nodeId);
+    },
+    [currentNode, pendingMapTransition, castVote]
+  );
+
+  const handleForcedLeapComplete = useCallback(() => {
+    setTransitioning(true);
+    setForcedLeapTargetId(null);
+    setTieBannerLabel(null);
+    window.setTimeout(() => {
+      completePendingMapTransition();
+      setTransitioning(false);
+    }, 180);
+  }, [completePendingMapTransition]);
 
   const handleSelectNodeCommit = useCallback(
     (nodeId: string) => {
@@ -209,7 +295,8 @@ export function ExpeditionMap() {
 
   const act = run.currentAct ?? map.act ?? 1;
   const area = getAreaConfig(act);
-  const relics = run.relicsJson ?? [];
+  const relics = isMultiplayer ? (myMember?.relicsJson ?? []) : (run.relicsJson ?? []);
+  const displayGold = isMultiplayer ? (myMember?.gold ?? 0) : run.gold;
   const nextMods = run.nextCombatModifiersJson ?? {};
   const hasNextMod = Boolean(
     nextMods.partyDamageBonusPct ||
@@ -219,12 +306,29 @@ export function ExpeditionMap() {
       nextMods.startCurse
   );
 
-  const totalPendingPts = allies.reduce((s, a) => s + a.unspentStatPoints, 0);
-  const totalPendingSkills = allies.reduce(
+  const myHeroes = isMultiplayer
+    ? allies.filter((a) => !a.ownerPlayerId || a.ownerPlayerId === myPlayerId)
+    : allies;
+  const totalPendingPts = myHeroes.reduce((s, a) => s + a.unspentStatPoints, 0);
+  const totalPendingSkills = myHeroes.reduce(
     (s, a) => s + a.pendingSkillMilestones.length,
     0
   );
   const pendingBadge = totalPendingPts + totalPendingSkills;
+
+  // Map voting progress for multiplayer top HUD
+  const activeMapVote =
+    isMultiplayer &&
+    mpRoom?.voteStateJson?.topic === 'map_node' &&
+    mpRoom.voteStateJson.contextId === currentNode.id
+      ? mpRoom.voteStateJson
+      : null;
+  const votedCount = activeMapVote
+    ? Object.keys(activeMapVote.votes ?? {}).length
+    : 0;
+  const totalVoters = mpMembers.length;
+  const myVotedNodeId =
+    activeMapVote && myPlayerId ? activeMapVote.votes?.[myPlayerId] : null;
 
   // Compute safe screen position for floating diegetic tooltip near pointer
   const tooltipStyle = hoveredInfo
@@ -265,11 +369,36 @@ export function ExpeditionMap() {
       <TabletopMapScene
         map={map}
         reachableIds={reachableIds}
-        locked={isBusy || transitioning}
+        locked={isBusy || transitioning || Boolean(pendingMapTransition)}
         cameraCommand={cameraCommand}
         onHoverNode={setHoveredInfo}
         onSelectNodeCommit={handleSelectNodeCommit}
+        isMultiplayer={isMultiplayer}
+        voteState={mpRoom?.voteStateJson ?? null}
+        members={mpMembers}
+        myPlayerId={myPlayerId}
+        forcedLeapTargetId={forcedLeapTargetId}
+        onVoteNode={handleVoteNode}
+        onForcedLeapComplete={handleForcedLeapComplete}
       />
+
+      {/* ================================================================= */}
+      {/* CO-OP TIEBREAKER DRAMATIC BANNER (~1.8s BEFORE SYNCHRONIZED LEAP) */}
+      {/* ================================================================= */}
+      {tieBannerLabel && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="flex flex-col items-center gap-2 rounded-2xl border-2 border-amber-400/90 bg-slate-950/92 px-7 py-5 text-center shadow-[0_0_60px_rgba(251,191,36,0.45)] backdrop-blur-xl animate-bounce">
+            <div className="inline-flex items-center gap-2 rounded-full border border-amber-400/50 bg-amber-500/20 px-3 py-1 text-xs font-extrabold uppercase tracking-wider text-amber-200">
+              <Dices className="h-4 w-4 text-amber-300" />
+              Sorteio do Destino
+            </div>
+            <p className="font-display text-lg sm:text-xl font-black text-white">
+              🎲 Empate! O destino escolheu:{' '}
+              <span className="text-amber-300">{tieBannerLabel}</span>
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* ================================================================= */}
       {/* DIEGETIC FLOATING TOOLTIP NEAR CURSOR                             */}
@@ -307,7 +436,11 @@ export function ExpeditionMap() {
           <div className="flex items-center justify-between text-[10px] font-bold">
             {hoveredStatus === 'available' ? (
               <span className="text-amber-300">
-                ▶ Disponível — Clique para avançar
+                {isMultiplayer
+                  ? myVotedNodeId === hoveredInfo.node.id
+                    ? '🗳 Seu voto está aqui — Clique outra casa para trocar'
+                    : '🗳 Disponível — Clique para votar nesta rota'
+                  : '▶ Disponível — Clique para avançar'}
               </span>
             ) : hoveredStatus === 'current' ? (
               <span className="text-emerald-300">● Posição Atual</span>
@@ -366,11 +499,43 @@ export function ExpeditionMap() {
           )}
         </div>
 
+        {/* Top-Center: Co-op Route Voting Progress Pill */}
+        {isMultiplayer && (
+          <div className="pointer-events-auto flex items-center gap-2 rounded-xl border border-emerald-400/45 bg-slate-950/85 px-3.5 py-1.5 text-xs font-bold text-emerald-100 backdrop-blur-md shadow-xl">
+            <Vote className="h-4 w-4 text-emerald-300 shrink-0" />
+            <span>
+              Votação de Rota:{' '}
+              <span className="font-mono text-amber-300">
+                {pendingMapTransition ? totalVoters : votedCount}/{totalVoters}
+              </span>{' '}
+              jogadores votaram
+            </span>
+            {myVotedNodeId && !pendingMapTransition && (
+              <span className="rounded-md bg-emerald-500/20 border border-emerald-400/40 px-1.5 py-0.5 text-[10px] text-emerald-200">
+                Voto registrado
+              </span>
+            )}
+            {!pusherConfigured && (
+              <button
+                type="button"
+                onClick={() => void manualSync()}
+                title="Sincronizar sala"
+                className="ml-1 inline-flex items-center gap-1 rounded-md border border-white/15 bg-white/10 px-1.5 py-0.5 text-[10px] text-slate-200 hover:bg-white/20"
+              >
+                <RefreshCw className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Top-Right: Gold, Heróis/Status & Menu */}
         <div className="pointer-events-auto flex flex-wrap items-center gap-1.5">
-          <span className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-slate-950/78 px-2.5 py-1.5 font-mono text-xs font-bold text-amber-300 backdrop-blur-md shadow-lg">
+          <span
+            title={isMultiplayer ? 'Seu Ouro individual' : 'Ouro da expedição'}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-500/35 bg-slate-950/78 px-2.5 py-1.5 font-mono text-xs font-bold text-amber-300 backdrop-blur-md shadow-lg"
+          >
             <Coins className="h-3.5 w-3.5 text-amber-400" />
-            {run.gold}
+            {displayGold}
           </span>
 
           <button
@@ -395,13 +560,19 @@ export function ExpeditionMap() {
             type="button"
             onClick={() => {
               sound.playClick();
-              returnToMenu();
+              if (isMultiplayer) {
+                void leaveRoom();
+              } else {
+                returnToMenu();
+              }
             }}
-            title="Menu Principal"
+            title={isMultiplayer ? 'Sair da Sala' : 'Menu Principal'}
             className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-slate-950/78 px-2.5 py-1.5 text-xs font-bold text-slate-300 backdrop-blur-md shadow-lg hover:bg-slate-900/90 hover:text-white transition"
           >
             <Home className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Menu</span>
+            <span className="hidden md:inline">
+              {isMultiplayer ? 'Sair' : 'Menu'}
+            </span>
           </button>
         </div>
       </header>
@@ -502,6 +673,10 @@ export function ExpeditionMap() {
               Math.min(100, (hero.mana / Math.max(1, hero.maxMana)) * 100)
             );
             const lowHp = hpPct < 45;
+            const isMine =
+              !isMultiplayer ||
+              !hero.ownerPlayerId ||
+              hero.ownerPlayerId === myPlayerId;
 
             return (
               <div
@@ -509,12 +684,23 @@ export function ExpeditionMap() {
                 className={`w-36 sm:w-44 rounded-xl border px-2.5 py-1.5 backdrop-blur-md shadow-xl ${
                   lowHp
                     ? 'border-rose-500/60 bg-rose-950/75'
+                    : isMultiplayer && isMine
+                    ? 'border-emerald-400/55 bg-slate-950/82'
                     : 'border-white/12 bg-slate-950/76'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1 text-[10.5px] mb-1">
                   <span className="font-bold text-slate-100 truncate">
                     {hero.name}
+                    {isMultiplayer && hero.ownerUsername && (
+                      <span
+                        className={`ml-1 text-[9px] font-semibold ${
+                          isMine ? 'text-emerald-300' : 'text-slate-400'
+                        }`}
+                      >
+                        @{hero.ownerUsername}
+                      </span>
+                    )}
                   </span>
                   <span className="rounded bg-white/10 px-1 py-0.2 font-mono text-[9px] font-bold text-amber-300 shrink-0">
                     Nv.{hero.level}
@@ -548,7 +734,9 @@ export function ExpeditionMap() {
 
         {/* Subtle one-line tabletop camera hint */}
         <span className="rounded-full bg-slate-950/55 px-3 py-0.5 text-[10px] text-slate-400/90 backdrop-blur-sm">
-          Scroll para navegar • Arraste para mover a mesa • Clique em uma peça com anel dourado para avançar
+          {isMultiplayer
+            ? 'Scroll para navegar • Arraste a mesa • Clique em uma peça com anel dourado para votar na próxima rota'
+            : 'Scroll para navegar • Arraste para mover a mesa • Clique em uma peça com anel dourado para avançar'}
         </span>
       </footer>
     </div>

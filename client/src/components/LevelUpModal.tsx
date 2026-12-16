@@ -4,9 +4,11 @@ import {
   ArrowUpCircle,
   Check,
   CheckCircle2,
+  Eye,
   Heart,
   Info,
   Loader2,
+  Lock,
   Minus,
   Plus,
   RotateCcw,
@@ -14,6 +16,7 @@ import {
   Sparkles,
   Star,
   Sword,
+  Users,
   Wind,
   X,
 } from 'lucide-react';
@@ -36,6 +39,8 @@ import {
   type BattleCombatant,
   type HeroProgressionDraft,
 } from '../store/battleStore';
+import { useMultiplayerStore } from '../store/multiplayerStore';
+import { api } from '../services/api';
 import { sound } from '../utils/sound';
 
 const STAT_META: Array<{
@@ -166,6 +171,36 @@ export function LevelUpModal() {
     (s) => s.commitProgressionChanges
   );
 
+  const mpMode = useMultiplayerStore((s) => s.mode);
+  const mpRoomCode = useMultiplayerStore((s) => s.roomCode);
+  const mpRoom = useMultiplayerStore((s) => s.room);
+  const mpMembers = useMultiplayerStore((s) => s.members);
+  const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
+  const mpIsHost = useMultiplayerStore((s) => s.isHost);
+  const toggleReadyCheck = useMultiplayerStore((s) => s.toggleReadyCheck);
+  const manualSync = useMultiplayerStore((s) => s.manualSync);
+
+  const isCoop = mpMode === 'multiplayer' && Boolean(mpRoomCode);
+  const isHeroEditable = (member: BattleCombatant | undefined): boolean => {
+    if (!member) return false;
+    if (!isCoop) return true;
+    if (!member.ownerPlayerId) return mpIsHost;
+    return member.ownerPlayerId === myPlayerId;
+  };
+
+  const isCoopPostCombatLevelUp =
+    isCoop &&
+    (mpRoom?.syncStateJson?.screenPhase === 'levelup' ||
+      pendingEventAfterLevelUp);
+  const readyPlayerIds =
+    mpRoom?.readyChecksJson?.phase === 'levelup'
+      ? mpRoom.readyChecksJson.readyPlayerIds ?? []
+      : [];
+  const amIReadyForMap = Boolean(
+    myPlayerId && readyPlayerIds.includes(myPlayerId)
+  );
+  const totalCoopPlayers = Math.max(1, mpMembers.length);
+
   const [selectedHeroId, setSelectedHeroId] = useState<string>('');
   const [drafts, setDrafts] = useState<Record<string, HeroProgressionDraft>>(
     {}
@@ -183,16 +218,25 @@ export function LevelUpModal() {
     setDrafts(initialDrafts);
     setSubmitting(false);
 
-    const withMilestone = allies.find(
+    const editableAllies = allies.filter((a) =>
+      !isCoop
+        ? true
+        : a.ownerPlayerId
+        ? a.ownerPlayerId === myPlayerId
+        : mpIsHost
+    );
+    const searchPool = editableAllies.length > 0 ? editableAllies : allies;
+
+    const withMilestone = searchPool.find(
       (a) => a.pendingSkillMilestones.length > 0
     );
-    const withPoints = allies.find((a) => a.unspentStatPoints > 0);
-    const activeAlly = allies.find((a) => a.id === activeCombatantId);
+    const withPoints = searchPool.find((a) => a.unspentStatPoints > 0);
+    const activeAlly = searchPool.find((a) => a.id === activeCombatantId);
 
     setSelectedHeroId(
-      withMilestone?.id ?? withPoints?.id ?? activeAlly?.id ?? allies[0].id
+      withMilestone?.id ?? withPoints?.id ?? activeAlly?.id ?? searchPool[0].id
     );
-  }, [progressionModalOpen, allies.length]);
+  }, [progressionModalOpen, allies.length, isCoop, myPlayerId, mpIsHost]);
 
   const hero: BattleCombatant | undefined =
     allies.find((a) => a.id === selectedHeroId) ?? allies[0];
@@ -216,7 +260,8 @@ export function LevelUpModal() {
       normClass,
       hero.level,
       nextAllocated,
-      hero.eventBonuses
+      hero.eventBonuses,
+      hero.evolutionId
     );
     const vitAdded = heroDraft.statDeltas.vit;
     const strAdded = heroDraft.statDeltas.str;
@@ -238,6 +283,7 @@ export function LevelUpModal() {
   if (!progressionModalOpen || !hero || !preview) return null;
 
   const heroClass: HeroClassName = normalizeClassName(hero.className);
+  const canEditHero = isHeroEditable(hero);
   const spentForHero = getSpentPoints(heroDraft.statDeltas);
   const availablePoints = Math.max(0, hero.unspentStatPoints - spentForHero);
   const xpPct = Math.max(
@@ -262,8 +308,9 @@ export function LevelUpModal() {
       )
     ] ?? null;
 
-  // Check across ALL heroes whether every pending milestone skill has been selected
-  const heroesMissingMilestone = allies.filter((a) => {
+  // Check across editable heroes (all in solo, only own heroes in co-op!) whether milestones are selected
+  const editableAlliesList = allies.filter((a) => isHeroEditable(a));
+  const heroesMissingMilestone = editableAlliesList.filter((a) => {
     const req = a.pendingSkillMilestones.length;
     if (req === 0) return false;
     const d = drafts[a.id];
@@ -271,7 +318,7 @@ export function LevelUpModal() {
     return picked < req;
   });
 
-  const totalStagedChanges = allies.reduce((sum, a) => {
+  const totalStagedChanges = editableAlliesList.reduce((sum, a) => {
     const d = drafts[a.id];
     if (!d) return sum;
     return (
@@ -282,9 +329,10 @@ export function LevelUpModal() {
   const canConfirm =
     !submitting &&
     heroesMissingMilestone.length === 0 &&
-    (pendingEventAfterLevelUp || totalStagedChanges > 0);
+    (isCoop ? totalStagedChanges > 0 : pendingEventAfterLevelUp || totalStagedChanges > 0);
 
   const adjustStat = (statKey: AllocatableStatKey, delta: 1 | -1) => {
+    if (!canEditHero) return;
     if (delta === 1 && availablePoints <= 0) return;
     if (delta === -1 && heroDraft.statDeltas[statKey] <= 0) return;
     sound.playClick();
@@ -304,6 +352,7 @@ export function LevelUpModal() {
   };
 
   const resetHeroDraft = () => {
+    if (!canEditHero) return;
     sound.playClick();
     setDrafts((prev) => ({
       ...prev,
@@ -312,7 +361,7 @@ export function LevelUpModal() {
   };
 
   const toggleMilestoneSkill = (skillId: string) => {
-    if (requiredMilestoneCount <= 0) return;
+    if (!canEditHero || requiredMilestoneCount <= 0) return;
     const alreadyOwned = hero.unlockedSkillIds.includes(skillId);
     // Only allow picking already-owned skills when in upgrade mode (all 3 owned)
     if (alreadyOwned && !isUpgradeMode) return;
@@ -354,11 +403,72 @@ export function LevelUpModal() {
     });
   };
 
+  const submitCoopProgressionDrafts = async (): Promise<boolean> => {
+    if (!mpRoomCode) return false;
+    let savedAny = false;
+
+    for (let idx = 0; idx < allies.length; idx++) {
+      const ally = allies[idx];
+      if (!isHeroEditable(ally)) continue;
+      const d = drafts[ally.id];
+      if (!d) continue;
+
+      const spent = getSpentPoints(d.statDeltas);
+      const skillsToPick = [...d.selectedMilestoneSkillIds];
+      if (spent === 0 && skillsToPick.length === 0) continue;
+
+      const heroSlot = typeof ally.slot === 'number' ? ally.slot : idx;
+      const firstSkill = skillsToPick.shift();
+      await api.sendRoomHeroProgression(mpRoomCode, {
+        heroSlot,
+        statDeltas: spent > 0 ? d.statDeltas : undefined,
+        milestoneSkillId: firstSkill,
+      });
+      savedAny = true;
+
+      for (const extraSkillId of skillsToPick) {
+        await api.sendRoomHeroProgression(mpRoomCode, {
+          heroSlot,
+          milestoneSkillId: extraSkillId,
+        });
+      }
+    }
+
+    if (savedAny) {
+      sound.playLevelUp();
+      const cleared: Record<string, HeroProgressionDraft> = {};
+      for (const a of allies) cleared[a.id] = createEmptyDraft();
+      setDrafts(cleared);
+      await manualSync();
+    }
+    return savedAny;
+  };
+
   const handleConfirm = async () => {
     if (!canConfirm) return;
     setSubmitting(true);
     try {
-      await commitProgressionChanges(drafts);
+      if (isCoop) {
+        await submitCoopProgressionDrafts();
+        if (!isCoopPostCombatLevelUp) {
+          closeProgressionModal();
+        }
+      } else {
+        await commitProgressionChanges(drafts);
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleCoopReadyForMap = async () => {
+    if (submitting || heroesMissingMilestone.length > 0) return;
+    setSubmitting(true);
+    try {
+      if (totalStagedChanges > 0) {
+        await submitCoopProgressionDrafts();
+      }
+      await toggleReadyCheck('levelup');
     } finally {
       setSubmitting(false);
     }
@@ -502,16 +612,20 @@ export function LevelUpModal() {
         <div className="flex flex-wrap items-center gap-2 border-b border-white/10 bg-slate-900/60 px-6 py-3">
           {allies.map((member) => {
             const isSelected = member.id === hero.id;
+            const memberEditable = isHeroEditable(member);
             const d = drafts[member.id] ?? createEmptyDraft();
             const remainingPts = Math.max(
               0,
               member.unspentStatPoints - getSpentPoints(d.statDeltas)
             );
             const missingSkill =
+              memberEditable &&
               member.pendingSkillMilestones.length >
-              d.selectedMilestoneSkillIds.length;
+                d.selectedMilestoneSkillIds.length;
             const skillChosen =
-              member.pendingSkillMilestones.length > 0 && !missingSkill;
+              memberEditable &&
+              member.pendingSkillMilestones.length > 0 &&
+              !missingSkill;
 
             return (
               <button
@@ -526,14 +640,23 @@ export function LevelUpModal() {
                     ? 'border-amber-400 bg-amber-500/18 text-amber-100 shadow-lg shadow-amber-500/15'
                     : missingSkill
                     ? 'border-fuchsia-400/60 bg-fuchsia-950/35 text-fuchsia-100 hover:border-fuchsia-300'
+                    : isCoop && memberEditable
+                    ? 'border-sky-400/45 bg-sky-950/25 text-sky-100 hover:border-sky-300'
                     : 'border-white/10 bg-slate-900/80 text-slate-300 hover:border-white/25 hover:text-white'
                 }`}
               >
-                <span className="font-bold">{member.name}</span>
+                {isCoop && !memberEditable && (
+                  <Eye className="h-3 w-3 text-slate-400 shrink-0" />
+                )}
+                <span className="font-bold">
+                  {isCoop && member.ownerUsername
+                    ? `${member.className} • @${member.ownerUsername}`
+                    : member.name}
+                </span>
                 <span className="rounded bg-white/10 px-1.5 py-0.5 font-mono text-[10px] text-slate-200">
                   Nv.{member.level}
                 </span>
-                {remainingPts > 0 && (
+                {remainingPts > 0 && memberEditable && (
                   <span className="rounded-full bg-amber-400 px-1.5 py-0.5 font-mono text-[10px] font-black text-slate-950">
                     +{remainingPts}
                   </span>
@@ -645,8 +768,24 @@ export function LevelUpModal() {
             </div>
           </div>
 
-          {/* Milestone Skill Selection Section (auto-shown when pendingSkillMilestones is non-empty) */}
-          {requiredMilestoneCount > 0 && currentMilestoneLevel !== null && (
+          {/* Read-only notice when inspecting a teammate's hero in Co-op */}
+          {isCoop && !canEditHero && (
+            <div className="flex items-center gap-2 rounded-xl border border-slate-600/50 bg-slate-900/85 px-4 py-2.5 text-xs text-slate-300">
+              <Lock className="h-4 w-4 text-amber-300 shrink-0" />
+              <span>
+                Modo somente leitura — apenas{' '}
+                <strong className="text-amber-200">
+                  @{hero.ownerUsername ?? 'o dono'}
+                </strong>{' '}
+                pode distribuir pontos ou escolher habilidades para este herói.
+              </span>
+            </div>
+          )}
+
+          {/* Milestone Skill Selection Section (only editable for own heroes!) */}
+          {canEditHero &&
+            requiredMilestoneCount > 0 &&
+            currentMilestoneLevel !== null && (
             <div className="rounded-2xl border border-fuchsia-400/60 bg-gradient-to-br from-fuchsia-950/50 via-slate-900/92 to-amber-950/35 p-4 shadow-xl shadow-fuchsia-950/40">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
                 <div className="flex items-center gap-2">
@@ -825,34 +964,40 @@ export function LevelUpModal() {
                       </div>
                     </div>
 
-                    {/* - / + Buttons */}
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        disabled={stagedDelta <= 0 || submitting}
-                        onClick={() => adjustStat(stat.key, -1)}
-                        aria-label={`Remover ponto de ${stat.label}`}
-                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-slate-950/80 text-slate-200 hover:border-rose-400/60 hover:bg-rose-500/15 hover:text-rose-200 transition disabled:opacity-30"
-                      >
-                        <Minus className="h-3.5 w-3.5" />
-                      </button>
-                      <span
-                        className={`w-7 text-center font-mono text-xs font-black ${
-                          stagedDelta > 0 ? 'text-emerald-400' : 'text-slate-400'
-                        }`}
-                      >
-                        {stagedDelta > 0 ? `+${stagedDelta}` : '0'}
+                    {/* - / + Buttons (hidden in read-only teammate inspection mode) */}
+                    {canEditHero ? (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={stagedDelta <= 0 || submitting}
+                          onClick={() => adjustStat(stat.key, -1)}
+                          aria-label={`Remover ponto de ${stat.label}`}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/15 bg-slate-950/80 text-slate-200 hover:border-rose-400/60 hover:bg-rose-500/15 hover:text-rose-200 transition disabled:opacity-30"
+                        >
+                          <Minus className="h-3.5 w-3.5" />
+                        </button>
+                        <span
+                          className={`w-7 text-center font-mono text-xs font-black ${
+                            stagedDelta > 0 ? 'text-emerald-400' : 'text-slate-400'
+                          }`}
+                        >
+                          {stagedDelta > 0 ? `+${stagedDelta}` : '0'}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={availablePoints <= 0 || submitting}
+                          onClick={() => adjustStat(stat.key, 1)}
+                          aria-label={`Adicionar ponto em ${stat.label}`}
+                          className="flex h-8 w-8 items-center justify-center rounded-lg border border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-400 hover:text-slate-950 transition disabled:opacity-30 disabled:hover:bg-amber-500/15 disabled:hover:text-amber-200"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="shrink-0 rounded-lg border border-white/10 bg-slate-950/70 px-2.5 py-1 font-mono text-[10px] font-semibold text-slate-400">
+                        Somente leitura
                       </span>
-                      <button
-                        type="button"
-                        disabled={availablePoints <= 0 || submitting}
-                        onClick={() => adjustStat(stat.key, 1)}
-                        aria-label={`Adicionar ponto em ${stat.label}`}
-                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-amber-400/50 bg-amber-500/15 text-amber-200 hover:bg-amber-400 hover:text-slate-950 transition disabled:opacity-30 disabled:hover:bg-amber-500/15 disabled:hover:text-amber-200"
-                      >
-                        <Plus className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+                    )}
                   </div>
                 );
               })}
@@ -930,8 +1075,8 @@ export function LevelUpModal() {
             )}
           </div>
 
-          <div className="flex items-center gap-2.5">
-            {!pendingEventAfterLevelUp && (
+          <div className="flex flex-wrap items-center gap-2.5">
+            {!pendingEventAfterLevelUp && !isCoopPostCombatLevelUp && (
               <button
                 type="button"
                 onClick={closeProgressionModal}
@@ -940,29 +1085,70 @@ export function LevelUpModal() {
                 Fechar
               </button>
             )}
-            <button
-              type="button"
-              disabled={!canConfirm}
-              onClick={() => void handleConfirm()}
-              className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 px-5 py-2.5 text-sm font-black text-slate-950 shadow-lg shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400 transition disabled:opacity-35 disabled:cursor-not-allowed"
-            >
-              {submitting ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Salvando...
-                </>
-              ) : pendingEventAfterLevelUp ? (
-                <>
-                  Confirmar e Continuar
-                  <ArrowRight className="h-4 w-4" />
-                </>
-              ) : (
-                <>
-                  <Check className="h-4 w-4" />
-                  Confirmar Evolução
-                </>
-              )}
-            </button>
+
+            {isCoopPostCombatLevelUp ? (
+              <>
+                {totalStagedChanges > 0 && (
+                  <button
+                    type="button"
+                    disabled={!canConfirm}
+                    onClick={() => void handleConfirm()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/60 bg-amber-500/20 px-4 py-2.5 text-xs font-bold text-amber-100 hover:bg-amber-500/30 transition disabled:opacity-35"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    Salvar Pontos
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={submitting || heroesMissingMilestone.length > 0}
+                  onClick={() => void handleCoopReadyForMap()}
+                  className={`inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-black shadow-lg transition disabled:opacity-35 disabled:cursor-not-allowed ${
+                    amIReadyForMap
+                      ? 'border border-emerald-300/80 bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35'
+                      : 'bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 text-slate-950 shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400'
+                  }`}
+                >
+                  {submitting ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Sincronizando...
+                    </>
+                  ) : (
+                    <>
+                      <Users className="h-4 w-4" />
+                      {amIReadyForMap
+                        ? `Pronto ✓ (${readyPlayerIds.length}/${totalCoopPlayers} jogadores)`
+                        : `Pronto para o Mapa (${readyPlayerIds.length}/${totalCoopPlayers} jogadores)`}
+                    </>
+                  )}
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={!canConfirm}
+                onClick={() => void handleConfirm()}
+                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 px-5 py-2.5 text-sm font-black text-slate-950 shadow-lg shadow-amber-500/25 hover:from-amber-400 hover:to-orange-400 transition disabled:opacity-35 disabled:cursor-not-allowed"
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Salvando...
+                  </>
+                ) : pendingEventAfterLevelUp ? (
+                  <>
+                    Confirmar e Continuar
+                    <ArrowRight className="h-4 w-4" />
+                  </>
+                ) : (
+                  <>
+                    <Check className="h-4 w-4" />
+                    Confirmar Evolução
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
       </div>

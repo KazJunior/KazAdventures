@@ -5,6 +5,7 @@ import {
   Compass,
   Crosshair,
   Heart,
+  KeyRound,
   Loader2,
   LogIn,
   LogOut,
@@ -15,6 +16,7 @@ import {
   Swords,
   Trophy,
   User,
+  Users,
   Volume2,
   VolumeX,
   Wand2,
@@ -23,6 +25,7 @@ import {
 import { HERO_CLASSES } from '../data/gameData';
 import { useAuthStore } from '../store/authStore';
 import { useBattleStore } from '../store/battleStore';
+import { useMultiplayerStore } from '../store/multiplayerStore';
 import { sound } from '../utils/sound';
 
 function ClassIcon({ name, className }: { name: string; className?: string }) {
@@ -47,9 +50,19 @@ export function TitleScreen() {
   const openLeaderboard = useBattleStore((s) => s.openLeaderboard);
   const returnToMenu = useBattleStore((s) => s.returnToMenu);
 
+  const mpBusy = useMultiplayerStore((s) => s.isBusy);
+  const mpError = useMultiplayerStore((s) => s.errorMessage);
+  const clearMpError = useMultiplayerStore((s) => s.clearError);
+  const createRoom = useMultiplayerStore((s) => s.createRoom);
+  const joinRoom = useMultiplayerStore((s) => s.joinRoom);
+  const setPendingJoinCode = useMultiplayerStore((s) => s.setPendingJoinCode);
+  const resetToSolo = useMultiplayerStore((s) => s.resetToSolo);
+
   const [muted, setMuted] = useState(() => sound.isMuted());
   const [guideOpen, setGuideOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [joinCodeOpen, setJoinCodeOpen] = useState(false);
+  const [joinCodeInput, setJoinCodeInput] = useState('');
 
   const handleToggleMute = () => {
     const nextMuted = sound.toggleMute();
@@ -58,6 +71,7 @@ export function TitleScreen() {
 
   const handlePrimaryPlay = () => {
     sound.playClick();
+    resetToSolo();
     if (!isAuthenticated) {
       openAuthModal('login', 'play');
       return;
@@ -67,11 +81,13 @@ export function TitleScreen() {
 
   const handleContinueJourney = async () => {
     sound.playClick();
+    resetToSolo();
     await resumeActiveRun();
   };
 
   const handleNewExpedition = () => {
     sound.playClick();
+    resetToSolo();
     if (!isAuthenticated) {
       openAuthModal('login', 'setup');
       return;
@@ -79,8 +95,33 @@ export function TitleScreen() {
     goToPartySetup();
   };
 
+  const handleCreateCoopRoom = async () => {
+    sound.playClick();
+    clearMpError();
+    if (!isAuthenticated) {
+      openAuthModal('login', 'create_room');
+      return;
+    }
+    await createRoom();
+  };
+
+  const handleJoinCoopSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = joinCodeInput.trim().toUpperCase();
+    if (cleaned.length < 4) return;
+    sound.playClick();
+    clearMpError();
+    if (!isAuthenticated) {
+      setPendingJoinCode(cleaned);
+      openAuthModal('login', 'join_room');
+      return;
+    }
+    await joinRoom(cleaned);
+  };
+
   const handleLogout = () => {
     sound.playClick();
+    resetToSolo();
     logout();
     returnToMenu();
   };
@@ -180,21 +221,21 @@ export function TitleScreen() {
           Aventura Roguelike Tática nas Terras Sombrias
         </p>
 
-        {errorMessage && (
+        {(errorMessage || mpError) && (
           <div className="mt-5 max-w-md rounded-xl border border-rose-500/50 bg-rose-950/85 px-4 py-2 text-xs text-rose-200 backdrop-blur-md shadow-xl">
-            {errorMessage}
+            {mpError ?? errorMessage}
           </div>
         )}
 
-        {/* Primary Action Area */}
-        <div className="mt-10 flex flex-col items-center gap-3 w-full max-w-sm">
+        {/* Primary Solo Action Area */}
+        <div className="mt-8 flex flex-col items-center gap-3 w-full max-w-md">
           {isAuthenticated && activeRunSummary ? (
             <>
               <button
                 type="button"
-                disabled={isBusy}
+                disabled={isBusy || mpBusy}
                 onClick={() => void handleContinueJourney()}
-                className="group w-full flex flex-col items-center justify-center rounded-2xl border border-emerald-300/60 bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-500 px-8 py-4 text-slate-950 shadow-[0_0_36px_rgba(16,185,129,0.42)] hover:brightness-110 active:scale-[0.99] transition disabled:opacity-60"
+                className="group w-full flex flex-col items-center justify-center rounded-2xl border border-emerald-300/60 bg-gradient-to-r from-emerald-500 via-teal-400 to-emerald-500 px-8 py-3.5 text-slate-950 shadow-[0_0_36px_rgba(16,185,129,0.42)] hover:brightness-110 active:scale-[0.99] transition disabled:opacity-60"
               >
                 <span className="inline-flex items-center gap-2.5 font-display text-lg font-black tracking-wide">
                   {isBusy ? (
@@ -213,25 +254,104 @@ export function TitleScreen() {
 
               <button
                 type="button"
-                disabled={isBusy}
+                disabled={isBusy || mpBusy}
                 onClick={handleNewExpedition}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-white/20 bg-slate-950/68 px-6 py-3 text-sm font-bold text-slate-100 backdrop-blur-md hover:border-amber-400/65 hover:bg-slate-900/85 hover:text-amber-200 transition"
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-white/20 bg-slate-950/68 px-6 py-2.5 text-sm font-bold text-slate-100 backdrop-blur-md hover:border-amber-400/65 hover:bg-slate-900/85 hover:text-amber-200 transition"
               >
                 <Swords className="h-4 w-4 text-amber-300" />
-                Nova Expedição
+                Nova Expedição Solo
               </button>
             </>
           ) : (
             <button
               type="button"
-              disabled={isBusy || restoringSession}
+              disabled={isBusy || mpBusy || restoringSession}
               onClick={handlePrimaryPlay}
-              className="group w-full sm:w-72 inline-flex items-center justify-center gap-3 rounded-2xl border border-amber-200/70 bg-gradient-to-r from-amber-500 via-orange-400 to-amber-500 px-10 py-4 font-display text-xl font-black tracking-wider text-slate-950 shadow-[0_0_40px_rgba(245,158,11,0.45)] hover:brightness-110 hover:scale-[1.02] active:scale-[0.99] transition disabled:opacity-60"
+              className="group w-full inline-flex items-center justify-center gap-3 rounded-2xl border border-amber-200/70 bg-gradient-to-r from-amber-500 via-orange-400 to-amber-500 px-10 py-3.5 font-display text-xl font-black tracking-wider text-slate-950 shadow-[0_0_40px_rgba(245,158,11,0.45)] hover:brightness-110 hover:scale-[1.01] active:scale-[0.99] transition disabled:opacity-60"
             >
               <Play className="h-5 w-5 fill-slate-950 transition-transform group-hover:translate-x-0.5" />
-              JOGAR
+              JOGAR SOLO
             </button>
           )}
+
+          {/* Highlighted Co-op Multiplayer Block (Up to 4 Players) */}
+          <div className="mt-2 w-full rounded-2xl border border-sky-400/35 bg-slate-950/76 p-3.5 backdrop-blur-xl shadow-2xl">
+            <div className="flex items-center justify-between gap-2 mb-2.5 px-0.5">
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-extrabold uppercase tracking-[0.14em] text-sky-200">
+                <Users className="h-3.5 w-3.5 text-sky-400" />
+                Multiplayer Cooperativo
+              </span>
+              <span className="rounded-full border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-[10px] font-bold text-sky-200">
+                Até 4 Jogadores
+              </span>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={isBusy || mpBusy || restoringSession}
+                onClick={() => void handleCreateCoopRoom()}
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-sky-300/50 bg-gradient-to-r from-sky-500/25 to-emerald-500/25 px-3 py-2.5 text-xs font-extrabold text-sky-100 hover:border-sky-300 hover:from-sky-500/35 hover:to-emerald-500/35 transition disabled:opacity-50"
+              >
+                {mpBusy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Users className="h-3.5 w-3.5 text-sky-300" />
+                )}
+                Criar Grupo
+              </button>
+
+              <button
+                type="button"
+                disabled={isBusy || mpBusy || restoringSession}
+                onClick={() => {
+                  sound.playClick();
+                  clearMpError();
+                  setJoinCodeOpen((prev) => !prev);
+                }}
+                className={`inline-flex items-center justify-center gap-2 rounded-xl border px-3 py-2.5 text-xs font-extrabold transition disabled:opacity-50 ${
+                  joinCodeOpen
+                    ? 'border-amber-400/70 bg-amber-500/20 text-amber-100'
+                    : 'border-white/15 bg-white/5 text-slate-100 hover:border-amber-400/55 hover:text-amber-200'
+                }`}
+              >
+                <KeyRound className="h-3.5 w-3.5 text-amber-300" />
+                Entrar com Código
+              </button>
+            </div>
+
+            {joinCodeOpen && (
+              <form
+                onSubmit={(e) => void handleJoinCoopSubmit(e)}
+                className="mt-2.5 flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  maxLength={6}
+                  value={joinCodeInput}
+                  onChange={(e) =>
+                    setJoinCodeInput(
+                      e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '')
+                    )
+                  }
+                  placeholder="EX: K7M4P9"
+                  autoFocus
+                  className="flex-1 rounded-xl border border-amber-400/45 bg-slate-900/90 px-3 py-2 font-mono text-sm font-black uppercase tracking-[0.22em] text-amber-100 placeholder:text-slate-500 focus:border-amber-300 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={mpBusy || joinCodeInput.trim().length < 4}
+                  className="rounded-xl border border-amber-300/60 bg-amber-400 px-4 py-2 text-xs font-black text-slate-950 hover:brightness-110 transition disabled:opacity-45"
+                >
+                  {mpBusy ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    'Entrar'
+                  )}
+                </button>
+              </form>
+            )}
+          </div>
         </div>
       </section>
 

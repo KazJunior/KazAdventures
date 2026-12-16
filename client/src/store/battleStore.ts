@@ -1,28 +1,46 @@
 import { create } from 'zustand';
-import type {
-  AllocatableStatKey,
-  AllocatedStats,
-  HeroClassName,
-  InventoryItem,
-  LeaderboardEntryDTO,
-  MapNodeDifficulty,
-  MapNodeType,
-  MapState,
-  NextCombatModifiers,
-  PartyMemberState,
-  PlayerDTO,
-  RelicDTO,
-  RunDTO,
-  RunEventLogDTO,
+import {
+  UNLOCKABLE_CLASS_IDS,
+  type AllocatableStatKey,
+  type AllocatedStats,
+  type HeroClassId,
+  type HeroClassName,
+  type InventoryItem,
+  type LeaderboardEntryDTO,
+  type MapNodeDifficulty,
+  type MapNodeType,
+  type MapState,
+  type NextCombatModifiers,
+  type PartyMemberState,
+  type PlayerDTO,
+  type RelicDTO,
+  type RoomActionEvent,
+  type RoomActionPopup,
+  type RoomDTO,
+  type RunDTO,
+  type RunEventLogDTO,
+  type UnlockableClassId,
 } from '@shared/types';
 import { getAreaConfig, pickRandomRelic } from '@shared/data/areas';
+import { getClassIdFromName, getClassNameFromId } from '@shared/data/classes';
+import { findEvolutionById } from '@shared/data/evolutions';
+import {
+  findClassUnlockEventById,
+  type ClassUnlockEventDefinition,
+} from '@shared/data/classUnlockEvents';
+import {
+  findEvolutionEventById,
+  type ClassEvolutionEventDefinition,
+} from '@shared/data/evolutionEvents';
+import { pickNextEvent } from '@shared/utils/eventDirector';
 import {
   MAP_TOTAL_ROWS,
   generateAreaMap,
   inferNodeDifficulty,
   normalizeMapState,
 } from '@shared/utils/mapGenerator';
-import { api } from '../services/api';
+import { ApiError, api } from '../services/api';
+import { getMpBridge } from './mpBridge';
 import {
   DEFAULT_ALLOCATED_STATS,
   ENEMY_ARCHETYPES,
@@ -35,6 +53,7 @@ import {
   getXpToNext,
   normalizeClassName,
   recalculateHeroStats,
+  resolveRenderableHeroModelPath,
   type ActiveStatusEffect,
   type CombatSkill,
   type EnemyAiPattern,
@@ -44,7 +63,7 @@ import {
 } from '../data/gameData';
 import {
   COMBAT_MODIFIER_LABELS,
-  selectNextEvent,
+  EVENTS_CATALOG,
   type EventChoice,
   type EventResolution,
   type NarrativeEvent,
@@ -58,6 +77,7 @@ import { useAuthStore } from './authStore';
 export type ScreenPhase =
   | 'title'
   | 'setup'
+  | 'lobby'
   | 'map'
   | 'battle'
   | 'event'
@@ -70,6 +90,7 @@ export type ScreenPhase =
 export type GameScreen =
   | 'menu'
   | 'setup'
+  | 'lobby'
   | 'map'
   | 'combat'
   | 'event'
@@ -130,12 +151,21 @@ export interface CameraShakeEvent {
 export interface BattleCombatant {
   id: string;
   slot?: number;
+  baseClassId?: HeroClassId;
+  ownerPlayerId?: string;
+  ownerUsername?: string;
   name: string;
   className: string;
   title: string;
   team: 'ally' | 'enemy';
   modelPath: string;
   position: [number, number, number];
+  // Mid-run evolution metadata
+  evolutionId: string | null;
+  evolutionName: string | null;
+  evolutionPassiveId: string | null;
+  evolutionPassiveDesc: string | null;
+  auraColor?: string | null;
   // Progression per hero
   level: number;
   xp: number;
@@ -143,6 +173,7 @@ export interface BattleCombatant {
   unspentStatPoints: number;
   allocatedStats: AllocatedStats;
   unlockedSkillIds: string[];
+  masterySkillIds: string[];
   upgradedSkillIds: string[];
   pendingSkillMilestones: number[];
   eventBonuses: HeroEventBonuses;
@@ -169,6 +200,13 @@ export interface BattleCombatant {
   isCharging: boolean;
   chargingWarning?: string;
   tookDamageSinceLastTurn: boolean;
+  // Evolution passive runtime state (per-combat)
+  darkKnightStacks?: number;
+  lastElementUsed?: 'fire' | 'ice' | 'lightning' | 'tri' | null;
+  cronoSkillCounter?: number;
+  immortalUsedThisCombat?: boolean;
+  pendingIronColossusShield?: number;
+  pendingJumpAttack?: { targetId: string; skill: CombatSkill } | null;
   skills: CombatSkill[];
   skillCooldowns: Record<string, number>;
   hudHeight: number;
@@ -259,6 +297,21 @@ const STATUS_LABELS: Record<StatusEffectType, string> = {
   regeneracao: 'Regeneração',
   lento: 'Lento',
   zelo: 'Zelo',
+  furtividade: 'Furtividade',
+  no_ar: 'No Ar',
+  queimadura: 'Queimadura',
+  deterioracao: 'Deterioração',
+  cegueira: 'Cegueira',
+  roubo_vida: 'Roubo de Vida',
+  eco_temporal: 'Eco Temporal',
+  cura_reduzida: 'Cura Reduzida',
+  def_down: '-25% DEF',
+  atk_up: '+25% ATK',
+  coragem: 'Coragem',
+  enfraquecido: 'Enfraquecido',
+  res_up: '+25% DEF/RES',
+  armadilha: 'Armadilha',
+  crit_up: '+CRIT',
 };
 
 function uid(prefix: string) {
@@ -293,18 +346,43 @@ function calculateDamage(
   isMagic: boolean,
   target: BattleCombatant,
   isCrit: boolean,
-  opts?: { ignoreDefPct?: number; extraMult?: number }
+  opts?: {
+    ignoreDefPct?: number;
+    ignoreResPct?: number;
+    extraMult?: number;
+    attacker?: BattleCombatant;
+    allAllies?: BattleCombatant[];
+  }
 ): number {
   let resistStat = isMagic ? target.res : target.def;
 
   if (target.statuses.some((s) => s.type === 'hex')) {
     resistStat *= 0.75;
   }
+  if (!isMagic && target.statuses.some((s) => s.type === 'def_down')) {
+    resistStat *= 0.75;
+  }
   if (!isMagic && target.statuses.some((s) => s.type === 'def_up')) {
     resistStat *= 1.3;
   }
-  if (!isMagic && opts?.ignoreDefPct) {
-    resistStat *= Math.max(0, 1 - opts.ignoreDefPct);
+  if (target.statuses.some((s) => s.type === 'res_up')) {
+    resistStat *= 1.25;
+  }
+
+  let effectiveIgnoreDef = opts?.ignoreDefPct ?? 0;
+  // Atiradora de Elite passive: critical hits ignore 30% DEF!
+  if (
+    !isMagic &&
+    isCrit &&
+    opts?.attacker?.evolutionPassiveId === 'atiradora_crit_perfurante'
+  ) {
+    effectiveIgnoreDef = Math.min(0.95, effectiveIgnoreDef + 0.3);
+  }
+  if (!isMagic && effectiveIgnoreDef > 0) {
+    resistStat *= Math.max(0, 1 - effectiveIgnoreDef);
+  }
+  if (isMagic && opts?.ignoreResPct) {
+    resistStat *= Math.max(0, 1 - opts.ignoreResPct);
   }
 
   const defMult = 100 / (100 + resistStat * 3.5);
@@ -316,12 +394,59 @@ function calculateDamage(
     extra *= 1.3;
   }
 
+  // Patrulheira das Sombras passive: enemies with Poison or Trap take +15% damage from the ENTIRE party!
+  if (
+    target.team === 'enemy' &&
+    opts?.allAllies?.some(
+      (a) =>
+        a.hp > 0 && a.evolutionPassiveId === 'patrulheira_vulnerabilidade'
+    ) &&
+    target.statuses.some(
+      (s) => s.type === 'veneno' || s.type === 'armadilha'
+    )
+  ) {
+    extra *= 1.15;
+  }
+
+  // Eco Temporal buff: +20% skill damage
+  if (opts?.attacker?.statuses.some((s) => s.type === 'eco_temporal')) {
+    extra *= 1.2;
+  }
+
+  // Trovador Sombrio passive: enemies afflicted by Trovador's debuffs deal -12% damage
+  if (opts?.attacker?.team === 'enemy' && opts?.allAllies) {
+    const darkBardIds = new Set(
+      opts.allAllies
+        .filter(
+          (a) =>
+            a.hp > 0 && a.evolutionPassiveId === 'trovador_sombrio_desespero'
+        )
+        .map((a) => a.id)
+    );
+    if (
+      darkBardIds.size > 0 &&
+      opts.attacker.statuses.some(
+        (s) =>
+          NEGATIVE_STATUSES.includes(s.type) &&
+          s.sourceId &&
+          darkBardIds.has(s.sourceId)
+      )
+    ) {
+      extra *= 0.88;
+    }
+  }
+
   let dmg = Math.max(
     3,
     Math.round(
       power * skillMult * extra * defMult * randomRange(0.94, 1.06) * critMult
     )
   );
+
+  // Falange Real passive: -15% incoming damage taken!
+  if (target.evolutionPassiveId === 'falange_real_muralha') {
+    dmg = Math.max(3, Math.round(dmg * 0.85));
+  }
 
   if (target.statuses.some((s) => s.type === 'foco')) {
     dmg = Math.max(3, Math.round(dmg * 0.6));
@@ -341,8 +466,26 @@ function getEffectiveAttackerPower(
   if (attacker.statuses.some((s) => s.type === 'zelo')) {
     base = Math.round(base * 1.3); // Zelo: +30% ATK/MAG
   }
+  if (attacker.statuses.some((s) => s.type === 'coragem')) {
+    base = Math.round(base * 1.2); // Coragem: +20% ATK/MAG
+  }
+  if (!isMagic && attacker.statuses.some((s) => s.type === 'atk_up')) {
+    base = Math.round(base * 1.25); // +25% ATK
+  }
+  // Cavaleiro Negro passive: +6% ATK per hit taken this combat (up to 5 stacks = +30%)
+  if (
+    !isMagic &&
+    attacker.evolutionPassiveId === 'cavaleiro_negro_ira' &&
+    (attacker.darkKnightStacks ?? 0) > 0
+  ) {
+    const stacks = Math.min(5, attacker.darkKnightStacks ?? 0);
+    base = Math.round(base * (1 + stacks * 0.06));
+  }
   if (!isMagic && attacker.statuses.some((s) => s.type === 'atk_down')) {
     base = Math.round(base * 0.78);
+  }
+  if (attacker.statuses.some((s) => s.type === 'enfraquecido')) {
+    base = Math.round(base * 0.8); // -20% ATK/MAG
   }
   return Math.max(1, base);
 }
@@ -359,21 +502,65 @@ function applyShieldAndHpDamage(
   return { nextHp, nextShield, absorbed, hpLost };
 }
 
+function applyIncomingHeal(target: BattleCombatant, rawHeal: number): {
+  actualHeal: number;
+  overheal: number;
+} {
+  const reduced = target.statuses.some((s) => s.type === 'cura_reduzida')
+    ? Math.max(1, Math.round(rawHeal * 0.5))
+    : rawHeal;
+  const missing = Math.max(0, target.maxHp - target.hp);
+  const actualHeal = Math.min(missing, reduced);
+  const overheal = Math.max(0, reduced - actualHeal);
+  return { actualHeal, overheal };
+}
+
 function addOrRefreshStatus(
   list: ActiveStatusEffect[],
   type: StatusEffectType,
   turns: number,
-  sourceId?: string
+  sourceId?: string,
+  opts?: { maxStacks?: number; counterAtkMult?: number; casterPassiveId?: string | null }
 ): ActiveStatusEffect[] {
+  // Maestro passive: positive buffs applied by Maestro last +1 extra turn!
+  const effectiveTurns =
+    opts?.casterPassiveId === 'maestro_sustentacao' &&
+    POSITIVE_STATUSES.includes(type)
+      ? turns + 1
+      : turns;
+
+  const maxStacks =
+    opts?.maxStacks ??
+    (type === 'queimadura' && opts?.casterPassiveId === 'pirotecnico_combustao'
+      ? 2
+      : 1);
+
   const exists = list.find((s) => s.type === type);
   if (exists) {
+    const nextStacks = Math.min(maxStacks, (exists.stacks ?? 1) + 1);
     return list.map((s) =>
       s.type === type
-        ? { ...s, turns: Math.max(s.turns, turns), sourceId: sourceId ?? s.sourceId }
+        ? {
+            ...s,
+            turns: Math.max(s.turns, effectiveTurns),
+            sourceId: sourceId ?? s.sourceId,
+            stacks: maxStacks > 1 ? nextStacks : s.stacks,
+            counterAtkMult: opts?.counterAtkMult ?? s.counterAtkMult,
+          }
         : s
     );
   }
-  return [...list, { type, label: STATUS_LABELS[type], turns, sourceId }];
+  return [
+    ...list,
+    {
+      type,
+      label: STATUS_LABELS[type],
+      turns: effectiveTurns,
+      sourceId,
+      stacks: maxStacks > 1 ? 1 : undefined,
+      counterAtkMult: opts?.counterAtkMult,
+    },
+  ];
 }
 
 function removeStatus(
@@ -466,6 +653,142 @@ function computeInitiativeOrder(
   return alive.map((c) => c.id);
 }
 
+/**
+ * Applies a mid-run class evolution to a Hero / PartyMemberState:
+ * - Applies +12% Max HP, +1 Max Mana, and evolution-specific stat bonuses
+ * - Immediately heals the Max HP gain (+1 Mana gain)
+ * - Sets evolutionId / evolutionName / evolutionPassiveId / evolutionPassiveDesc
+ * - Preserves masterySkillIds (Level 5/10+ unlocked skills) intact so evolving NEVER wipes talents
+ */
+export function applyHeroEvolution<T extends PartyMemberState>(
+  hero: T,
+  evolutionId: string
+): T {
+  const evo = findEvolutionById(evolutionId);
+  if (!evo) return hero;
+
+  const className = normalizeClassName(hero.className);
+  const baseClassId = hero.baseClassId ?? getClassIdFromName(className);
+  const preservedMastery = Array.from(
+    new Set([
+      ...(hero.masterySkillIds ?? []),
+      ...(hero.unlockedSkillIds ?? []),
+    ])
+  );
+
+  const bonuses: HeroEventBonuses = {
+    maxHp: hero.bonusMaxHp ?? 0,
+    maxMana: hero.bonusMaxMana ?? 0,
+    atk: hero.bonusAtk ?? 0,
+    mag: hero.bonusMag ?? 0,
+    def: hero.bonusDef ?? 0,
+    res: hero.bonusRes ?? 0,
+    spd: hero.bonusSpd ?? 0,
+    crit: hero.bonusCrit ?? 0,
+  };
+
+  const prevMaxHp = hero.maxHp;
+  const prevMaxMana = hero.maxMana;
+  const computed = recalculateHeroStats(
+    className,
+    hero.level,
+    hero.allocatedStats ?? DEFAULT_ALLOCATED_STATS,
+    bonuses,
+    evo.id
+  );
+
+  const hpGain = Math.max(0, computed.maxHp - prevMaxHp);
+  const manaGain = Math.max(0, computed.maxMana - prevMaxMana);
+
+  return {
+    ...hero,
+    baseClassId,
+    evolutionId: evo.id,
+    evolutionName: evo.name,
+    evolutionPassiveId: evo.passiveId,
+    evolutionPassiveDesc: evo.passiveDescription,
+    masterySkillIds: preservedMastery,
+    unlockedSkillIds: preservedMastery,
+    hp:
+      hero.hp > 0
+        ? Math.min(computed.maxHp, hero.hp + hpGain)
+        : hero.hp,
+    maxHp: computed.maxHp,
+    mana: Math.min(computed.maxMana, hero.mana + manaGain),
+    maxMana: computed.maxMana,
+    atk: computed.atk,
+    mag: computed.mag,
+    def: computed.def,
+    res: computed.res,
+    spd: computed.spd,
+    crit: computed.crit,
+  };
+}
+
+/**
+ * Applies a mid-run class evolution directly to a live BattleCombatant:
+ * - Replaces the 4 base skills with the 4 evolution skills
+ * - Preserves masterySkillIds intact
+ * - Applies stat bonuses & heals Max HP gain
+ */
+export function applyCombatantEvolution(
+  hero: BattleCombatant,
+  evolutionId: string
+): BattleCombatant {
+  const evo = findEvolutionById(evolutionId);
+  if (!evo) return hero;
+
+  const className = normalizeClassName(hero.className);
+  const baseClassId = hero.baseClassId ?? getClassIdFromName(className);
+  const preservedMastery = Array.from(
+    new Set([...(hero.masterySkillIds ?? []), ...(hero.unlockedSkillIds ?? [])])
+  );
+
+  const prevMaxHp = hero.maxHp;
+  const prevMaxMana = hero.maxMana;
+  const computed = recalculateHeroStats(
+    className,
+    hero.level,
+    hero.allocatedStats,
+    hero.eventBonuses,
+    evo.id
+  );
+
+  const hpGain = Math.max(0, computed.maxHp - prevMaxHp);
+  const manaGain = Math.max(0, computed.maxMana - prevMaxMana);
+
+  return {
+    ...hero,
+    baseClassId,
+    evolutionId: evo.id,
+    evolutionName: evo.name,
+    evolutionPassiveId: evo.passiveId,
+    evolutionPassiveDesc: evo.passiveDescription,
+    auraColor: evo.auraColor,
+    title: `${evo.name} Nv.${hero.level}`,
+    masterySkillIds: preservedMastery,
+    unlockedSkillIds: preservedMastery,
+    hp: hero.hp > 0 ? Math.min(computed.maxHp, hero.hp + hpGain) : hero.hp,
+    maxHp: computed.maxHp,
+    mana: Math.min(computed.maxMana, hero.mana + manaGain),
+    maxMana: computed.maxMana,
+    atk: computed.atk,
+    mag: computed.mag,
+    def: computed.def,
+    res: computed.res,
+    spd: computed.spd,
+    crit: computed.crit,
+    skills: buildSkillsForHero(
+      className,
+      preservedMastery,
+      hero.upgradedSkillIds,
+      evo.id,
+      preservedMastery
+    ),
+    skillCooldowns: {},
+  };
+}
+
 function normalizePartyMember(
   m: Partial<PartyMemberState>,
   idx: number,
@@ -473,6 +796,8 @@ function normalizePartyMember(
   fallbackName: string
 ): PartyMemberState {
   const className = normalizeClassName(m.className ?? 'Cavaleiro');
+  const baseClassId = m.baseClassId ?? getClassIdFromName(className);
+  const evo = findEvolutionById(m.evolutionId ?? null);
   const level = Math.max(1, m.level ?? fallbackLevel ?? 1);
   const allocated: AllocatedStats = {
     vit: m.allocatedStats?.vit ?? 0,
@@ -489,21 +814,38 @@ function normalizePartyMember(
     def: m.bonusDef ?? 0,
     res: m.bonusRes ?? 0,
     spd: m.bonusSpd ?? 0,
+    crit: m.bonusCrit ?? 0,
   };
-  const computed = recalculateHeroStats(className, level, allocated, bonuses);
+  const computed = recalculateHeroStats(
+    className,
+    level,
+    allocated,
+    bonuses,
+    evo?.id ?? null
+  );
+  const masteryIds = Array.from(
+    new Set([...(m.masterySkillIds ?? []), ...(m.unlockedSkillIds ?? [])])
+  );
 
   return {
     slot: idx,
+    baseClassId,
     className,
     name: m.name ?? fallbackName,
+    ownerPlayerId: m.ownerPlayerId,
+    ownerUsername: m.ownerUsername,
+    evolutionId: evo?.id ?? null,
+    evolutionName: evo?.name ?? m.evolutionName ?? null,
+    evolutionPassiveId: evo?.passiveId ?? m.evolutionPassiveId ?? null,
+    evolutionPassiveDesc:
+      evo?.passiveDescription ?? m.evolutionPassiveDesc ?? null,
+    masterySkillIds: masteryIds,
     level,
     xp: m.xp ?? 0,
     xpToNext: m.xpToNext ?? getXpToNext(level),
     unspentStatPoints: m.unspentStatPoints ?? 0,
     allocatedStats: allocated,
-    unlockedSkillIds: Array.isArray(m.unlockedSkillIds)
-      ? [...m.unlockedSkillIds]
-      : [],
+    unlockedSkillIds: masteryIds,
     upgradedSkillIds: Array.isArray(m.upgradedSkillIds)
       ? [...m.upgradedSkillIds]
       : [],
@@ -527,6 +869,7 @@ function normalizePartyMember(
     bonusSpd: bonuses.spd,
     bonusMaxHp: bonuses.maxHp,
     bonusMaxMana: bonuses.maxMana,
+    bonusCrit: bonuses.crit,
   };
 }
 
@@ -597,21 +940,37 @@ function buildAlliesFromRun(
 
   return party.slice(0, 4).map((member, idx) => {
     const meta = getClassMeta(member.className);
+    const evo = findEvolutionById(member.evolutionId ?? null);
+    const masteryIds = Array.from(
+      new Set([
+        ...(member.masterySkillIds ?? []),
+        ...(member.unlockedSkillIds ?? []),
+      ])
+    );
     return {
       id: idx === 0 ? 'ally-main' : `ally-member-${idx}`,
       slot: idx,
+      baseClassId: member.baseClassId ?? getClassIdFromName(member.className),
+      ownerPlayerId: member.ownerPlayerId,
+      ownerUsername: member.ownerUsername,
       name: member.name,
       className: member.className,
-      title: `${member.className} Nv.${member.level}`,
+      title: `${evo?.name ?? member.className} Nv.${member.level}`,
       team: 'ally',
-      modelPath: meta.modelPath,
+      modelPath: resolveRenderableHeroModelPath(member.className),
       position: slots[idx] ?? slots[0],
+      evolutionId: evo?.id ?? null,
+      evolutionName: evo?.name ?? null,
+      evolutionPassiveId: evo?.passiveId ?? null,
+      evolutionPassiveDesc: evo?.passiveDescription ?? null,
+      auraColor: evo?.auraColor ?? null,
       level: member.level,
       xp: member.xp,
       xpToNext: member.xpToNext,
       unspentStatPoints: member.unspentStatPoints,
       allocatedStats: { ...member.allocatedStats },
-      unlockedSkillIds: [...member.unlockedSkillIds],
+      unlockedSkillIds: masteryIds,
+      masterySkillIds: masteryIds,
       upgradedSkillIds: [...(member.upgradedSkillIds ?? [])],
       pendingSkillMilestones: [...member.pendingSkillMilestones],
       eventBonuses: {
@@ -622,6 +981,7 @@ function buildAlliesFromRun(
         def: member.bonusDef ?? 0,
         res: member.bonusRes ?? 0,
         spd: member.bonusSpd ?? 0,
+        crit: member.bonusCrit ?? 0,
       },
       hp: Math.max(1, Math.min(member.maxHp, member.hp)),
       maxHp: member.maxHp,
@@ -641,14 +1001,104 @@ function buildAlliesFromRun(
       aiTurnCount: 0,
       isCharging: false,
       tookDamageSinceLastTurn: false,
+      darkKnightStacks: 0,
+      lastElementUsed: null,
+      cronoSkillCounter: 0,
+      immortalUsedThisCombat: false,
+      pendingIronColossusShield: 0,
+      pendingJumpAttack: null,
       skills: buildSkillsForHero(
         member.className,
-        member.unlockedSkillIds,
-        member.upgradedSkillIds
+        masteryIds,
+        member.upgradedSkillIds,
+        evo?.id ?? null,
+        masteryIds
       ),
       skillCooldowns: {},
       hudHeight: meta.hudHeight,
       scale: idx === 0 ? 1.0 : 0.95,
+      anim: 'idle',
+      motion: null,
+      lastHitAt: 0,
+      statuses: [],
+    };
+  });
+}
+
+function spawnUnlockEventEnemies(
+  unlockEv: ClassUnlockEventDefinition,
+  act: number,
+  row: number
+): BattleCombatant[] {
+  const area = getAreaConfig(act);
+  const effectiveRow = Math.max(1, row);
+  const rowScale = 1 + Math.max(0, effectiveRow - 1) * 0.085;
+  const totalScale = area.statMultiplier * rowScale;
+  const specs = unlockEv.combatMetadata.enemies.slice(0, 3);
+  const slots = ENEMY_SLOTS[specs.length] ?? ENEMY_SLOTS[3];
+
+  return specs.map((spec, idx) => {
+    const arch = ENEMY_ARCHETYPES[spec.archetypeKey] ?? ENEMY_ARCHETYPES.pedrinha;
+    const hpMult = totalScale * (spec.hpMult ?? 1.15);
+    const dmgMult = totalScale * (spec.dmgMult ?? 1.12);
+    const maxHp = Math.round(arch.maxHp * hpMult);
+    const spdScaled = Math.round(
+      arch.spd * (1 + (act - 1) * 0.08 + Math.max(0, effectiveRow - 1) * 0.02)
+    );
+    const xpReward = Math.round(
+      getMonsterXpReward(arch.baseXp, effectiveRow, false, act, 'elite') *
+        (unlockEv.combatMetadata.xpMult / 1.5)
+    );
+
+    return {
+      id: `enemy-unlock-${unlockEv.unlockClassId}-${idx}-${arch.id}`,
+      name: spec.customName ?? arch.name,
+      className: arch.title,
+      title: spec.isMiniBoss ? `Mini-Chefe • ${unlockEv.unlockClassName}` : arch.title,
+      team: 'enemy',
+      modelPath: arch.modelPath,
+      position: slots[idx] ?? slots[0],
+      evolutionId: null,
+      evolutionName: null,
+      evolutionPassiveId: null,
+      evolutionPassiveDesc: null,
+      level: effectiveRow + (act - 1) * 5 + 1,
+      xp: 0,
+      xpToNext: 1,
+      unspentStatPoints: 0,
+      allocatedStats: { ...DEFAULT_ALLOCATED_STATS },
+      unlockedSkillIds: [],
+      masterySkillIds: [],
+      upgradedSkillIds: [],
+      pendingSkillMilestones: [],
+      eventBonuses: {},
+      hp: maxHp,
+      maxHp,
+      mana: arch.maxMana,
+      maxMana: arch.maxMana,
+      shield: 0,
+      atk: Math.round(arch.atk * dmgMult),
+      mag: Math.round(arch.mag * dmgMult),
+      def: Math.round(arch.def * Math.pow(totalScale, 0.7)),
+      res: Math.round(arch.res * Math.pow(totalScale, 0.7)),
+      spd: spdScaled,
+      crit: arch.crit,
+      xpReward,
+      xpAwarded: false,
+      goldReward:
+        Math.round(arch.goldReward * totalScale) +
+        (idx === 0 ? unlockEv.combatMetadata.goldBonus : 0),
+      floating: Boolean(arch.floating),
+      isBoss: false,
+      isElite: Boolean(spec.isMiniBoss),
+      aiPattern: arch.aiPattern,
+      aiTurnCount: 0,
+      isCharging: false,
+      tookDamageSinceLastTurn: false,
+      skills: [],
+      skillCooldowns: {},
+      hudHeight: arch.hudHeight,
+      scale: arch.scale ?? 1.0,
       anim: 'idle',
       motion: null,
       lastHitAt: 0,
@@ -789,12 +1239,17 @@ function spawnEnemiesForNode(
         team: 'enemy',
         modelPath: boss.modelPath,
         position: slots[0],
+        evolutionId: null,
+        evolutionName: null,
+        evolutionPassiveId: null,
+        evolutionPassiveDesc: null,
         level: act * 5 + 3,
         xp: 0,
         xpToNext: 1,
         unspentStatPoints: 0,
         allocatedStats: { ...DEFAULT_ALLOCATED_STATS },
         unlockedSkillIds: [],
+        masterySkillIds: [],
         upgradedSkillIds: [],
         pendingSkillMilestones: [],
         eventBonuses: {},
@@ -870,12 +1325,17 @@ function spawnEnemiesForNode(
       team: 'enemy',
       modelPath: arch.modelPath,
       position: slots[idx],
+      evolutionId: null,
+      evolutionName: null,
+      evolutionPassiveId: null,
+      evolutionPassiveDesc: null,
       level: effectiveRow + (act - 1) * 5,
       xp: 0,
       xpToNext: 1,
       unspentStatPoints: 0,
       allocatedStats: { ...DEFAULT_ALLOCATED_STATS },
       unlockedSkillIds: [],
+      masterySkillIds: [],
       upgradedSkillIds: [],
       pendingSkillMilestones: [],
       eventBonuses: {},
@@ -944,7 +1404,11 @@ function applyPostCombatSustain(
       className,
       live.level,
       live.allocatedStats,
-      live.eventBonuses
+      live.eventBonuses,
+      live.evolutionId
+    );
+    const masteryIds = Array.from(
+      new Set([...(live.masterySkillIds ?? []), ...(live.unlockedSkillIds ?? [])])
     );
 
     const nextHp =
@@ -958,14 +1422,22 @@ function applyPostCombatSustain(
 
     return {
       slot: idx,
+      baseClassId: live.baseClassId ?? getClassIdFromName(className),
       className,
       name: live.name,
+      ownerPlayerId: live.ownerPlayerId,
+      ownerUsername: live.ownerUsername,
+      evolutionId: live.evolutionId ?? null,
+      evolutionName: live.evolutionName ?? null,
+      evolutionPassiveId: live.evolutionPassiveId ?? null,
+      evolutionPassiveDesc: live.evolutionPassiveDesc ?? null,
+      masterySkillIds: masteryIds,
       level: live.level,
       xp: live.xp,
       xpToNext: live.xpToNext,
       unspentStatPoints: live.unspentStatPoints,
       allocatedStats: { ...live.allocatedStats },
-      unlockedSkillIds: [...live.unlockedSkillIds],
+      unlockedSkillIds: masteryIds,
       upgradedSkillIds: [...live.upgradedSkillIds],
       pendingSkillMilestones: [...live.pendingSkillMilestones],
       hp: nextHp,
@@ -985,6 +1457,7 @@ function applyPostCombatSustain(
       bonusDef: live.eventBonuses.def ?? 0,
       bonusRes: live.eventBonuses.res ?? 0,
       bonusSpd: live.eventBonuses.spd ?? 0,
+      bonusCrit: live.eventBonuses.crit ?? 0,
     };
   });
 
@@ -1028,6 +1501,7 @@ export interface BattleStoreState {
   eliteBannerVisible: boolean;
   campfireActionUsed: boolean;
   campfireBlessingAt: number;
+  campfireBlessingOwnerId: string | null;
   campfireResultNote: string | null;
 
   phase: BattlePhase;
@@ -1055,6 +1529,10 @@ export interface BattleStoreState {
   combatLog: CombatLogEntry[];
 
   currentEvent: NarrativeEvent | null;
+  currentUnlockEvent: ClassUnlockEventDefinition | null;
+  currentEvolutionEvent: ClassEvolutionEventDefinition | null;
+  activeUnlockClassId: UnlockableClassId | null;
+  activeUnlockEventId: string | null;
   lastEventResolution: EventResolution | null;
   activeCombatModifier: NextCombatModifier | null;
   bossPhase: 1 | 2;
@@ -1074,6 +1552,12 @@ export interface BattleStoreState {
   clearError: () => void;
   setSetupPartyClasses: (classes: HeroClassName[]) => void;
   goToPartySetup: () => void;
+  goToMultiplayerLobby: () => void;
+  applyMultiplayerRoomState: (
+    room: RoomDTO,
+    run: RunDTO | null,
+    lastPlayedActionId: string | null
+  ) => string | null;
   checkActiveRun: (username: string) => Promise<RunDTO | null>;
   startNewRun: (
     username: string,
@@ -1090,6 +1574,7 @@ export interface BattleStoreState {
     statKey: AllocatableStatKey
   ) => Promise<void>;
   selectMilestoneSkill: (heroId: string, skillId: string) => Promise<void>;
+  evolveHero: (heroId: string, evolutionId: string) => Promise<void>;
   commitProgressionChanges: (
     draftsByHeroId: Record<string, HeroProgressionDraft>
   ) => Promise<void>;
@@ -1112,11 +1597,15 @@ export interface BattleStoreState {
   healHeroAtShop: (heroId: string) => Promise<void>;
   leaveShop: () => Promise<void>;
   chooseCampfireAction: (action: 'rest' | 'sharpen' | 'stories') => Promise<void>;
+  triggerCampfireBlessing: (ownerPlayerId?: string | null) => void;
   leaveCampfire: () => Promise<void>;
   advanceToNextArea: () => Promise<void>;
   claimVictoryAndFinishRun: () => Promise<void>;
 
   chooseEventOption: (choice: EventChoice) => Promise<void>;
+  acceptUnlockEventChallenge: () => Promise<void>;
+  avoidUnlockEventChallenge: () => Promise<void>;
+  chooseSoloEvolutionPath: (evolutionId: string) => Promise<void>;
   proceedAfterEvent: () => Promise<void>;
   openLeaderboard: () => Promise<void>;
   closeLeaderboard: () => void;
@@ -1139,23 +1628,130 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     }));
   }
 
+  let recordedPopups: RoomActionPopup[] = [];
+  let recordedActionMeta: {
+    actorId: string;
+    skillId?: string;
+    targetIds: string[];
+    animationType: SkillAnimationType;
+    vfxColor: string;
+    shakeIntensity?: number;
+  } | null = null;
+  let recordedConsumedItemId: string | undefined;
+  let hostAiLoopBusy = false;
+
+  function resetTurnRecorder() {
+    recordedPopups = [];
+    recordedActionMeta = null;
+    recordedConsumedItemId = undefined;
+  }
+
+  function canControlActor(actor: BattleCombatant | undefined): boolean {
+    if (!actor || actor.team !== 'ally') return false;
+    const mp = getMpBridge();
+    if (!mp.isMultiplayer()) return true;
+    const myId = mp.getMyPlayerId();
+    if (!myId) return false;
+    if (!actor.ownerPlayerId) return mp.isHost();
+    return actor.ownerPlayerId === myId;
+  }
+
+  function buildSerializableCombatState(overrides?: {
+    phase?: BattlePhase;
+    battleOutcome?: BattleOutcome;
+  }): Record<string, unknown> {
+    const s = get();
+    return {
+      allies: s.allies.map((a) => ({ ...a, motion: null, anim: 'idle' })),
+      enemies: s.enemies.map((e) => ({ ...e, motion: null, anim: 'idle' })),
+      roundNumber: s.roundNumber,
+      initiativeOrder: s.initiativeOrder,
+      currentTurnIndex: s.currentTurnIndex,
+      activeCombatantId: s.activeCombatantId,
+      phase: overrides?.phase ?? s.phase,
+      battleOutcome: overrides?.battleOutcome ?? s.battleOutcome,
+      bossPhase: s.bossPhase,
+      bossChargingWarning: s.bossChargingWarning,
+    };
+  }
+
+  async function pushMultiplayerCombatAction(opts: {
+    nextCombatState: Record<string, unknown> | null;
+    goldDeltaByPlayer?: Record<string, number>;
+    screenPhase?: string;
+    runPatch?: Record<string, unknown>;
+  }): Promise<boolean> {
+    const mp = getMpBridge();
+    const code = mp.getRoomCode();
+    if (!mp.isMultiplayer() || !code) return true;
+
+    const latestLogText = get().combatLog[get().combatLog.length - 1]?.text;
+    const actionEvent: RoomActionEvent | null = recordedActionMeta
+      ? {
+          id: uid('act'),
+          actorId: recordedActionMeta.actorId,
+          skillId: recordedActionMeta.skillId,
+          targetIds: recordedActionMeta.targetIds,
+          animationType: recordedActionMeta.animationType,
+          vfxColor: recordedActionMeta.vfxColor,
+          shakeIntensity: recordedActionMeta.shakeIntensity,
+          popups: recordedPopups.slice(-12),
+          effectsSummary: latestLogText,
+        }
+      : null;
+
+    const consumedItemId = recordedConsumedItemId;
+    resetTurnRecorder();
+
+    try {
+      const res = await api.sendRoomCombatAction(code, {
+        expectedVersion: mp.getVersion(),
+        nextCombatState: opts.nextCombatState,
+        lastActionEvent: actionEvent,
+        consumedItemId,
+        goldDeltaByPlayer: opts.goldDeltaByPlayer,
+        screenPhase: opts.screenPhase,
+        runPatch: opts.runPatch,
+      });
+      mp.acceptServerUpdate(res.room, res.members, res.run, actionEvent?.id ?? null);
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        // Optimistic lock conflict -> resync authoritative state cleanly
+        await mp.forceResync();
+        return false;
+      }
+      set({
+        errorMessage:
+          err instanceof Error
+            ? err.message
+            : 'Erro ao sincronizar jogada cooperativa.',
+      });
+      return false;
+    }
+  }
+
   function spawnDamagePopup(
     pos: [number, number, number],
     text: string,
     kind: DamagePopup['kind'],
     heightOffset = 1.6
   ) {
+    const popupPos: [number, number, number] = [
+      pos[0] + (Math.random() - 0.5) * 0.32,
+      pos[1] + heightOffset,
+      pos[2] + (Math.random() - 0.5) * 0.22,
+    ];
     const popup: DamagePopup = {
       id: uid('dmg'),
-      position: [
-        pos[0] + (Math.random() - 0.5) * 0.32,
-        pos[1] + heightOffset,
-        pos[2] + (Math.random() - 0.5) * 0.22,
-      ],
+      position: popupPos,
       text,
       kind,
       createdAt: performance.now(),
     };
+    if (getMpBridge().isMultiplayer()) {
+      recordedPopups.push({ position: popupPos, text, kind });
+    }
     set((s) => ({ damagePopups: [...s.damagePopups.slice(-16), popup] }));
   }
 
@@ -1202,6 +1798,27 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
   }) {
     const { actor, type, targets, color, onImpact, shakeOnImpact } = opts;
     const primaryTargetPos = targets[0] ?? actor.position;
+    if (getMpBridge().isMultiplayer()) {
+      const allUnits = [...get().allies, ...get().enemies];
+      const matchedTargetIds = targets
+        .map((tp) => {
+          const hit = allUnits.find(
+            (u) =>
+              Math.hypot(u.position[0] - tp[0], u.position[2] - tp[2]) < 0.25
+          );
+          return hit?.id;
+        })
+        .filter((id): id is string => Boolean(id));
+      recordedActionMeta = {
+        actorId: actor.id,
+        skillId: get().pendingSkillId ?? undefined,
+        targetIds:
+          matchedTargetIds.length > 0 ? matchedTargetIds : [actor.id],
+        animationType: type,
+        vfxColor: color,
+        shakeIntensity: shakeOnImpact,
+      };
+    }
     const { impactDelayMs, durationMs, startedAt } = spawnVfx(
       type,
       actor.position,
@@ -1236,16 +1853,28 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
   }
 
   function toPartyMemberState(live: BattleCombatant, idx: number): PartyMemberState {
+    const className = normalizeClassName(live.className);
+    const masteryIds = Array.from(
+      new Set([...(live.masterySkillIds ?? []), ...(live.unlockedSkillIds ?? [])])
+    );
     return {
       slot: idx,
-      className: normalizeClassName(live.className),
+      baseClassId: live.baseClassId ?? getClassIdFromName(className),
+      className,
       name: live.name,
+      ownerPlayerId: live.ownerPlayerId,
+      ownerUsername: live.ownerUsername,
+      evolutionId: live.evolutionId ?? null,
+      evolutionName: live.evolutionName ?? null,
+      evolutionPassiveId: live.evolutionPassiveId ?? null,
+      evolutionPassiveDesc: live.evolutionPassiveDesc ?? null,
+      masterySkillIds: masteryIds,
       level: live.level,
       xp: live.xp,
       xpToNext: live.xpToNext,
       unspentStatPoints: live.unspentStatPoints,
       allocatedStats: { ...live.allocatedStats },
-      unlockedSkillIds: [...live.unlockedSkillIds],
+      unlockedSkillIds: masteryIds,
       upgradedSkillIds: [...live.upgradedSkillIds],
       pendingSkillMilestones: [...live.pendingSkillMilestones],
       hp: live.hp,
@@ -1265,6 +1894,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       bonusDef: live.eventBonuses.def ?? 0,
       bonusRes: live.eventBonuses.res ?? 0,
       bonusSpd: live.eventBonuses.spd ?? 0,
+      bonusCrit: live.eventBonuses.crit ?? 0,
     };
   }
 
@@ -1328,8 +1958,28 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     const levelLogs: CombatLogEntry[] = [];
 
     const updatedAllies = allies.map((hero) => {
+      // Lich passive: whenever ANY enemy dies, alive Lich recovers +2 Mana and +15% Max HP!
+      let lichHp = hero.hp;
+      let lichMana = hero.mana;
+      if (
+        hero.hp > 0 &&
+        hero.evolutionPassiveId === 'lich_filacterio' &&
+        newlySlain.length > 0
+      ) {
+        const healAmt = Math.round(hero.maxHp * 0.15) * newlySlain.length;
+        const manaAmt = 2 * newlySlain.length;
+        lichHp = Math.min(hero.maxHp, hero.hp + healAmt);
+        lichMana = Math.min(hero.maxMana, hero.mana + manaAmt);
+        spawnDamagePopup(
+          hero.position,
+          `Filactério +${healAmt}HP +${manaAmt}MP`,
+          'heal',
+          hero.hudHeight + 0.12
+        );
+      }
+
       const gained =
-        hero.hp > 0 ? totalXpPool : Math.round(totalXpPool * 0.5);
+        lichHp > 0 ? totalXpPool : Math.round(totalXpPool * 0.5);
       let xp = hero.xp + gained;
       let level = hero.level;
       let xpToNext = hero.xpToNext;
@@ -1349,7 +1999,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
 
       if (levelsGained === 0) {
-        return { ...hero, xp };
+        return { ...hero, hp: lichHp, mana: lichMana, xp };
       }
 
       const normClass = normalizeClassName(hero.className);
@@ -1357,17 +2007,18 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         normClass,
         level,
         hero.allocatedStats,
-        hero.eventBonuses
+        hero.eventBonuses,
+        hero.evolutionId
       );
 
       // Heal 15% of new maxHp per level gained (for alive heroes)
       const levelHeal =
-        hero.hp > 0 ? Math.round(computed.maxHp * 0.15) * levelsGained : 0;
+        lichHp > 0 ? Math.round(computed.maxHp * 0.15) * levelsGained : 0;
       const nextHp =
-        hero.hp > 0 ? Math.min(computed.maxHp, hero.hp + levelHeal) : hero.hp;
+        lichHp > 0 ? Math.min(computed.maxHp, lichHp + levelHeal) : lichHp;
       const nextMana = Math.min(
         computed.maxMana,
-        hero.mana + Math.max(0, computed.maxMana - hero.maxMana)
+        lichMana + Math.max(0, computed.maxMana - hero.maxMana)
       );
 
       // Golden light column 3D VFX + "LEVEL UP!" floating text above hero
@@ -1396,7 +2047,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         xpToNext,
         unspentStatPoints,
         pendingSkillMilestones: pendingMilestones,
-        title: `${hero.className} Nv.${level}`,
+        title: `${hero.evolutionName ?? hero.className} Nv.${level}`,
         hp: nextHp,
         maxHp: computed.maxHp,
         mana: nextMana,
@@ -1439,39 +2090,159 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     extraSuffix = ''
   ) {
     const now = performance.now();
+
+    // Dragoon airborne ('no_ar'): untargetable & immune until landing!
+    if (target.statuses.some((s) => s.type === 'no_ar')) {
+      spawnDamagePopup(
+        target.position,
+        'NO AR!',
+        'status',
+        target.hudHeight * 0.9
+      );
+      return;
+    }
+
+    // Cegueira on attacker: 35% chance to miss with "ERROU!"
+    if (
+      attacker.statuses.some((s) => s.type === 'cegueira') &&
+      Math.random() < 0.35
+    ) {
+      spawnDamagePopup(
+        target.position,
+        'ERROU!',
+        'status',
+        target.hudHeight * 0.9
+      );
+      set((s) => ({
+        combatLog: [
+          ...s.combatLog,
+          makeLog(`${attacker.name} estava cego e ERROU o golpe em ${target.name}!`, 'info'),
+        ].slice(-30),
+      }));
+      return;
+    }
+
+    // Corsário passive: 10% passive dodge chance!
+    if (
+      target.evolutionPassiveId === 'corsario_fortuna' &&
+      Math.random() < 0.1
+    ) {
+      spawnDamagePopup(
+        target.position,
+        'ESQUIVOU!',
+        'shield',
+        target.hudHeight * 0.9
+      );
+      set((s) => ({
+        combatLog: [
+          ...s.combatLog,
+          makeLog(`${target.name} esquivou com agilidade de Corsário!`, 'hero'),
+        ].slice(-30),
+      }));
+      return;
+    }
+
+    // Trovador Sombrio passive: enemies afflicted by Trovador's debuffs deal -12% damage!
+    const darkBardIds = new Set(
+      get()
+        .allies.filter(
+          (a) =>
+            a.hp > 0 && a.evolutionPassiveId === 'trovador_sombrio_desespero'
+        )
+        .map((a) => a.id)
+    );
+    let adjustedDmg = dmg;
+    if (
+      darkBardIds.size > 0 &&
+      attacker.statuses.some(
+        (s) =>
+          NEGATIVE_STATUSES.includes(s.type) &&
+          s.sourceId &&
+          darkBardIds.has(s.sourceId)
+      )
+    ) {
+      adjustedDmg = Math.max(3, Math.round(adjustedDmg * 0.88));
+    }
+    // Falange Real passive: -15% incoming damage taken!
+    if (target.evolutionPassiveId === 'falange_real_muralha') {
+      adjustedDmg = Math.max(3, Math.round(adjustedDmg * 0.85));
+    }
+
     const guardianStatus = target.statuses.find((s) => s.type === 'guardiao');
     const guardianHero =
       guardianStatus?.sourceId && guardianStatus.sourceId !== target.id
         ? findCombatant(guardianStatus.sourceId)
         : undefined;
 
-    let dmgToTarget = dmg;
+    let dmgToTarget = adjustedDmg;
     let dmgToGuardian = 0;
 
     if (guardianHero && guardianHero.hp > 0) {
-      dmgToGuardian = Math.floor(dmg * 0.5);
-      dmgToTarget = dmg - dmgToGuardian;
+      dmgToGuardian = Math.floor(adjustedDmg * 0.5);
+      dmgToTarget = adjustedDmg - dmgToGuardian;
     }
 
-    // 1. Apply damage to primary target
+    // 1. Apply damage to primary target (with Senhor da Fúria 1x lethal survival, Cavaleiro Negro stacks & Colosso de Ferro shield bank!)
     const resT = applyShieldAndHpDamage(target, dmgToTarget);
-    updateCombatant(target.id, (c) => ({
-      ...c,
-      hp: resT.nextHp,
-      shield: resT.nextShield,
-      statuses:
-        resT.nextShield <= 0 ? removeStatus(c.statuses, 'escudo') : c.statuses,
-      lastHitAt: now,
-      tookDamageSinceLastTurn: true,
-    }));
+    let finalTargetHp = resT.nextHp;
+    let survivedLethal = false;
+    if (
+      finalTargetHp <= 0 &&
+      target.evolutionPassiveId === 'senhor_furia_imortal' &&
+      !target.immortalUsedThisCombat
+    ) {
+      finalTargetHp = 1;
+      survivedLethal = true;
+    }
+
+    updateCombatant(target.id, (c) => {
+      let nextStatuses =
+        resT.nextShield <= 0 ? removeStatus(c.statuses, 'escudo') : c.statuses;
+      if (survivedLethal) {
+        nextStatuses = addOrRefreshStatus(nextStatuses, 'zelo', 2);
+      }
+      return {
+        ...c,
+        hp: finalTargetHp,
+        shield: resT.nextShield,
+        statuses: nextStatuses,
+        lastHitAt: now,
+        tookDamageSinceLastTurn: true,
+        immortalUsedThisCombat: survivedLethal ? true : c.immortalUsedThisCombat,
+        darkKnightStacks:
+          c.evolutionPassiveId === 'cavaleiro_negro_ira' && dmgToTarget > 0
+            ? Math.min(5, (c.darkKnightStacks ?? 0) + 1)
+            : c.darkKnightStacks,
+        pendingIronColossusShield:
+          c.evolutionPassiveId === 'colosso_ferro_armadura' && dmgToTarget > 0
+            ? (c.pendingIronColossusShield ?? 0) +
+              Math.round(dmgToTarget * 0.35)
+            : c.pendingIronColossusShield,
+      };
+    });
 
     const popT = formatHitPopup(dmgToTarget, resT.absorbed, resT.hpLost, isCrit);
     spawnDamagePopup(
       target.position,
-      extraSuffix ? `${popT.text} ${extraSuffix}` : popT.text,
-      popT.kind,
+      survivedLethal
+        ? 'IMORTAL! 1 HP (+ATK)'
+        : extraSuffix
+        ? `${popT.text} ${extraSuffix}`
+        : popT.text,
+      survivedLethal ? 'crit' : popT.kind,
       target.hudHeight * 0.82
     );
+    if (survivedLethal) {
+      set((s) => ({
+        combatLog: [
+          ...s.combatLog,
+          makeLog(
+            `IMORTAL! ${target.name} resistiu ao golpe letal com 1 HP e entrou em Fúria (+ATK por 2t)!`,
+            'hero'
+          ),
+        ].slice(-30),
+      }));
+    }
 
     // 2. Apply 50% redirected damage to Guardian Cavaleiro
     if (guardianHero && dmgToGuardian > 0) {
@@ -1486,6 +2257,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             : c.statuses,
         lastHitAt: now,
         tookDamageSinceLastTurn: true,
+        darkKnightStacks:
+          c.evolutionPassiveId === 'cavaleiro_negro_ira'
+            ? Math.min(5, (c.darkKnightStacks ?? 0) + 1)
+            : c.darkKnightStacks,
       }));
       spawnDamagePopup(
         guardianHero.position,
@@ -1503,9 +2278,9 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
     }
 
-    // 3. Primary target Contra-ataque (returns 60% of incoming damage!)
+    // 3. Primary target Contra-ataque (supports 60% reflect OR Lanceiro/Falange Real ATK-scaled counter!)
     if (
-      resT.nextHp > 0 &&
+      finalTargetHp > 0 &&
       target.statuses.some((s) => s.type === 'contra_ataque')
     ) {
       triggerCounterAttack(target, attacker, dmgToTarget);
@@ -1513,10 +2288,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
     // 4. Relic Capa de Espinhos (reflects 15% of incoming damage back to attacker!)
     const thornsPct = getRelicBonuses(get().run?.relicsJson ?? []).thornsReflectPct;
-    if (thornsPct > 0 && dmg > 0) {
+    if (thornsPct > 0 && adjustedDmg > 0) {
       const liveAttacker = findCombatant(attacker.id);
       if (liveAttacker && liveAttacker.hp > 0) {
-        const thornsDmg = Math.max(2, Math.round(dmg * thornsPct));
+        const thornsDmg = Math.max(2, Math.round(adjustedDmg * thornsPct));
         const resTh = applyShieldAndHpDamage(liveAttacker, thornsDmg);
         updateCombatant(liveAttacker.id, (c) => ({
           ...c,
@@ -1547,7 +2322,33 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     const liveAttacker = findCombatant(attacker.id);
     if (!liveAttacker || liveAttacker.hp <= 0) return;
 
-    const counterDmg = Math.max(3, Math.round(receivedDmg * 0.6));
+    const counterStatus = defender.statuses.find(
+      (s) => s.type === 'contra_ataque'
+    );
+    const ignoreDefPct =
+      defender.evolutionPassiveId === 'falange_real_muralha' ? 0.25 : 0;
+
+    let counterDmg: number;
+    if (counterStatus?.counterAtkMult) {
+      const atkPow = getEffectiveAttackerPower(defender, false);
+      counterDmg = calculateDamage(
+        atkPow,
+        counterStatus.counterAtkMult,
+        false,
+        liveAttacker,
+        false,
+        {
+          ignoreDefPct,
+          attacker: defender,
+          allAllies: get().allies,
+        }
+      );
+    } else {
+      const baseReflect = Math.max(3, Math.round(receivedDmg * 0.6));
+      counterDmg =
+        ignoreDefPct > 0 ? Math.round(baseReflect * 1.2) : baseReflect;
+    }
+
     const resA = applyShieldAndHpDamage(liveAttacker, counterDmg);
     updateCombatant(liveAttacker.id, (c) => ({
       ...c,
@@ -1670,34 +2471,39 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     introMsg?: string,
     nodeTypeOverride?: MapNodeType,
     nodeRowOverride?: number,
-    nodeDifficultyOverride?: MapNodeDifficulty
+    nodeDifficultyOverride?: MapNodeDifficulty,
+    unlockEventOverride?: ClassUnlockEventDefinition | null
   ) {
     const act = run.currentAct ?? 1;
     const map = run.mapStateJson;
     const currentNode = map?.nodes.find((n) => n.id === map.currentNodeId);
-    const resolvedType: MapNodeType =
-      nodeTypeOverride ??
-      (currentNode?.type === 'elite' || currentNode?.type === 'boss'
-        ? currentNode.type
-        : 'combat');
+    const resolvedType: MapNodeType = unlockEventOverride
+      ? 'elite'
+      : nodeTypeOverride ??
+        (currentNode?.type === 'elite' || currentNode?.type === 'boss'
+          ? currentNode.type
+          : 'combat');
     const resolvedRow =
       nodeRowOverride ?? currentNode?.row ?? Math.max(1, run.currentStage - 1);
-    const resolvedDifficulty: MapNodeDifficulty =
-      nodeDifficultyOverride ??
-      inferNodeDifficulty({
-        type: resolvedType,
-        row: resolvedRow,
-        difficulty: currentNode?.difficulty,
-      }) ??
-      'easy';
+    const resolvedDifficulty: MapNodeDifficulty = unlockEventOverride
+      ? 'elite'
+      : nodeDifficultyOverride ??
+        inferNodeDifficulty({
+          type: resolvedType,
+          row: resolvedRow,
+          difficulty: currentNode?.difficulty,
+        }) ??
+        'easy';
 
     let allies = buildAlliesFromRun(run, username);
-    let enemies = spawnEnemiesForNode(
-      act,
-      resolvedRow,
-      resolvedType,
-      resolvedDifficulty
-    );
+    let enemies = unlockEventOverride
+      ? spawnUnlockEventEnemies(unlockEventOverride, act, resolvedRow)
+      : spawnEnemiesForNode(
+          act,
+          resolvedRow,
+          resolvedType,
+          resolvedDifficulty
+        );
 
     // Apply passive Relics bonuses cleanly for this combat
     const relicB = getRelicBonuses(run.relicsJson ?? []);
@@ -1905,6 +2711,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       screenPhase: 'battle',
       activeNodeType: resolvedType,
       activeNodeDifficulty: resolvedDifficulty,
+      activeUnlockClassId: unlockEventOverride?.unlockClassId ?? null,
+      activeUnlockEventId: unlockEventOverride?.id ?? null,
+      currentEvent: null,
+      currentUnlockEvent: null,
+      currentEvolutionEvent: null,
       eliteBannerVisible: resolvedType === 'elite',
       allies,
       enemies,
@@ -1969,21 +2780,43 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }));
     }
 
-    // Regeneração: 10% maxHp heal at start of turn!
+    // Colosso de Ferro passive: convert 35% of damage taken since last turn into Shield!
+    if (
+      actor.evolutionPassiveId === 'colosso_ferro_armadura' &&
+      (actor.pendingIronColossusShield ?? 0) > 0
+    ) {
+      const gainedShield = actor.pendingIronColossusShield ?? 0;
+      updateCombatant(actor.id, (c) => ({
+        ...c,
+        shield: c.shield + gainedShield,
+        pendingIronColossusShield: 0,
+        statuses: addOrRefreshStatus(c.statuses, 'escudo', 2),
+      }));
+      spawnDamagePopup(
+        actor.position,
+        `Titã +${gainedShield} Escudo`,
+        'shield',
+        actor.hudHeight * 0.88
+      );
+      await delay(240);
+    }
+
+    // Regeneração: 10% maxHp heal at start of turn (respecting Cura Reduzida)!
     const preRegen = findCombatant(actor.id);
     if (
       preRegen &&
       preRegen.hp > 0 &&
       preRegen.statuses.some((st) => st.type === 'regeneracao')
     ) {
-      const regenHeal = Math.max(3, Math.round(preRegen.maxHp * 0.1));
+      const rawRegen = Math.max(3, Math.round(preRegen.maxHp * 0.1));
+      const { actualHeal } = applyIncomingHeal(preRegen, rawRegen);
       updateCombatant(preRegen.id, (c) => ({
         ...c,
-        hp: Math.min(c.maxHp, c.hp + regenHeal),
+        hp: Math.min(c.maxHp, c.hp + actualHeal),
       }));
       spawnDamagePopup(
         preRegen.position,
-        `+${regenHeal} Regen`,
+        `+${actualHeal} Regen`,
         'heal',
         preRegen.hudHeight * 0.8
       );
@@ -1991,13 +2824,31 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       await delay(260);
     }
 
-    // DoTs at start of turn: Veneno (8%) & Sangramento (7%)
-    for (const dotType of ['veneno', 'sangramento'] as const) {
+    // DoTs at start of turn: Veneno (8%), Sangramento (7%), Queimadura (6% x stacks), Deterioração (6%), Armadilha (6%)
+    // Mestre das Pragas passive boosts all enemy DoTs by +30%!
+    const hasPlagueMaster = get().allies.some(
+      (a) => a.hp > 0 && a.evolutionPassiveId === 'mestre_pragas_virulencia'
+    );
+    const dotDefs: Array<{ type: StatusEffectType; pct: number }> = [
+      { type: 'veneno', pct: 0.08 },
+      { type: 'sangramento', pct: 0.07 },
+      { type: 'queimadura', pct: 0.06 },
+      { type: 'deterioracao', pct: 0.06 },
+      { type: 'armadilha', pct: 0.06 },
+    ];
+
+    for (const { type: dotType, pct } of dotDefs) {
       const fresh = findCombatant(actor.id);
       if (!fresh || fresh.hp <= 0) break;
-      if (fresh.statuses.some((st) => st.type === dotType)) {
-        const pct = dotType === 'veneno' ? 0.08 : 0.07;
-        const dotDmg = Math.max(3, Math.round(fresh.maxHp * pct));
+      const stEntry = fresh.statuses.find((st) => st.type === dotType);
+      if (stEntry) {
+        const stacks = Math.max(1, stEntry.stacks ?? 1);
+        const plagueMult =
+          fresh.team === 'enemy' && hasPlagueMaster ? 1.3 : 1.0;
+        const dotDmg = Math.max(
+          3,
+          Math.round(fresh.maxHp * pct * stacks * plagueMult)
+        );
         const { nextHp, nextShield } = applyShieldAndHpDamage(fresh, dotDmg);
         const now = performance.now();
         updateCombatant(fresh.id, (c) => ({
@@ -2011,7 +2862,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         sound.playHit(false);
         spawnDamagePopup(
           fresh.position,
-          `-${dotDmg} ${STATUS_LABELS[dotType]}`,
+          `-${dotDmg} ${STATUS_LABELS[dotType]}${stacks > 1 ? ` x${stacks}` : ''}`,
           'status',
           fresh.hudHeight * 0.78
         );
@@ -2019,14 +2870,16 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           combatLog: [
             ...s.combatLog,
             makeLog(
-              `${fresh.name} sofreu ${dotDmg} de dano por ${STATUS_LABELS[dotType]}.`,
+              `${fresh.name} sofreu ${dotDmg} de dano por ${STATUS_LABELS[dotType]}${
+                stacks > 1 ? ` (x${stacks})` : ''
+              }.`,
               fresh.team === 'enemy' ? 'hero' : 'enemy'
             ),
           ].slice(-30),
         }));
         awardXpForNewlySlainEnemies();
         syncRunFromAllies();
-        await delay(360);
+        await delay(320);
 
         if (nextHp <= 0) {
           await checkOutcomeAndContinue();
@@ -2050,6 +2903,88 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       return;
     }
 
+    // Dragoon Salto Dracônico: if airborne with a scheduled jump attack, land immediately and strike!
+    if (currentActor.team === 'ally' && currentActor.pendingJumpAttack) {
+      const jump = currentActor.pendingJumpAttack;
+      updateCombatant(currentActor.id, (c) => ({
+        ...c,
+        pendingJumpAttack: null,
+        statuses: removeStatus(c.statuses, 'no_ar'),
+      }));
+
+      const aliveEnemies = get().enemies.filter((e) => e.hp > 0);
+      const jumpTarget =
+        aliveEnemies.find((e) => e.id === jump.targetId) ?? aliveEnemies[0];
+
+      if (jumpTarget) {
+        set({ phase: 'EXECUTING_ANIMATION' });
+        sound.playAttack();
+        await playChoreographedAction({
+          actor: currentActor,
+          type: 'heavy_slam',
+          targets: [jumpTarget.position],
+          color: jump.skill.vfxColor,
+          shakeOnImpact: 0.3,
+          onImpact: () => {
+            const pow = getEffectiveAttackerPower(currentActor, false);
+            const isCrit = Math.random() < currentActor.crit + 0.2;
+            const dmg = calculateDamage(
+              pow,
+              jump.skill.powerMultiplier,
+              false,
+              jumpTarget,
+              isCrit,
+              {
+                ignoreDefPct: jump.skill.ignoreDefPct ?? 0.3,
+                attacker: currentActor,
+                allAllies: get().allies,
+              }
+            );
+            const res = applyShieldAndHpDamage(jumpTarget, dmg);
+            updateCombatant(jumpTarget.id, (c) => ({
+              ...c,
+              hp: res.nextHp,
+              shield: res.nextShield,
+              statuses:
+                res.nextShield <= 0 ? removeStatus(c.statuses, 'escudo') : c.statuses,
+              lastHitAt: performance.now(),
+              tookDamageSinceLastTurn: true,
+            }));
+            // Dragoon passive: +20% CRIT for 2t after landing from a Jump!
+            if (currentActor.evolutionPassiveId === 'dragoon_salto_letal') {
+              updateCombatant(currentActor.id, (c) => ({
+                ...c,
+                statuses: addOrRefreshStatus(c.statuses, 'crit_up', 2),
+              }));
+            }
+            const pop = formatHitPopup(dmg, res.absorbed, res.hpLost, isCrit);
+            spawnDamagePopup(
+              jumpTarget.position,
+              `SALTO! ${pop.text}`,
+              pop.kind,
+              jumpTarget.hudHeight * 0.85
+            );
+            set((s) => ({
+              combatLog: [
+                ...s.combatLog,
+                makeLog(
+                  `${currentActor.name} aterrissou com ${jump.skill.name} em ${jumpTarget.name} (-${dmg}${
+                    isCrit ? ' CRIT!' : ''
+                  }) e ganhou +20% CRIT (2t)!`,
+                  'hero'
+                ),
+              ].slice(-30),
+            }));
+            awardXpForNewlySlainEnemies();
+            syncRunFromAllies();
+          },
+        });
+        finalizeTurnCooldowns(currentActor.id);
+        await checkOutcomeAndContinue();
+        return;
+      }
+    }
+
     if (currentActor.team === 'ally') {
       const aliveEnemies = get().enemies.filter((e) => e.hp > 0);
       const currentTargetValid = aliveEnemies.some(
@@ -2071,7 +3006,26 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         pendingTargetTeam: null,
         itemsMenuOpen: false,
       });
-      await runEnemyAiTurn(currentActor);
+
+      const mp = getMpBridge();
+      if (mp.isMultiplayer()) {
+        // In Co-op Multiplayer, ONLY the Host drives monster AI (paced ~850ms for readability)
+        if (!mp.isHost() || hostAiLoopBusy) {
+          return;
+        }
+        hostAiLoopBusy = true;
+        try {
+          await delay(850);
+          const freshEnemy = findCombatant(currentActor.id);
+          if (freshEnemy && freshEnemy.hp > 0 && get().screenPhase === 'battle') {
+            await runEnemyAiTurn(freshEnemy);
+          }
+        } finally {
+          hostAiLoopBusy = false;
+        }
+      } else {
+        await runEnemyAiTurn(currentActor);
+      }
     }
   }
 
@@ -2110,7 +3064,12 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
       const relicB = getRelicBonuses(run.relicsJson ?? []);
       const baseGold = enemies.reduce((sum, e) => sum + e.goldReward, 0);
-      const totalGold = Math.round(baseGold * (1 + relicB.goldBonusPct));
+      const hasCorsarioSolo = allies.some(
+        (a) => a.evolutionPassiveId === 'corsario_fortuna'
+      );
+      const totalGold = Math.round(
+        baseGold * (1 + relicB.goldBonusPct + (!getMpBridge().isMultiplayer() && hasCorsarioSolo ? 0.3 : 0))
+      );
       const afterSustain = applyPostCombatSustain(run, alliesWithEliteBonus);
 
       // Relic drops from Elite or Boss battles
@@ -2193,6 +3152,9 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         : null;
 
       sound.playVictory();
+      const mp = getMpBridge();
+      const isCoop = mp.isMultiplayer();
+
       set((s) => ({
         run: updatedRun,
         allies: sustainedAllies,
@@ -2203,6 +3165,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           ...s.combatLog,
           makeLog(
             `Vitória${isEliteBattle ? ' ELITE' : ''}! +${totalGold} Ouro${
+              isCoop ? ' (crédito individual para cada jogador!)' : ''
+            }${
               isEliteBattle ? ' • +1 Ponto de Status p/ toda a equipe!' : ''
             }${droppedRelic ? ` • Relíquia: ${droppedRelic.name}!` : ''}`,
             'reward'
@@ -2210,20 +3174,110 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         ].slice(-30),
       }));
 
-      await delay(700);
-      await persistRun(
-        updatedRun,
-        isBossBattle ? 'Chefe da Área derrotado!' : 'Progresso salvo no NeonDB'
-      );
-
       const nextPhaseAfterCombat: 'map' | 'area_cleared' = isBossBattle
         ? 'area_cleared'
         : 'map';
-
-      // Post-combat flow: Victory -> LevelUpModal (if any hero has pending points or milestone skills) -> Map (or Area Cleared on Boss!)
       const hasPendingProgression = sustainedAllies.some(
         (a) => a.unspentStatPoints > 0 || a.pendingSkillMilestones.length > 0
       );
+
+      if (isCoop) {
+        const goldDeltaByPlayer: Record<string, number> = {};
+        for (const m of mp.getMembers()) {
+          const ownsCorsario = allies.some(
+            (a) =>
+              a.ownerPlayerId === m.playerId &&
+              a.evolutionPassiveId === 'corsario_fortuna'
+          );
+          goldDeltaByPlayer[m.playerId] = ownsCorsario
+            ? Math.round(totalGold * 1.3)
+            : totalGold;
+        }
+        const targetCoopPhase = hasPendingProgression
+          ? 'levelup'
+          : nextPhaseAfterCombat;
+        await delay(550);
+        await pushMultiplayerCombatAction({
+          nextCombatState: buildSerializableCombatState({
+            phase: 'CHECK_OUTCOME',
+            battleOutcome: 'VICTORY',
+          }),
+          goldDeltaByPlayer,
+          screenPhase: targetCoopPhase,
+          runPatch: {
+            turnsTaken: updatedRun.turnsTaken,
+            monstersDefeated: updatedRun.statsJson.monstersDefeated,
+            party: updatedRun.statsJson.party,
+            storyFlagsJson: updatedRun.storyFlagsJson,
+            nextCombatModifiersJson: {},
+            markCurrentNodeCompleted: true,
+          },
+        });
+        if (hasPendingProgression) {
+          sound.playLevelUp();
+          set({
+            progressionModalOpen: true,
+            pendingEventAfterLevelUp: true,
+            pendingPhaseAfterLevelUp: nextPhaseAfterCombat,
+            isBusy: false,
+          });
+        } else {
+          set({
+            screen: nextPhaseAfterCombat,
+            screenPhase: nextPhaseAfterCombat,
+            activeNodeType: null,
+            isBusy: false,
+          });
+        }
+        return;
+      }
+
+      await delay(700);
+
+      // Permanent Class Unlock upon winning a Special Unlock Mini-Boss combat in Solo mode!
+      const wonUnlockClassId = get().activeUnlockClassId;
+      const wonUnlockEventId = get().activeUnlockEventId;
+      if (wonUnlockClassId) {
+        try {
+          const unlockRes = await api.unlockPlayerClass(wonUnlockClassId);
+          const unlockEv = wonUnlockEventId
+            ? findClassUnlockEventById(wonUnlockEventId)
+            : undefined;
+          useAuthStore.getState().setUnlockedClasses(unlockRes.unlockedClasses);
+          useAuthStore.getState().triggerClassUnlockedCelebration({
+            classId: wonUnlockClassId,
+            className: unlockRes.className,
+            victoryText: unlockEv?.victoryBannerText,
+          });
+          showSaveToast(
+            `🎉 Classe ${unlockRes.className} desbloqueada permanentemente!`
+          );
+          set((s) => ({
+            activeUnlockClassId: null,
+            activeUnlockEventId: null,
+            combatLog: [
+              ...s.combatLog,
+              makeLog(
+                `DESBLOQUEIO PERMANENTE: A classe ${unlockRes.className} agora está disponível na sua conta!`,
+                'reward'
+              ),
+            ].slice(-30),
+          }));
+        } catch {
+          set({ activeUnlockClassId: null, activeUnlockEventId: null });
+        }
+      }
+
+      await persistRun(
+        updatedRun,
+        wonUnlockClassId
+          ? `Classe ${getClassNameFromId(wonUnlockClassId)} desbloqueada!`
+          : isBossBattle
+          ? 'Chefe da Área derrotado!'
+          : 'Progresso salvo no NeonDB'
+      );
+
+      // Post-combat flow: Victory -> LevelUpModal (if any hero has pending points or milestone skills) -> Map (or Area Cleared on Boss!)
       if (hasPendingProgression) {
         sound.playLevelUp();
         set({
@@ -2270,7 +3324,23 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           ].slice(-30),
         }));
         await delay(750);
-        await persistRun(defeatRun, 'Run finalizada salva no NeonDB');
+        if (getMpBridge().isMultiplayer()) {
+          await pushMultiplayerCombatAction({
+            nextCombatState: buildSerializableCombatState({
+              phase: 'CHECK_OUTCOME',
+              battleOutcome: 'DEFEAT',
+            }),
+            screenPhase: 'defeat',
+            runPatch: {
+              status: 'defeat',
+              turnsTaken: defeatRun.turnsTaken,
+              monstersDefeated: defeatRun.statsJson.monstersDefeated,
+              party: defeatRun.statsJson.party,
+            },
+          });
+        } else {
+          await persistRun(defeatRun, 'Run finalizada salva no NeonDB');
+        }
         try {
           const fullLog = await api.getRunEvents(defeatRun.id);
           set({ eventsLog: fullLog });
@@ -2293,34 +3363,57 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     const { initiativeOrder, currentTurnIndex, allies, enemies, roundNumber } =
       get();
 
+    let nextActor: BattleCombatant | undefined;
+
     for (let i = currentTurnIndex + 1; i < initiativeOrder.length; i++) {
       const candidate = findCombatant(initiativeOrder[i]);
       if (candidate && candidate.hp > 0) {
+        nextActor = candidate;
         set({
           currentTurnIndex: i,
           activeCombatantId: candidate.id,
         });
-        await beginActiveCombatantTurn();
-        return;
+        break;
       }
     }
 
-    const nextRound = roundNumber + 1;
-    const nextOrder = computeInitiativeOrder(allies, enemies);
-    const firstId = nextOrder[0] ?? null;
+    if (!nextActor) {
+      const nextRound = roundNumber + 1;
+      const nextOrder = computeInitiativeOrder(allies, enemies);
+      const firstId = nextOrder[0] ?? null;
+      nextActor = findCombatant(firstId);
 
-    set((s) => ({
-      roundNumber: nextRound,
-      initiativeOrder: nextOrder,
-      currentTurnIndex: 0,
-      activeCombatantId: firstId,
-      combatLog: [
-        ...s.combatLog,
-        makeLog(`— Turno ${nextRound} iniciado —`, 'info'),
-      ].slice(-30),
-    }));
+      set((s) => ({
+        roundNumber: nextRound,
+        initiativeOrder: nextOrder,
+        currentTurnIndex: 0,
+        activeCombatantId: firstId,
+        combatLog: [
+          ...s.combatLog,
+          makeLog(`— Turno ${nextRound} iniciado —`, 'info'),
+        ].slice(-30),
+      }));
+      await delay(180);
+    }
 
-    await delay(180);
+    // In Co-op Multiplayer, broadcast this completed action + next turn state via Pusher!
+    if (getMpBridge().isMultiplayer()) {
+      const nextPhase: BattlePhase =
+        nextActor?.team === 'enemy' ? 'ENEMY_TURN' : 'PLAYER_TURN';
+      set({ phase: nextPhase });
+      const ok = await pushMultiplayerCombatAction({
+        nextCombatState: buildSerializableCombatState({
+          phase: nextPhase,
+          battleOutcome: 'NONE',
+        }),
+        screenPhase: 'battle',
+        runPatch: {
+          party: get().allies.map((a, idx) => toPartyMemberState(a, idx)),
+        },
+      });
+      if (!ok) return;
+    }
+
     await beginActiveCombatantTurn();
   }
 
@@ -2341,28 +3434,40 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     const aliveAllies = get().allies.filter((a) => a.hp > 0);
     if (aliveAllies.length === 0) return null;
 
+    // Exclude airborne ('no_ar') heroes — completely untargetable while jumping!
+    const groundedAllies = aliveAllies.filter(
+      (a) => !a.statuses.some((st) => st.type === 'no_ar')
+    );
+    if (groundedAllies.length === 0) return null;
+
+    // Exclude stealthed ('furtividade') heroes from single-target enemy selection if any visible ally is alive
+    const visibleAllies = groundedAllies.filter(
+      (a) => !a.statuses.some((st) => st.type === 'furtividade')
+    );
+    const pool = visibleAllies.length > 0 ? visibleAllies : groundedAllies;
+
     // Always respect Provocar first
-    const taunting = aliveAllies.find((a) =>
+    const taunting = pool.find((a) =>
       a.statuses.some((st) => st.type === 'provocar')
     );
     if (taunting) return taunting;
 
     if (mode === 'highest_hp') {
-      return [...aliveAllies].sort((a, b) => b.hp - a.hp)[0];
+      return [...pool].sort((a, b) => b.hp - a.hp)[0];
     }
 
     // Tactical AI: 60% focus lowest current HP (or lowest DEF/RES matching attack type), 40% random
     if (Math.random() < 0.6) {
-      const anyWounded = aliveAllies.some((a) => a.hp < a.maxHp * 0.8);
+      const anyWounded = pool.some((a) => a.hp < a.maxHp * 0.8);
       if (anyWounded || Math.random() < 0.5) {
-        return [...aliveAllies].sort((a, b) => a.hp - b.hp)[0];
+        return [...pool].sort((a, b) => a.hp - b.hp)[0];
       }
-      return [...aliveAllies].sort((a, b) =>
+      return [...pool].sort((a, b) =>
         isMagicAttack ? a.res - b.res : a.def - b.def
       )[0];
     }
 
-    return aliveAllies[Math.floor(Math.random() * aliveAllies.length)];
+    return pool[Math.floor(Math.random() * pool.length)];
   }
 
   function formatHitPopup(
@@ -2858,7 +3963,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     await checkOutcomeAndContinue();
   }
 
-  // Execute Player Skill (Base + All 12 Milestone Skills!)
+  // Execute Player Skill (All 10 Base Classes + 30 Mastery Skills + 80 Evolution Skills + 20 Passives!)
   async function executePlayerSkill(skill: CombatSkill, targetId?: string) {
     const { run, activeCombatantId } = get();
     const actor = findCombatant(activeCombatantId);
@@ -2878,16 +3983,139 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         ? getWeaponBonuses(run.inventoryJson)
         : { atk: 0, def: 0, mag: 0 };
 
-    updateCombatant(actor.id, (c) => ({
-      ...c,
-      mana: Math.max(0, c.mana - skill.manaCost),
-      skillCooldowns:
+    const paladinBoost = actor.evolutionPassiveId === 'paladino_luz' ? 1.15 : 1.0;
+    const isHighPriest =
+      actor.evolutionPassiveId === 'sumo_sacerdote_escudo_excesso';
+
+    // Helper: apply heal respecting Cura Reduzida, Paladino +15%, and Sumo Sacerdote overheal->Shield (up to 20% Max HP)!
+    const applyHeroHealWithPassives = (
+      targetUnit: BattleCombatant,
+      rawHeal: number
+    ): { healed: number; excessShield: number } => {
+      const scaled = Math.max(1, Math.round(rawHeal * paladinBoost));
+      const { actualHeal, overheal } = applyIncomingHeal(targetUnit, scaled);
+      let excessShield = 0;
+      if (isHighPriest && overheal > 0) {
+        const cap = Math.round(targetUnit.maxHp * 0.2);
+        excessShield = Math.min(cap, overheal);
+      }
+      updateCombatant(targetUnit.id, (c) => ({
+        ...c,
+        hp: Math.min(c.maxHp, c.hp + actualHeal),
+        shield: c.shield + excessShield,
+        statuses:
+          excessShield > 0
+            ? addOrRefreshStatus(c.statuses, 'escudo', 2, actor.id, {
+                casterPassiveId: actor.evolutionPassiveId,
+              })
+            : c.statuses,
+      }));
+      return { healed: actualHeal, excessShield };
+    };
+
+    // Self HP cost (Golpe Temerário, Pacto de Sangue, Desprezo à Dor, Frenesi Incontrolável)
+    const selfHpCost = skill.selfHpCostPct
+      ? Math.max(1, Math.floor(actor.hp * skill.selfHpCostPct))
+      : 0;
+
+    // Cronomante passive: every 3 skills cast reduces all own cooldowns by 1t!
+    const nextCronoCount =
+      actor.evolutionPassiveId === 'cronomante_fluxo_temporal'
+        ? (actor.cronoSkillCounter ?? 0) + 1
+        : actor.cronoSkillCounter ?? 0;
+    const cronoProc =
+      actor.evolutionPassiveId === 'cronomante_fluxo_temporal' &&
+      nextCronoCount >= 3;
+
+    updateCombatant(actor.id, (c) => {
+      let nextCds: Record<string, number> =
         skill.cooldown > 0
           ? { ...c.skillCooldowns, [skill.id]: skill.cooldown }
-          : c.skillCooldowns,
-    }));
+          : { ...c.skillCooldowns };
+      const extraReduction =
+        (skill.reduceOwnCooldowns ?? 0) + (cronoProc ? 1 : 0);
+      if (extraReduction > 0) {
+        const reduced: Record<string, number> = {};
+        for (const [k, v] of Object.entries(nextCds)) {
+          if (k === skill.id) {
+            reduced[k] = v;
+          } else if (v - extraReduction > 0) {
+            reduced[k] = v - extraReduction;
+          }
+        }
+        nextCds = reduced;
+      }
+      return {
+        ...c,
+        hp: selfHpCost > 0 ? Math.max(1, c.hp - selfHpCost) : c.hp,
+        mana: Math.max(0, c.mana - skill.manaCost),
+        skillCooldowns: nextCds,
+        cronoSkillCounter: cronoProc ? 0 : nextCronoCount,
+      };
+    });
 
-    // 1. SELF SKILL (Provocar & Bastião, Baluarte Inabalável)
+    if (selfHpCost > 0) {
+      spawnDamagePopup(
+        actor.position,
+        `-${selfHpCost} HP (Sacrifício)`,
+        'status',
+        actor.hudHeight * 0.9
+      );
+    }
+    if (cronoProc) {
+      spawnDamagePopup(
+        actor.position,
+        'Fluxo Temporal (-1t CD!)',
+        'shield',
+        actor.hudHeight + 0.25
+      );
+    }
+
+    // 0. DRAGOON JUMP DELAY (Salto Dracônico: rises airborne, untargetable until landing next turn!)
+    if (skill.jumpDelay) {
+      const aliveEnemies = get().enemies.filter((e) => e.hp > 0);
+      const lockedTarget =
+        aliveEnemies.find((e) => e.id === targetId) ?? aliveEnemies[0];
+      sound.playFocus();
+      await playChoreographedAction({
+        actor,
+        type: 'heal_buff',
+        targets: [actor.position],
+        color: skill.vfxColor,
+        onImpact: () => {
+          updateCombatant(actor.id, (c) => ({
+            ...c,
+            statuses: addOrRefreshStatus(c.statuses, 'no_ar', 2, actor.id),
+            pendingJumpAttack: lockedTarget
+              ? { targetId: lockedTarget.id, skill }
+              : null,
+            tookDamageSinceLastTurn: false,
+          }));
+          spawnDamagePopup(
+            actor.position,
+            'NO AR! (Salto)',
+            'shield',
+            actor.hudHeight * 0.9
+          );
+          set((s) => ({
+            combatLog: [
+              ...s.combatLog,
+              makeLog(
+                `${actor.name} saltou aos céus com ${skill.name}! Inatingível até cair sobre ${
+                  lockedTarget?.name ?? 'o alvo'
+                } no próximo turno.`,
+                'hero'
+              ),
+            ].slice(-30),
+          }));
+        },
+      });
+      finalizeTurnCooldowns(actor.id, skill.id);
+      await checkOutcomeAndContinue();
+      return;
+    }
+
+    // 1. SELF SKILL (Provocar & Bastião, Baluarte, Bomba de Fumaça, Postura de Lança, Grito de Sangue, Pacto de Sangue, etc.)
     if (skill.targetType === 'self') {
       sound.playFocus();
       await playChoreographedAction({
@@ -2896,6 +4124,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         targets: [actor.position],
         color: skill.vfxColor,
         onImpact: () => {
+          const magPow = getEffectiveAttackerPower(actor, true, weaponBonuses);
           let shieldGain = 0;
           if (skill.shieldFromMaxHpPct) {
             shieldGain += Math.round(actor.maxHp * skill.shieldFromMaxHpPct);
@@ -2903,28 +4132,59 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           if (skill.shieldFromDefMult) {
             shieldGain += Math.round(actor.def * skill.shieldFromDefMult);
           }
+          if (skill.shieldFromMagMult) {
+            shieldGain += Math.round(magPow * skill.shieldFromMagMult);
+          }
+          if (shieldGain > 0) {
+            shieldGain = Math.round(shieldGain * paladinBoost);
+          }
+
           updateCombatant(actor.id, (c) => {
             let st = c.statuses;
+            const dur = skill.statusTurns ?? 2;
             if (skill.appliesStatus) {
+              st = addOrRefreshStatus(st, skill.appliesStatus, dur, actor.id, {
+                counterAtkMult: skill.counterAtkMult,
+                casterPassiveId: actor.evolutionPassiveId,
+              });
+            }
+            if (skill.secondaryStatus) {
               st = addOrRefreshStatus(
                 st,
-                skill.appliesStatus,
-                skill.statusTurns ?? 2
+                skill.secondaryStatus,
+                dur,
+                actor.id,
+                { casterPassiveId: actor.evolutionPassiveId }
               );
             }
             if (shieldGain > 0) {
-              st = addOrRefreshStatus(st, 'escudo', skill.statusTurns ?? 2);
+              st = addOrRefreshStatus(st, 'escudo', dur, actor.id, {
+                casterPassiveId: actor.evolutionPassiveId,
+              });
             }
             return {
               ...c,
               shield: c.shield + shieldGain,
+              mana: skill.manaRestoreOnCast
+                ? Math.min(c.maxMana, c.mana + skill.manaRestoreOnCast)
+                : c.mana,
               statuses: st,
               tookDamageSinceLastTurn: false,
             };
           });
+
+          const selfParts: string[] = [];
+          if (shieldGain > 0) selfParts.push(`+${shieldGain} Escudo`);
+          if (skill.manaRestoreOnCast)
+            selfParts.push(`+${skill.manaRestoreOnCast} MP`);
+          if (skill.appliesStatus)
+            selfParts.push(STATUS_LABELS[skill.appliesStatus]);
+          if (skill.secondaryStatus)
+            selfParts.push(STATUS_LABELS[skill.secondaryStatus]);
+
           spawnDamagePopup(
             actor.position,
-            `+${shieldGain} Escudo`,
+            selfParts[0] ?? `${skill.name}!`,
             'shield',
             actor.hudHeight * 0.85
           );
@@ -2932,11 +4192,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             combatLog: [
               ...s.combatLog,
               makeLog(
-                `${actor.name} usou ${skill.name}: +${shieldGain} Escudo${
-                  skill.appliesStatus
-                    ? ` e ${STATUS_LABELS[skill.appliesStatus]}`
-                    : ''
-                }!`,
+                `${actor.name} usou ${skill.name}: ${selfParts.join(', ')}!`,
                 'hero'
               ),
             ].slice(-30),
@@ -2949,7 +4205,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       return;
     }
 
-    // 2. SINGLE ALLY SUPPORT (Luz Restauradora, Juramento do Guardião, Bênção do Zelo)
+    // 2. SINGLE ALLY SUPPORT (Luz Restauradora, Juramento, Bênção do Zelo, Tônico Revigorante, Milagre, Aceleração, Elixir de Mutação)
     if (skill.targetType === 'single_ally') {
       sound.playMagic();
       const aliveAllies = get().allies.filter((a) => a.hp > 0);
@@ -2966,46 +4222,57 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             const magPow = getEffectiveAttackerPower(actor, true, weaponBonuses);
             const parts: string[] = [];
 
-            // Heal target (Luz Restauradora)
             if (skill.healMultiplier) {
-              const healAmt = Math.max(
+              const rawHeal = Math.max(
                 8,
                 Math.round(magPow * skill.healMultiplier)
               );
+              const liveT = findCombatant(target.id) ?? target;
+              const { healed, excessShield } = applyHeroHealWithPassives(
+                liveT,
+                rawHeal
+              );
+
               let removedName: string | null = null;
-              updateCombatant(target.id, (c) => {
-                let nextStatuses = c.statuses;
-                if (skill.cleanseDebuff) {
-                  const cleaned = cleanseOneDebuff(nextStatuses);
-                  nextStatuses = cleaned.next;
-                  removedName = cleaned.removedLabel;
-                }
-                return {
+              if (skill.cleanseAllDebuffs) {
+                updateCombatant(target.id, (c) => ({
                   ...c,
-                  hp: Math.min(c.maxHp, c.hp + healAmt),
-                  statuses: nextStatuses,
-                };
-              });
+                  statuses: cleanseAllDebuffs(c.statuses),
+                }));
+                removedName = 'Debuffs';
+              } else if (skill.cleanseDebuff) {
+                updateCombatant(target.id, (c) => {
+                  const cleaned = cleanseOneDebuff(c.statuses);
+                  removedName = cleaned.removedLabel;
+                  return { ...c, statuses: cleaned.next };
+                });
+              }
+
               spawnDamagePopup(
                 target.position,
-                removedName ? `+${healAmt} (-${removedName})` : `+${healAmt}`,
+                `+${healed}${excessShield > 0 ? ` (+${excessShield} Esc)` : ''}${
+                  removedName ? ` (-${removedName})` : ''
+                }`,
                 'heal',
                 target.hudHeight * 0.85
               );
               parts.push(
-                `+${healAmt} HP${removedName ? ` (-${removedName})` : ''}`
+                `+${healed} HP${
+                  excessShield > 0 ? ` +${excessShield} Escudo` : ''
+                }${removedName ? ` (-${removedName})` : ''}`
               );
             }
 
-            // Status on ally (Juramento do Guardião or Bênção do Zelo)
+            const dur = skill.statusTurns ?? 2;
             if (skill.appliesStatus) {
               updateCombatant(target.id, (c) => ({
                 ...c,
                 statuses: addOrRefreshStatus(
                   c.statuses,
                   skill.appliesStatus!,
-                  skill.statusTurns ?? 2,
-                  actor.id
+                  dur,
+                  actor.id,
+                  { casterPassiveId: actor.evolutionPassiveId }
                 ),
               }));
               parts.push(STATUS_LABELS[skill.appliesStatus]);
@@ -3018,8 +4285,20 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
                 );
               }
             }
+            if (skill.secondaryStatus) {
+              updateCombatant(target.id, (c) => ({
+                ...c,
+                statuses: addOrRefreshStatus(
+                  c.statuses,
+                  skill.secondaryStatus!,
+                  dur,
+                  actor.id,
+                  { casterPassiveId: actor.evolutionPassiveId }
+                ),
+              }));
+              parts.push(STATUS_LABELS[skill.secondaryStatus]);
+            }
 
-            // Mana restore on target (Bênção do Zelo +2 Mana)
             if (skill.manaRestoreOnCast) {
               updateCombatant(target.id, (c) => ({
                 ...c,
@@ -3034,20 +4313,17 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
               parts.push(`+${skill.manaRestoreOnCast} MP`);
             }
 
-            // Self heal on caster (Juramento do Guardião: +20% maxHp)
             if (skill.selfHealMaxHpPct) {
-              const selfHeal = Math.round(actor.maxHp * skill.selfHealMaxHpPct);
-              updateCombatant(actor.id, (c) => ({
-                ...c,
-                hp: Math.min(c.maxHp, c.hp + selfHeal),
-              }));
+              const liveActor = findCombatant(actor.id) ?? actor;
+              const rawSelf = Math.round(actor.maxHp * skill.selfHealMaxHpPct);
+              const { healed } = applyHeroHealWithPassives(liveActor, rawSelf);
               spawnDamagePopup(
                 actor.position,
-                `+${selfHeal}`,
+                `+${healed}`,
                 'heal',
                 actor.hudHeight * 0.85
               );
-              parts.push(`${actor.name} +${selfHeal} HP`);
+              parts.push(`${actor.name} +${healed} HP`);
             }
 
             updateCombatant(actor.id, (c) => ({
@@ -3075,77 +4351,163 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       return;
     }
 
-    // 3. ALL ALLIES SUPPORT (Égide Sagrada, Prece da Alvorada)
+    // 3. ALL ALLIES SUPPORT (Égide Sagrada, Prece da Alvorada, Balada da Coragem, Acorde Inspirador, Voto de Proteção, Sopro da Ressurreição, etc.)
     if (skill.targetType === 'all_allies') {
       sound.playMagic();
-      const aliveAllies = get().allies.filter((a) => a.hp > 0);
+      const allParty = get().allies;
+      const affectedAllies = skill.reviveHpPct
+        ? allParty
+        : allParty.filter((a) => a.hp > 0);
       await playChoreographedAction({
         actor,
         type: skill.animationType,
-        targets: aliveAllies.map((a) => a.position),
+        targets: affectedAllies.map((a) => a.position),
         color: skill.vfxColor,
         onImpact: () => {
           const magPow = getEffectiveAttackerPower(actor, true, weaponBonuses);
-          const shieldGain = skill.shieldFromMagMult
-            ? Math.max(6, Math.round(magPow * skill.shieldFromMagMult))
-            : 0;
-          const healGain = skill.healMultiplier
+          let shieldGain = 0;
+          if (skill.shieldFromMagMult) {
+            shieldGain += Math.max(6, Math.round(magPow * skill.shieldFromMagMult));
+          }
+          if (skill.shieldFromDefMult) {
+            shieldGain += Math.max(6, Math.round(actor.def * skill.shieldFromDefMult));
+          }
+          if (shieldGain > 0) {
+            shieldGain = Math.round(shieldGain * paladinBoost);
+          }
+
+          const rawHealGain = skill.healMultiplier
             ? Math.max(8, Math.round(magPow * skill.healMultiplier))
             : 0;
+          const dur = skill.statusTurns ?? 2;
 
-          for (const ally of aliveAllies) {
-            updateCombatant(ally.id, (c) => {
+          for (const ally of affectedAllies) {
+            const liveA = findCombatant(ally.id) ?? ally;
+            const wasFallen = liveA.hp <= 0;
+
+            if (wasFallen && skill.reviveHpPct) {
+              const reviveHp = Math.max(
+                1,
+                Math.round(liveA.maxHp * skill.reviveHpPct)
+              );
+              updateCombatant(liveA.id, (c) => ({
+                ...c,
+                hp: reviveHp,
+                statuses: cleanseAllDebuffs(c.statuses),
+              }));
+              spawnDamagePopup(
+                liveA.position,
+                `REVIVIDO +${reviveHp}`,
+                'heal',
+                liveA.hudHeight * 0.9
+              );
+              continue;
+            }
+
+            let healedAmt = 0;
+            let excessShield = 0;
+            if (rawHealGain > 0) {
+              const res = applyHeroHealWithPassives(liveA, rawHealGain);
+              healedAmt = res.healed;
+              excessShield = res.excessShield;
+            }
+
+            updateCombatant(liveA.id, (c) => {
               let nextStatuses = skill.cleanseAllDebuffs
                 ? cleanseAllDebuffs(c.statuses)
+                : skill.cleanseDebuff
+                ? cleanseOneDebuff(c.statuses).next
                 : c.statuses;
               if (shieldGain > 0) {
                 nextStatuses = addOrRefreshStatus(
                   nextStatuses,
                   'escudo',
-                  skill.statusTurns ?? 2
+                  dur,
+                  actor.id,
+                  { casterPassiveId: actor.evolutionPassiveId }
                 );
               }
               if (skill.appliesStatus) {
                 nextStatuses = addOrRefreshStatus(
                   nextStatuses,
                   skill.appliesStatus,
-                  skill.statusTurns ?? 2
+                  dur,
+                  actor.id,
+                  { casterPassiveId: actor.evolutionPassiveId }
+                );
+              }
+              if (skill.secondaryStatus) {
+                nextStatuses = addOrRefreshStatus(
+                  nextStatuses,
+                  skill.secondaryStatus,
+                  dur,
+                  actor.id,
+                  { casterPassiveId: actor.evolutionPassiveId }
                 );
               }
               return {
                 ...c,
-                hp: Math.min(c.maxHp, c.hp + healGain),
                 shield: c.shield + shieldGain,
+                mana: skill.manaRestoreOnCast
+                  ? Math.min(c.maxMana, c.mana + skill.manaRestoreOnCast)
+                  : c.mana,
                 statuses: nextStatuses,
               };
             });
-            if (healGain > 0) {
+
+            if (healedAmt > 0) {
               spawnDamagePopup(
-                ally.position,
-                `+${healGain}`,
+                liveA.position,
+                `+${healedAmt}${
+                  excessShield > 0 ? ` (+${excessShield} Esc)` : ''
+                }`,
                 'heal',
-                ally.hudHeight * 0.85
+                liveA.hudHeight * 0.85
               );
             } else if (shieldGain > 0) {
               spawnDamagePopup(
-                ally.position,
+                liveA.position,
                 `+${shieldGain} Escudo`,
                 'shield',
-                ally.hudHeight * 0.85
+                liveA.hudHeight * 0.85
+              );
+            } else if (skill.manaRestoreOnCast) {
+              spawnDamagePopup(
+                liveA.position,
+                `+${skill.manaRestoreOnCast} MP`,
+                'shield',
+                liveA.hudHeight * 0.85
+              );
+            } else if (skill.appliesStatus) {
+              spawnDamagePopup(
+                liveA.position,
+                `${STATUS_LABELS[skill.appliesStatus]}!`,
+                'shield',
+                liveA.hudHeight * 0.85
               );
             }
           }
+
+          // Optional selfStatus on all_allies skills (e.g. Paladino Voto de Proteção grants self Provocar!)
           updateCombatant(actor.id, (c) => ({
             ...c,
+            statuses: skill.selfStatus
+              ? addOrRefreshStatus(c.statuses, skill.selfStatus, dur, actor.id, {
+                  casterPassiveId: actor.evolutionPassiveId,
+                })
+              : c.statuses,
             tookDamageSinceLastTurn: false,
           }));
+
           set((s) => ({
             combatLog: [
               ...s.combatLog,
               makeLog(
                 `${actor.name} lançou ${skill.name} em toda a equipe${
-                  healGain ? ` (+${healGain} HP)` : ''
+                  rawHealGain ? ` (Cura)` : ''
                 }${shieldGain ? ` (+${shieldGain} Escudo)` : ''}${
+                  skill.manaRestoreOnCast ? ` (+${skill.manaRestoreOnCast} MP)` : ''
+                }${
                   skill.appliesStatus
                     ? ` + ${STATUS_LABELS[skill.appliesStatus]}`
                     : ''
@@ -3197,9 +4559,36 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         const vengeanceTriggered = Boolean(
           skill.vengeanceBonus && actor.tookDamageSinceLastTurn
         );
-        const baseExtraMult = vengeanceTriggered
+        const wasStealthed = actor.statuses.some(
+          (s) => s.type === 'furtividade'
+        );
+        const hasCritUp = actor.statuses.some((s) => s.type === 'crit_up');
+        const hasLifestealBuff = actor.statuses.some(
+          (s) => s.type === 'roubo_vida'
+        );
+
+        // Mago Elemental passive: alternating Fire / Ice / Lightning grants +20% damage!
+        const elemFlowTriggered = Boolean(
+          actor.evolutionPassiveId === 'mago_elemental_fluxo' &&
+            skill.element &&
+            actor.lastElementUsed &&
+            (skill.element === 'tri' || skill.element !== actor.lastElementUsed)
+        );
+
+        let baseExtraMult = vengeanceTriggered
           ? 1 + (skill.vengeanceBonus ?? 0)
           : 1.0;
+        if (elemFlowTriggered) {
+          baseExtraMult *= 1.2;
+        }
+        // Berserker missing HP ratio (Fúria Dilacerante / Apocalipse Carmesim)
+        if (skill.missingHpDamageRatio) {
+          const missingPct = Math.max(
+            0,
+            (actor.maxHp - actor.hp) / Math.max(1, actor.maxHp)
+          );
+          baseExtraMult *= 1 + missingPct * skill.missingHpDamageRatio;
+        }
 
         let totalDamageDealt = 0;
         let anyCrit = false;
@@ -3210,24 +4599,58 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         for (const target of targets) {
           const liveTarget = findCombatant(target.id) ?? target;
 
-          // Marcado grants +25% crit chance!
+          // Cegueira on attacker: 35% chance to miss with "ERROU!"
+          if (
+            actor.statuses.some((s) => s.type === 'cegueira') &&
+            Math.random() < 0.35
+          ) {
+            spawnDamagePopup(
+              liveTarget.position,
+              'ERROU!',
+              'status',
+              liveTarget.hudHeight * 0.85
+            );
+            logParts.push(`${liveTarget.name} (ERROU!)`);
+            continue;
+          }
+
+          // Bonus CRIT sources: Marcado (+25%), skill bonusCritChance, Furtividade (+30%), crit_up (+20%), Assassino <50% HP (+25%)
           const markedCritBonus = liveTarget.statuses.some(
             (s) => s.type === 'marcado'
           )
             ? 0.25
             : 0;
-          const isCrit = Math.random() < actor.crit + markedCritBonus;
+          const stealthCritBonus = wasStealthed ? 0.3 : 0;
+          const buffCritBonus = hasCritUp && !wasStealthed ? 0.2 : 0;
+          const assassinCritBonus =
+            actor.evolutionPassiveId === 'assassino_execucao' &&
+            liveTarget.hp < liveTarget.maxHp * 0.5
+              ? 0.25
+              : 0;
+
+          const totalCritChance = Math.min(
+            0.95,
+            actor.crit +
+              markedCritBonus +
+              (skill.bonusCritChance ?? 0) +
+              stealthCritBonus +
+              buffCritBonus +
+              assassinCritBonus
+          );
+          const isCrit = Math.random() < totalCritChance;
           if (isCrit) anyCrit = true;
 
-          // Execute bonus (Tiro de Execução: +45% & ignores Shield if <40% HP or Poison/Bleed)
+          // Conditional multipliers
           const executeCondition =
             Boolean(skill.executeBonus) &&
             (liveTarget.hp < liveTarget.maxHp * 0.4 ||
               liveTarget.statuses.some(
                 (s) => s.type === 'veneno' || s.type === 'sangramento'
               ));
-
-          // Hex combo (Ruptura Elemental: +35% dmg + Lento if target has Hex)
+          const stealthOrBleedTriggered =
+            Boolean(skill.stealthOrBleedBonus) &&
+            (wasStealthed ||
+              liveTarget.statuses.some((s) => s.type === 'sangramento'));
           const targetHasHex = liveTarget.statuses.some((s) => s.type === 'hex');
           const hexComboTriggered = Boolean(
             skill.hexBonusDamagePct && targetHasHex
@@ -3235,9 +4658,21 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
           let targetExtra = baseExtraMult;
           if (executeCondition) targetExtra *= 1 + (skill.executeBonus ?? 0);
-          if (hexComboTriggered) targetExtra *= 1 + (skill.hexBonusDamagePct ?? 0);
+          if (stealthOrBleedTriggered)
+            targetExtra *= 1 + (skill.stealthOrBleedBonus ?? 0);
+          if (hexComboTriggered)
+            targetExtra *= 1 + (skill.hexBonusDamagePct ?? 0);
 
-          const dmg = calculateDamage(
+          if (skill.bonusPerDebuffPct) {
+            const debuffCount = liveTarget.statuses.filter((s) =>
+              NEGATIVE_STATUSES.includes(s.type)
+            ).length;
+            if (debuffCount > 0) {
+              targetExtra *= 1 + debuffCount * skill.bonusPerDebuffPct;
+            }
+          }
+
+          let dmg = calculateDamage(
             power,
             skill.powerMultiplier,
             isMagic,
@@ -3245,13 +4680,46 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             isCrit,
             {
               ignoreDefPct: skill.ignoreDefPct,
+              ignoreResPct: skill.ignoreResPct,
               extraMult: targetExtra,
+              attacker: actor,
+              allAllies: get().allies,
             }
           );
+
+          // Detonate active DoTs (Catalisador Letal, Explosão Tóxica, Hemorragia Fatal, Decomposição, Detonador Alquímico)
+          let dotBurst = 0;
+          if (skill.detonateDots) {
+            const dotEntries = liveTarget.statuses.filter(
+              (s) =>
+                s.type === 'veneno' ||
+                s.type === 'sangramento' ||
+                s.type === 'queimadura' ||
+                s.type === 'deterioracao' ||
+                s.type === 'armadilha'
+            );
+            for (const d of dotEntries) {
+              const stacks = Math.max(1, d.stacks ?? 1);
+              dotBurst += Math.max(
+                4,
+                Math.round(liveTarget.maxHp * 0.08 * stacks)
+              );
+            }
+            dmg += dotBurst;
+          }
+
           totalDamageDealt += dmg;
 
           let workingTarget = liveTarget;
           let dispelledLabel: string | null = null;
+          if (skill.breaksShield && workingTarget.shield > 0) {
+            workingTarget = {
+              ...workingTarget,
+              shield: 0,
+              statuses: removeStatus(workingTarget.statuses, 'escudo'),
+            };
+            dispelledLabel = 'Escudo Quebrado';
+          }
           if (skill.dispelsOneBuff) {
             const disp = dispelOnePositiveBuff(
               workingTarget.statuses,
@@ -3262,31 +4730,52 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
               statuses: disp.next,
               shield: disp.nextShield,
             };
-            dispelledLabel = disp.removedLabel;
+            dispelledLabel = disp.removedLabel ?? dispelledLabel;
           }
 
+          const bypassShield = Boolean(executeCondition || skill.ignoreShield);
           const { nextHp, nextShield, absorbed, hpLost } =
-            applyShieldAndHpDamage(workingTarget, dmg, executeCondition);
+            applyShieldAndHpDamage(workingTarget, dmg, bypassShield);
           if (nextHp <= 0) anyKill = true;
+
+          const statusAppliedLabels: string[] = [];
+          const dur = skill.statusTurns ?? 2;
+          const statusChance = skill.appliesStatusChance ?? 1.0;
 
           updateCombatant(liveTarget.id, (c) => {
             let nextStatuses = workingTarget.statuses;
             if (nextShield <= 0) {
               nextStatuses = removeStatus(nextStatuses, 'escudo');
             }
-            if (skill.appliesStatus) {
+            if (skill.appliesStatus && Math.random() <= statusChance) {
               nextStatuses = addOrRefreshStatus(
                 nextStatuses,
                 skill.appliesStatus,
-                skill.statusTurns ?? 2
+                dur,
+                actor.id,
+                { casterPassiveId: actor.evolutionPassiveId }
               );
+              statusAppliedLabels.push(STATUS_LABELS[skill.appliesStatus]);
+            }
+            if (skill.secondaryStatus && Math.random() <= statusChance) {
+              nextStatuses = addOrRefreshStatus(
+                nextStatuses,
+                skill.secondaryStatus,
+                dur,
+                actor.id,
+                { casterPassiveId: actor.evolutionPassiveId }
+              );
+              statusAppliedLabels.push(STATUS_LABELS[skill.secondaryStatus]);
             }
             if (hexComboTriggered && skill.hexExtraStatus) {
               nextStatuses = addOrRefreshStatus(
                 nextStatuses,
                 skill.hexExtraStatus,
-                skill.statusTurns ?? 2
+                dur,
+                actor.id,
+                { casterPassiveId: actor.evolutionPassiveId }
               );
+              statusAppliedLabels.push(STATUS_LABELS[skill.hexExtraStatus]);
             }
             return {
               ...c,
@@ -3299,9 +4788,16 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           });
 
           const pop = formatHitPopup(dmg, absorbed, hpLost, isCrit);
+          const prefix = executeCondition
+            ? 'EXEC! '
+            : dotBurst > 0
+            ? 'DETONA! '
+            : elemFlowTriggered
+            ? 'FLUXO! '
+            : '';
           spawnDamagePopup(
             liveTarget.position,
-            executeCondition ? `EXEC! ${pop.text}` : pop.text,
+            `${prefix}${pop.text}`,
             pop.kind,
             liveTarget.hudHeight * 0.82
           );
@@ -3310,10 +4806,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             `${liveTarget.name} (-${dmg}${isCrit ? ' CRIT' : ''}${
               dispelledLabel ? ` -${dispelledLabel}` : ''
             }${
-              skill.appliesStatus
-                ? ` +${STATUS_LABELS[skill.appliesStatus]}`
+              statusAppliedLabels.length > 0
+                ? ` +${statusAppliedLabels.join(' +')}`
                 : ''
-            }${hexComboTriggered && skill.hexExtraStatus ? ' +Lento' : ''})`
+            })`
           );
         }
 
@@ -3322,7 +4818,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           triggerCameraShake(0.16, 200);
         }
 
-        // Dreno Etéreo: +2 Mana & 30% self lifesteal
+        // Mana restore on cast (Dreno Etéreo, Cadência Harmônica)
         if (skill.manaRestoreOnCast) {
           updateCombatant(actor.id, (c) => ({
             ...c,
@@ -3335,24 +4831,65 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             actor.hudHeight + 0.15
           );
         }
-        if (skill.selfLifestealPct && totalDamageDealt > 0) {
-          const selfHeal = Math.max(
+
+        // Self lifesteal (skill.selfLifestealPct + active Roubo de Vida 25% status!)
+        const totalLifestealPct =
+          (skill.selfLifestealPct ?? 0) + (hasLifestealBuff ? 0.25 : 0);
+        if (totalLifestealPct > 0 && totalDamageDealt > 0) {
+          const liveActor = findCombatant(actor.id) ?? actor;
+          const rawSelf = Math.max(
             3,
-            Math.round(totalDamageDealt * skill.selfLifestealPct)
+            Math.round(totalDamageDealt * totalLifestealPct)
           );
-          updateCombatant(actor.id, (c) => ({
-            ...c,
-            hp: Math.min(c.maxHp, c.hp + selfHeal),
-          }));
+          const { healed } = applyHeroHealWithPassives(liveActor, rawSelf);
           spawnDamagePopup(
             actor.position,
-            `+${selfHeal}`,
+            `+${healed}`,
             'heal',
             actor.hudHeight * 0.85
           );
         }
 
-        // Singularidade Arcana: +3 Mana on kill!
+        // Self Max HP heal on attack (Martelo da Luz)
+        if (skill.selfHealMaxHpPct) {
+          const liveActor = findCombatant(actor.id) ?? actor;
+          const rawSelf = Math.max(
+            3,
+            Math.round(actor.maxHp * skill.selfHealMaxHpPct)
+          );
+          const { healed } = applyHeroHealWithPassives(liveActor, rawSelf);
+          spawnDamagePopup(
+            actor.position,
+            `+${healed}`,
+            'heal',
+            actor.hudHeight * 0.85
+          );
+        }
+
+        // Self Shield from DEF on attack (Julgamento do Bastião)
+        if (skill.shieldFromDefMult) {
+          const shieldAmt = Math.round(
+            actor.def * skill.shieldFromDefMult * paladinBoost
+          );
+          updateCombatant(actor.id, (c) => ({
+            ...c,
+            shield: c.shield + shieldAmt,
+            statuses: addOrRefreshStatus(
+              c.statuses,
+              'escudo',
+              skill.statusTurns ?? 2,
+              actor.id
+            ),
+          }));
+          spawnDamagePopup(
+            actor.position,
+            `+${shieldAmt} Escudo`,
+            'shield',
+            actor.hudHeight * 0.9
+          );
+        }
+
+        // Mana restore on kill (Singularidade Arcana, Dedo da Morte)
         if (skill.manaRestoreOnKill && anyKill) {
           updateCombatant(actor.id, (c) => ({
             ...c,
@@ -3366,22 +4903,27 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           );
         }
 
-        // Lança de Luz: shield lowest-HP alive ally by 50% of damage dealt!
-        if (skill.shieldLowestAllyFromDmgPct && totalDamageDealt > 0) {
+        // Shield lowest-HP alive ally (Lança de Luz OR Inquisidor passive: 25% of ALL magic damage!)
+        const lowestShieldPct =
+          (skill.shieldLowestAllyFromDmgPct ?? 0) +
+          (isMagic && actor.evolutionPassiveId === 'inquisidor_escudo_ferido'
+            ? 0.25
+            : 0);
+        if (lowestShieldPct > 0 && totalDamageDealt > 0) {
           const aliveAllies = get().allies.filter((a) => a.hp > 0);
           const lowestAlly = [...aliveAllies].sort(
             (a, b) => a.hp / a.maxHp - b.hp / b.maxHp
           )[0];
           if (lowestAlly) {
             const shieldAmt = Math.max(
-              5,
-              Math.round(totalDamageDealt * skill.shieldLowestAllyFromDmgPct)
+              4,
+              Math.round(totalDamageDealt * lowestShieldPct * paladinBoost)
             );
             spawnVfx('shield', actor.position, [lowestAlly.position], '#38bdf8');
             updateCombatant(lowestAlly.id, (c) => ({
               ...c,
               shield: c.shield + shieldAmt,
-              statuses: addOrRefreshStatus(c.statuses, 'escudo', 2),
+              statuses: addOrRefreshStatus(c.statuses, 'escudo', 2, actor.id),
             }));
             spawnDamagePopup(
               lowestAlly.position,
@@ -3392,10 +4934,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           }
         }
 
-        // Julgamento Radiante: heal alive team by 35% of total damage dealt
+        // Team lifesteal (Julgamento Radiante, Consagração, Veredito Solar)
         let teamHealNote = '';
         if (skill.lifestealTeamPct && totalDamageDealt > 0) {
-          const teamHeal = Math.max(
+          const rawTeamHeal = Math.max(
             4,
             Math.round(totalDamageDealt * skill.lifestealTeamPct)
           );
@@ -3407,38 +4949,55 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             '#34d399'
           );
           for (const ally of aliveAllies) {
-            updateCombatant(ally.id, (c) => ({
-              ...c,
-              hp: Math.min(c.maxHp, c.hp + teamHeal),
-            }));
+            const liveA = findCombatant(ally.id) ?? ally;
+            const { healed } = applyHeroHealWithPassives(liveA, rawTeamHeal);
             spawnDamagePopup(
-              ally.position,
-              `+${teamHeal}`,
+              liveA.position,
+              `+${healed}`,
               'heal',
-              ally.hudHeight * 0.85
+              liveA.hudHeight * 0.85
             );
           }
-          teamHealNote = ` e curou o time em +${teamHeal} HP`;
+          teamHealNote = ` e curou o time em +${Math.round(
+            rawTeamHeal * paladinBoost
+          )} HP`;
         }
 
-        updateCombatant(actor.id, (c) => ({
-          ...c,
-          tookDamageSinceLastTurn: false,
-        }));
+        // Break Furtividade on attack, apply any post-attack selfStatus (Passo Fantasma / Mira Mortal / Dardo Temporal), and track Mago Elemental element!
+        updateCombatant(actor.id, (c) => {
+          let nextSt = removeStatus(c.statuses, 'furtividade');
+          if (skill.selfStatus) {
+            nextSt = addOrRefreshStatus(
+              nextSt,
+              skill.selfStatus,
+              skill.statusTurns ?? 2,
+              actor.id,
+              { casterPassiveId: actor.evolutionPassiveId }
+            );
+          }
+          return {
+            ...c,
+            statuses: nextSt,
+            lastElementUsed: skill.element ?? c.lastElementUsed,
+            tookDamageSinceLastTurn: false,
+          };
+        });
 
         set((s) => ({
           combatLog: [
             ...s.combatLog,
             makeLog(
               `${actor.name} usou ${skill.name}${
-                vengeanceTriggered ? ' [Vingança +35%!]' : ''
-              }: ${logParts.join(', ')}${teamHealNote}.`,
+                vengeanceTriggered ? ' [Vingança!]' : ''
+              }${elemFlowTriggered ? ' [Fluxo Elemental +20%!]' : ''}: ${logParts.join(
+                ', '
+              )}${teamHealNote}.`,
               'hero'
             ),
           ].slice(-30),
         }));
 
-        // Award immediate XP for any enemy killed by this attack!
+        // Award immediate XP for any enemy killed by this attack (also triggers Lich passive!)
         awardXpForNewlySlainEnemies();
         syncRunFromAllies();
       },
@@ -3462,6 +5021,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     eliteBannerVisible: false,
     campfireActionUsed: false,
     campfireBlessingAt: 0,
+    campfireBlessingOwnerId: null,
     campfireResultNote: null,
 
     phase: 'PLAYER_TURN',
@@ -3489,6 +5049,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     combatLog: [],
 
     currentEvent: null,
+    currentUnlockEvent: null,
+    currentEvolutionEvent: null,
+    activeUnlockClassId: null,
+    activeUnlockEventId: null,
     lastEventResolution: null,
     activeCombatModifier: null,
     bossPhase: 1,
@@ -3513,6 +5077,306 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     goToPartySetup: () => {
       sound.playClick();
       set({ screen: 'setup', screenPhase: 'setup', errorMessage: null });
+    },
+
+    goToMultiplayerLobby: () => {
+      sound.playClick();
+      set({ screen: 'lobby', screenPhase: 'lobby', errorMessage: null });
+    },
+
+    applyMultiplayerRoomState: (
+      room: RoomDTO,
+      run: RunDTO | null,
+      lastPlayedActionId: string | null
+    ): string | null => {
+      const sync = room.syncStateJson;
+      if (!sync || room.status === 'lobby') {
+        set({
+          screen: 'lobby',
+          screenPhase: 'lobby',
+          errorMessage: null,
+        });
+        return lastPlayedActionId;
+      }
+
+      const normalizedRun: RunDTO | null = run
+        ? {
+            ...run,
+            mapStateJson: run.mapStateJson
+              ? normalizeMapState(run.mapStateJson)
+              : null,
+          }
+        : null;
+
+      const hydratedAllies = normalizedRun
+        ? buildAlliesFromRun(normalizedRun, normalizedRun.username)
+        : get().allies;
+
+      const phaseMap: Record<
+        string,
+        { screen: GameScreen; screenPhase: ScreenPhase }
+      > = {
+        lobby: { screen: 'lobby', screenPhase: 'lobby' },
+        map: { screen: 'map', screenPhase: 'map' },
+        battle: { screen: 'combat', screenPhase: 'battle' },
+        event: { screen: 'event', screenPhase: 'event' },
+        event_result: { screen: 'event', screenPhase: 'event' },
+        evolution_event: { screen: 'event', screenPhase: 'event' },
+        shop: { screen: 'shop', screenPhase: 'shop' },
+        campfire: { screen: 'campfire', screenPhase: 'campfire' },
+        levelup: { screen: 'map', screenPhase: 'map' },
+        area_cleared: { screen: 'area_cleared', screenPhase: 'area_cleared' },
+        victory: { screen: 'victory', screenPhase: 'victory' },
+        defeat: { screen: 'defeat', screenPhase: 'defeat' },
+      };
+
+      const targetScreens = phaseMap[sync.screenPhase] ?? {
+        screen: 'map' as GameScreen,
+        screenPhase: 'map' as ScreenPhase,
+      };
+
+      const syncedEventId =
+        sync.activeEvent?.eventId ?? sync.evolutionEventState?.eventId ?? null;
+      const matchedEvolutionEvent =
+        sync.screenPhase === 'evolution_event' ||
+        sync.activeEvent?.eventKind === 'evolution'
+          ? findEvolutionEventById(syncedEventId) ?? null
+          : null;
+      const matchedUnlockEvent =
+        !matchedEvolutionEvent && syncedEventId
+          ? findClassUnlockEventById(syncedEventId) ?? null
+          : null;
+      const matchedEvent =
+        !matchedEvolutionEvent && !matchedUnlockEvent && syncedEventId
+          ? EVENTS_CATALOG.find((e) => e.id === syncedEventId) ?? null
+          : null;
+      const syncedEventResolution: EventResolution | null =
+        sync.screenPhase === 'event_result' && sync.activeEvent?.outcomeText
+          ? {
+              outcomeText: sync.activeEvent.outcomeText,
+              summaryTags: sync.activeEvent.summaryTags ?? [],
+            }
+          : null;
+
+      const cs = sync.combatState as
+        | {
+            allies?: BattleCombatant[];
+            enemies?: BattleCombatant[];
+            roundNumber?: number;
+            initiativeOrder?: string[];
+            currentTurnIndex?: number;
+            activeCombatantId?: string | null;
+            phase?: BattlePhase;
+            battleOutcome?: BattleOutcome;
+            bossPhase?: 1 | 2;
+            bossChargingWarning?: string | null;
+          }
+        | null
+        | undefined;
+
+      let nextAllies = cs?.allies ?? hydratedAllies;
+      let nextEnemies = cs?.enemies ?? get().enemies;
+      let nextOrder = cs?.initiativeOrder ?? get().initiativeOrder;
+      let nextTurnIdx = cs?.currentTurnIndex ?? get().currentTurnIndex;
+      let nextActiveId =
+        cs?.activeCombatantId !== undefined
+          ? cs.activeCombatantId
+          : get().activeCombatantId;
+      let nextPhase = cs?.phase ?? get().phase;
+      let nextRound = cs?.roundNumber ?? get().roundNumber;
+
+      if (
+        sync.screenPhase === 'battle' &&
+        (!cs || !Array.isArray(cs.enemies) || cs.enemies.length === 0) &&
+        normalizedRun
+      ) {
+        const curNode = normalizedRun.mapStateJson?.nodes.find(
+          (n) =>
+            n.id ===
+            (sync.activeNodeId ?? normalizedRun.mapStateJson?.currentNodeId)
+        );
+        const activeUnlockDef = findClassUnlockEventById(
+          sync.activeUnlockEventId ?? null
+        );
+        nextEnemies = activeUnlockDef
+          ? spawnUnlockEventEnemies(
+              activeUnlockDef,
+              normalizedRun.currentAct ?? 1,
+              curNode?.row ?? Math.max(1, normalizedRun.currentStage - 1)
+            )
+          : spawnEnemiesForNode(
+              normalizedRun.currentAct ?? 1,
+              curNode?.row ?? Math.max(1, normalizedRun.currentStage - 1),
+              sync.activeNodeType ?? curNode?.type ?? 'combat',
+              curNode ? inferNodeDifficulty(curNode) : undefined
+            );
+        nextOrder = computeInitiativeOrder(nextAllies, nextEnemies);
+        nextTurnIdx = 0;
+        nextActiveId = nextOrder[0] ?? null;
+        nextRound = 1;
+        const firstUnit = [...nextAllies, ...nextEnemies].find(
+          (u) => u.id === nextActiveId
+        );
+        nextPhase =
+          firstUnit?.team === 'enemy' ? 'ENEMY_TURN' : 'PLAYER_TURN';
+      }
+
+      // Replay 3D VFX, motion, shake & floating damage popups whenever a new lastActionEvent arrives
+      let nextPlayedId = lastPlayedActionId;
+      let triggeredVfx: ActiveVfxEvent[] = get().activeVfx;
+      let triggeredPopups: DamagePopup[] = get().damagePopups;
+      const actionEv = sync.lastActionEvent;
+
+      if (actionEv && actionEv.id && actionEv.id !== lastPlayedActionId) {
+        nextPlayedId = actionEv.id;
+        const allUnits = [...nextAllies, ...nextEnemies];
+        const actor = allUnits.find((u) => u.id === actionEv.actorId);
+        const targets = actionEv.targetIds
+          .map((tid) => allUnits.find((u) => u.id === tid))
+          .filter((u): u is BattleCombatant => Boolean(u));
+
+        const animType = (actionEv.animationType ??
+          'melee_slash') as SkillAnimationType;
+        const timing = ANIM_TIMING[animType] ?? ANIM_TIMING.melee_slash;
+        const now = performance.now();
+
+        if (actor && targets.length > 0) {
+          const vfxColor =
+            actionEv.vfxColor ??
+            (animType === 'heal_buff'
+              ? '#34d399'
+              : animType === 'shield'
+              ? '#38bdf8'
+              : animType === 'magic_bolt' || animType === 'magic_aoe'
+              ? '#a855f7'
+              : '#fbbf24');
+
+          const vfxItem: ActiveVfxEvent = {
+            id: uid('remote-vfx'),
+            type: animType,
+            from: actor.position,
+            targets: targets.map((t) => t.position),
+            color: vfxColor,
+            createdAt: now,
+            impactDelayMs: timing.impactDelayMs,
+            durationMs: timing.durationMs,
+          };
+          triggeredVfx = [...triggeredVfx.slice(-8), vfxItem];
+
+          const motionObj: CombatantMotion = {
+            id: uid('remote-motion'),
+            type: animType,
+            targetPos: targets[0].position,
+            startedAt: now,
+            impactDelayMs: timing.impactDelayMs,
+            durationMs: timing.durationMs,
+          };
+          nextAllies = nextAllies.map((a) =>
+            a.id === actor.id ? { ...a, motion: motionObj } : a
+          );
+          nextEnemies = nextEnemies.map((e) =>
+            e.id === actor.id ? { ...e, motion: motionObj } : e
+          );
+
+          if (actionEv.shakeIntensity && actionEv.shakeIntensity > 0) {
+            triggerCameraShake(actionEv.shakeIntensity, 280);
+          }
+
+          if (Array.isArray(actionEv.popups) && actionEv.popups.length > 0) {
+            const replayed: DamagePopup[] = actionEv.popups.map((p) => ({
+              id: uid('remote-dmg'),
+              position: p.position,
+              text: p.text,
+              kind: p.kind,
+              createdAt: now,
+            }));
+            triggeredPopups = [...triggeredPopups.slice(-12), ...replayed];
+          }
+
+          if (animType === 'heal_buff' || animType === 'shield') {
+            sound.playFocus();
+          } else if (animType === 'magic_bolt' || animType === 'magic_aoe') {
+            sound.playMagic();
+          } else {
+            sound.playAttack();
+          }
+        }
+      }
+
+      set((s) => ({
+        run: normalizedRun ?? s.run,
+        allies: nextAllies,
+        enemies: nextEnemies,
+        screen: targetScreens.screen,
+        screenPhase: targetScreens.screenPhase,
+        activeNodeType: sync.activeNodeType ?? s.activeNodeType,
+        activeUnlockClassId: sync.unlockClassId ?? null,
+        activeUnlockEventId: sync.activeUnlockEventId ?? null,
+        currentEvent: matchedEvent,
+        currentUnlockEvent: matchedUnlockEvent,
+        currentEvolutionEvent: matchedEvolutionEvent,
+        lastEventResolution: syncedEventResolution,
+        progressionModalOpen: sync.screenPhase === 'levelup',
+        pendingEventAfterLevelUp: sync.screenPhase === 'levelup',
+        shopStock:
+          sync.screenPhase === 'shop' && normalizedRun && !s.shopStock
+            ? buildShopStockForRun(normalizedRun)
+            : sync.screenPhase === 'shop'
+            ? s.shopStock
+            : null,
+        roundNumber: nextRound,
+        initiativeOrder: nextOrder,
+        currentTurnIndex: nextTurnIdx,
+        activeCombatantId: nextActiveId,
+        phase: nextPhase,
+        battleOutcome: cs?.battleOutcome ?? (sync.screenPhase === 'battle' ? 'NONE' : s.battleOutcome),
+        bossPhase: cs?.bossPhase ?? s.bossPhase,
+        bossChargingWarning:
+          cs?.bossChargingWarning !== undefined
+            ? cs.bossChargingWarning
+            : s.bossChargingWarning,
+        activeVfx: triggeredVfx,
+        damagePopups: triggeredPopups,
+        combatLog: actionEv?.effectsSummary
+          ? [...s.combatLog, makeLog(actionEv.effectsSummary, 'info')].slice(-30)
+          : s.combatLog,
+      }));
+
+      // If synced state places an Enemy as active actor, Host automatically drives its AI turn!
+      const mp = getMpBridge();
+      if (
+        sync.screenPhase === 'battle' &&
+        nextPhase === 'ENEMY_TURN' &&
+        mp.isMultiplayer() &&
+        mp.isHost() &&
+        !hostAiLoopBusy
+      ) {
+        const activeEnemy = nextEnemies.find(
+          (e) => e.id === nextActiveId && e.hp > 0
+        );
+        if (activeEnemy) {
+          hostAiLoopBusy = true;
+          window.setTimeout(() => {
+            void (async () => {
+              try {
+                const liveEnemy = findCombatant(activeEnemy.id);
+                if (
+                  liveEnemy &&
+                  liveEnemy.hp > 0 &&
+                  get().screenPhase === 'battle' &&
+                  get().activeCombatantId === liveEnemy.id
+                ) {
+                  await runEnemyAiTurn(liveEnemy);
+                }
+              } finally {
+                hostAiLoopBusy = false;
+              }
+            })();
+          }, 850);
+        }
+      }
+
+      return nextPlayedId;
     },
 
     openProgressionModal: () => {
@@ -3544,7 +5408,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         normClass,
         hero.level,
         nextAllocated,
-        hero.eventBonuses
+        hero.eventBonuses,
+        hero.evolutionId
       );
 
       // Exact instant current resource adjustments:
@@ -3604,12 +5469,15 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       const nextSkills = buildSkillsForHero(
         normClass,
         nextUnlocked,
-        nextUpgraded
+        nextUpgraded,
+        hero.evolutionId,
+        nextUnlocked
       );
 
       updateCombatant(hero.id, (c) => ({
         ...c,
         unlockedSkillIds: nextUnlocked,
+        masterySkillIds: nextUnlocked,
         upgradedSkillIds: nextUpgraded,
         pendingSkillMilestones: nextPending,
         skills: nextSkills,
@@ -3630,6 +5498,31 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       const synced = syncRunFromAllies();
       if (synced) {
         await persistRun(synced, 'Habilidade salva no NeonDB');
+      }
+    },
+
+    evolveHero: async (heroId: string, evolutionId: string) => {
+      const { allies, run } = get();
+      if (!run) return;
+      const hero = allies.find((a) => a.id === heroId);
+      const evo = findEvolutionById(evolutionId);
+      if (!hero || !evo) return;
+
+      sound.playLevelUp();
+      updateCombatant(hero.id, (c) => applyCombatantEvolution(c, evolutionId));
+      set((s) => ({
+        combatLog: [
+          ...s.combatLog,
+          makeLog(
+            `${hero.name} evoluiu para ${evo.name} (${evo.title})! Passiva: ${evo.passiveDescription}`,
+            'reward'
+          ),
+        ].slice(-30),
+      }));
+
+      const synced = syncRunFromAllies();
+      if (synced && !getMpBridge().isMultiplayer()) {
+        await persistRun(synced, `${hero.name} evoluiu para ${evo.name}!`);
       }
     },
 
@@ -3672,7 +5565,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           normClass,
           hero.level,
           nextAllocated,
-          hero.eventBonuses
+          hero.eventBonuses,
+          hero.evolutionId
         );
 
         const hpDelta = validSpent > 0 ? deltaVit * 7 + deltaStr * 2 : 0;
@@ -3734,7 +5628,9 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         const nextSkills = buildSkillsForHero(
           normClass,
           nextUnlocked,
-          nextUpgraded
+          nextUpgraded,
+          hero.evolutionId,
+          nextUnlocked
         );
 
         return {
@@ -3742,6 +5638,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           unspentStatPoints: hero.unspentStatPoints - validSpent,
           allocatedStats: nextAllocated,
           unlockedSkillIds: nextUnlocked,
+          masterySkillIds: nextUnlocked,
           upgradedSkillIds: nextUpgraded,
           pendingSkillMilestones: nextPending,
           skills: nextSkills,
@@ -3810,7 +5707,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     },
 
     openSkillMenu: () => {
-      const { phase } = get();
+      const { phase, activeCombatantId } = get();
+      if (!canControlActor(findCombatant(activeCombatantId))) return;
       sound.playClick();
       if (phase === 'PLAYER_TURN' || phase === 'SELECT_TARGET') {
         set({
@@ -3829,7 +5727,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     },
 
     toggleItemsMenu: () => {
-      const { phase, itemsMenuOpen } = get();
+      const { phase, itemsMenuOpen, activeCombatantId } = get();
+      if (!canControlActor(findCombatant(activeCombatantId))) return;
       if (
         phase !== 'PLAYER_TURN' &&
         phase !== 'SELECT_SKILL' &&
@@ -3865,7 +5764,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       const { phase, activeCombatantId } = get();
       if (phase !== 'SELECT_SKILL' && phase !== 'PLAYER_TURN') return;
       const actor = findCombatant(activeCombatantId);
-      if (!actor || actor.team !== 'ally' || actor.mana < skill.manaCost) return;
+      if (!canControlActor(actor) || !actor || actor.mana < skill.manaCost)
+        return;
       if ((actor.skillCooldowns[skill.id] ?? 0) > 0) return;
 
       sound.playClick();
@@ -3892,6 +5792,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     selectTarget: async (combatantId: string) => {
       const { phase, pendingSkillId, pendingTargetTeam, activeCombatantId } =
         get();
+      const actor = findCombatant(activeCombatantId);
+      if (!canControlActor(actor)) return;
       const target = findCombatant(combatantId);
       if (!target || target.hp <= 0) return;
 
@@ -3901,7 +5803,6 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
       if (phase === 'SELECT_TARGET' && pendingSkillId) {
         if (pendingTargetTeam && target.team !== pendingTargetTeam) return;
-        const actor = findCombatant(activeCombatantId);
         const skill = actor?.skills.find((s) => s.id === pendingSkillId);
         if (skill) {
           await executePlayerSkill(skill, target.id);
@@ -3920,27 +5821,53 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         return;
       }
       const actor = findCombatant(activeCombatantId);
-      if (!actor || actor.team !== 'ally') return;
+      if (!canControlActor(actor) || !actor) return;
 
-      const idx = run.inventoryJson.findIndex(
+      const mp = getMpBridge();
+      const sourceInventory = mp.isMultiplayer()
+        ? mp.getMyMember()?.inventoryJson ?? []
+        : run.inventoryJson;
+
+      const idx = sourceInventory.findIndex(
         (i) => i.id === itemId && i.type === 'consumable' && i.quantity > 0
       );
       if (idx === -1) return;
 
       sound.playClick();
-      const item = run.inventoryJson[idx];
-      const nextInventory = run.inventoryJson
-        .map((it, i) =>
-          i === idx ? { ...it, quantity: it.quantity - 1 } : it
-        )
-        .filter((it) => it.quantity > 0 || it.type !== 'consumable');
+      const item = sourceInventory[idx];
+      // Boticário Mestre passive: +50% consumable effectiveness & 25% chance not to consume!
+      const isMasterApothecary =
+        actor.evolutionPassiveId === 'boticario_mestre_alquimia';
+      const itemMult = isMasterApothecary ? 1.5 : 1.0;
+      const itemPreserved = isMasterApothecary && Math.random() < 0.25;
+
+      const nextInventory = itemPreserved
+        ? sourceInventory
+        : sourceInventory
+            .map((it, i) =>
+              i === idx ? { ...it, quantity: it.quantity - 1 } : it
+            )
+            .filter((it) => it.quantity > 0 || it.type !== 'consumable');
+
+      if (mp.isMultiplayer() && !itemPreserved) {
+        recordedConsumedItemId = item.id;
+      }
+
+      if (itemPreserved) {
+        spawnDamagePopup(
+          actor.position,
+          'Alquimia: Item Preservado!',
+          'shield',
+          actor.hudHeight + 0.25
+        );
+      }
 
       set({
         phase: 'EXECUTING_ANIMATION',
         itemsMenuOpen: false,
         pendingSkillId: null,
         pendingTargetTeam: null,
-        run: { ...run, inventoryJson: nextInventory },
+        run: mp.isMultiplayer() ? run : { ...run, inventoryJson: nextInventory },
       });
 
       if (item.id === 'smoke_bomb') {
@@ -3954,7 +5881,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           color: '#38bdf8',
           onImpact: () => {
             aliveAllies.forEach((a) => {
-              const shieldGain = Math.round(a.maxHp * 0.2);
+              const shieldGain = Math.round(a.maxHp * 0.2 * itemMult);
               updateCombatant(a.id, (c) => ({
                 ...c,
                 shield: c.shield + shieldGain,
@@ -3978,7 +5905,9 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
               combatLog: [
                 ...s.combatLog,
                 makeLog(
-                  `${actor.name} lançou Bomba de Fumaça! Equipe recebeu Escudo e inimigos sofreram Hex.`,
+                  `${actor.name} lançou Bomba de Fumaça! Equipe recebeu Escudo e inimigos sofreram Hex.${
+                    itemPreserved ? ' (Alquimia preservou o item!)' : ''
+                  }`,
                   'reward'
                 ),
               ].slice(-30),
@@ -3990,7 +5919,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         sound.playMagic();
         const aliveEnemies = get().enemies.filter((e) => e.hp > 0);
         const actBonus = (run.currentAct ?? 1) * 8;
-        const acidDmg = 22 + actBonus;
+        const acidDmg = Math.round((22 + actBonus) * itemMult);
         await playChoreographedAction({
           actor,
           type: 'magic_aoe',
@@ -4028,7 +5957,9 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
               combatLog: [
                 ...s.combatLog,
                 makeLog(
-                  `${actor.name} arremessou Bomba Ácida! -${acidDmg} HP e -25% DEF/RES em todos os inimigos.`,
+                  `${actor.name} arremessou Bomba Ácida! -${acidDmg} HP e -25% DEF/RES em todos os inimigos.${
+                    itemPreserved ? ' (Alquimia preservou o item!)' : ''
+                  }`,
                   'hero'
                 ),
               ].slice(-30),
@@ -4039,7 +5970,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         });
       } else if (item.id === 'antidote_purifier') {
         sound.playFocus();
-        const healAmt = Math.max(10, Math.round(actor.maxHp * 0.15));
+        const healAmt = Math.max(10, Math.round(actor.maxHp * 0.15 * itemMult));
         await playChoreographedAction({
           actor,
           type: 'heal_buff',
@@ -4062,7 +5993,9 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
               combatLog: [
                 ...s.combatLog,
                 makeLog(
-                  `${actor.name} usou Antídoto Purificador: debuffs removidos e +${healAmt} HP.`,
+                  `${actor.name} usou Antídoto Purificador: debuffs removidos e +${healAmt} HP.${
+                    itemPreserved ? ' (Alquimia preservou o item!)' : ''
+                  }`,
                   'reward'
                 ),
               ].slice(-30),
@@ -4072,26 +6005,31 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         });
       } else {
         sound.playFocus();
-        const hpGain =
+        const baseHpGain =
           item.id === 'hp_potion'
             ? Math.max(30, Math.round(actor.maxHp * 0.45))
             : item.effect?.hpRestore ?? 0;
-        const manaGain = item.effect?.manaRestore ?? 0;
+        const hpGain = Math.round(baseHpGain * itemMult);
+        const manaGain = Math.round((item.effect?.manaRestore ?? 0) * itemMult);
         await playChoreographedAction({
           actor,
           type: hpGain ? 'heal_buff' : 'shield',
           targets: [actor.position],
           color: hpGain ? '#34d399' : '#38bdf8',
           onImpact: () => {
+            const { actualHeal } =
+              hpGain > 0
+                ? applyIncomingHeal(actor, hpGain)
+                : { actualHeal: 0 };
             updateCombatant(actor.id, (c) => ({
               ...c,
-              hp: Math.min(c.maxHp, c.hp + hpGain),
+              hp: Math.min(c.maxHp, c.hp + actualHeal),
               mana: Math.min(c.maxMana, c.mana + manaGain),
               tookDamageSinceLastTurn: false,
             }));
             spawnDamagePopup(
               actor.position,
-              hpGain ? `+${hpGain}` : `+${manaGain} MP`,
+              hpGain ? `+${actualHeal}` : `+${manaGain} MP`,
               hpGain ? 'heal' : 'shield',
               actor.hudHeight * 0.85
             );
@@ -4100,8 +6038,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
                 ...s.combatLog,
                 makeLog(
                   `${actor.name} usou ${item.name} (${
-                    hpGain ? `+${hpGain} HP` : `+${manaGain} Mana`
-                  }).`,
+                    hpGain ? `+${actualHeal} HP` : `+${manaGain} Mana`
+                  }).${itemPreserved ? ' (Alquimia preservou o item!)' : ''}`,
                   'reward'
                 ),
               ].slice(-30),
@@ -4125,7 +6063,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         return;
       }
       const actor = findCombatant(activeCombatantId);
-      if (!actor || actor.team !== 'ally') return;
+      if (!canControlActor(actor) || !actor) return;
 
       set({
         phase: 'EXECUTING_ANIMATION',
@@ -4318,17 +6256,34 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             inferNodeDifficulty(currentNode)
           );
         } else if (currentNode.type === 'event') {
-          const ev = selectNextEvent(hydratedRun);
-          if (ev) {
-            set({
-              screen: 'event',
-              screenPhase: 'event',
-              currentEvent: ev,
-              lastEventResolution: null,
-            });
-          } else {
-            set({ screen: 'map', screenPhase: 'map' });
-          }
+          const myUnlocked = new Set<string>(
+            useAuthStore.getState().unlockedClasses ?? []
+          );
+          const lockedForMe = UNLOCKABLE_CLASS_IDS.filter(
+            (cid) => !myUnlocked.has(cid)
+          ) as UnlockableClassId[];
+          const eventsSinceLastEvo = Number(
+            hydratedRun.storyFlagsJson?.events_since_last_evolution ?? 0
+          );
+          const directed = pickNextEvent({
+            act: hydratedRun.currentAct ?? 1,
+            row: currentNode.row,
+            party: hydratedRun.statsJson.party ?? [],
+            lockedClassesInRoom: lockedForMe,
+            visitedEventIds: hydratedRun.visitedEventsJson ?? [],
+            eventsSinceLastEvolution: eventsSinceLastEvo,
+            storyFlags: hydratedRun.storyFlagsJson ?? {},
+          });
+          set({
+            screen: 'event',
+            screenPhase: 'event',
+            currentEvent: directed.kind === 'regular' ? directed.event : null,
+            currentUnlockEvent:
+              directed.kind === 'unlock' ? directed.event : null,
+            currentEvolutionEvent:
+              directed.kind === 'evolution' ? directed.event : null,
+            lastEventResolution: null,
+          });
         } else if (currentNode.type === 'shop') {
           set({
             screen: 'shop',
@@ -4431,26 +6386,93 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
 
       if (targetNode.type === 'event') {
-        const nextEvent = selectNextEvent(saved);
-        if (nextEvent) {
-          sound.playEventOpen();
+        const myUnlocked = new Set<string>(
+          useAuthStore.getState().unlockedClasses ?? []
+        );
+        const lockedForMe = UNLOCKABLE_CLASS_IDS.filter(
+          (cid) => !myUnlocked.has(cid)
+        ) as UnlockableClassId[];
+        const eventsSinceLastEvo = Number(
+          saved.storyFlagsJson?.events_since_last_evolution ?? 0
+        );
+
+        const directed = pickNextEvent({
+          act: saved.currentAct ?? 1,
+          row: targetNode.row,
+          party: saved.statsJson.party ?? [],
+          lockedClassesInRoom: lockedForMe,
+          visitedEventIds: saved.visitedEventsJson ?? [],
+          eventsSinceLastEvolution: eventsSinceLastEvo,
+          storyFlags: saved.storyFlagsJson ?? {},
+        });
+
+        sound.playEventOpen();
+
+        if (directed.kind === 'evolution') {
+          const updatedRun: RunDTO = {
+            ...saved,
+            visitedEventsJson: Array.from(
+              new Set([...(saved.visitedEventsJson ?? []), directed.event.id])
+            ),
+            storyFlagsJson: {
+              ...(saved.storyFlagsJson ?? {}),
+              events_since_last_evolution: 0,
+            },
+          };
+          await persistRun(updatedRun);
           set({
             screen: 'event',
             screenPhase: 'event',
             activeNodeType: 'event',
-            currentEvent: nextEvent,
+            currentEvent: null,
+            currentUnlockEvent: null,
+            currentEvolutionEvent: directed.event,
             lastEventResolution: null,
             isBusy: false,
           });
           return;
         }
-        // Fallback if all events visited: complete node & return to map
-        const fallbackRun: RunDTO = {
+
+        if (directed.kind === 'unlock') {
+          const updatedRun: RunDTO = {
+            ...saved,
+            storyFlagsJson: {
+              ...(saved.storyFlagsJson ?? {}),
+              events_since_last_evolution: eventsSinceLastEvo + 1,
+            },
+          };
+          await persistRun(updatedRun);
+          set({
+            screen: 'event',
+            screenPhase: 'event',
+            activeNodeType: 'event',
+            currentEvent: null,
+            currentUnlockEvent: directed.event,
+            currentEvolutionEvent: null,
+            lastEventResolution: null,
+            isBusy: false,
+          });
+          return;
+        }
+
+        const updatedRun: RunDTO = {
           ...saved,
-          mapStateJson: markNodeCompletedInMap(saved.mapStateJson, targetNode.id),
+          storyFlagsJson: {
+            ...(saved.storyFlagsJson ?? {}),
+            events_since_last_evolution: eventsSinceLastEvo + 1,
+          },
         };
-        await persistRun(fallbackRun);
-        set({ screen: 'map', screenPhase: 'map', isBusy: false });
+        await persistRun(updatedRun);
+        set({
+          screen: 'event',
+          screenPhase: 'event',
+          activeNodeType: 'event',
+          currentEvent: directed.event,
+          currentUnlockEvent: null,
+          currentEvolutionEvent: null,
+          lastEventResolution: null,
+          isBusy: false,
+        });
         return;
       }
 
@@ -4663,7 +6685,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
             normClass,
             level,
             hero.allocatedStats,
-            hero.eventBonuses
+            hero.eventBonuses,
+            hero.evolutionId
           );
           const baseHeal =
             hero.hp > 0 ? Math.round(computed.maxHp * 0.3) : 0;
@@ -4707,6 +6730,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         allies: nextAllies,
         campfireActionUsed: true,
         campfireBlessingAt: performance.now(),
+        campfireBlessingOwnerId: null,
         campfireResultNote: resultNote,
       });
 
@@ -4719,6 +6743,13 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
       await persistRun(updatedRun, 'Acampamento salvo no NeonDB');
       set({ isBusy: false });
+    },
+
+    triggerCampfireBlessing: (ownerPlayerId = null) => {
+      set({
+        campfireBlessingAt: performance.now(),
+        campfireBlessingOwnerId: ownerPlayerId,
+      });
     },
 
     leaveCampfire: async () => {
@@ -4864,15 +6895,22 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         const bonusRes = (m.bonusRes ?? 0) + (buffs.defense ?? 0);
         const bonusSpd = (m.bonusSpd ?? 0) + (buffs.speed ?? 0);
 
-        const computed = recalculateHeroStats(m.className, m.level, m.allocatedStats, {
-          maxHp: bonusMaxHp,
-          maxMana: bonusMaxMana,
-          atk: bonusAtk,
-          mag: bonusMag,
-          def: bonusDef,
-          res: bonusRes,
-          spd: bonusSpd,
-        });
+        const computed = recalculateHeroStats(
+          m.className,
+          m.level,
+          m.allocatedStats,
+          {
+            maxHp: bonusMaxHp,
+            maxMana: bonusMaxMana,
+            atk: bonusAtk,
+            mag: bonusMag,
+            def: bonusDef,
+            res: bonusRes,
+            spd: bonusSpd,
+            crit: m.bonusCrit ?? 0,
+          },
+          m.evolutionId
+        );
 
         return {
           ...m,
@@ -5004,6 +7042,146 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
     },
 
+    acceptUnlockEventChallenge: async () => {
+      const { run, player, currentUnlockEvent, isBusy } = get();
+      if (!run || !currentUnlockEvent || isBusy) return;
+
+      sound.playClick();
+      set({ isBusy: true });
+
+      const visited = Array.from(
+        new Set([...(run.visitedEventsJson ?? []), currentUnlockEvent.id])
+      );
+      const updatedRun: RunDTO = {
+        ...run,
+        visitedEventsJson: visited,
+      };
+      try {
+        await api.logRunEvent(run.id, {
+          stageNumber: run.currentStage,
+          eventId: currentUnlockEvent.id,
+          choiceId: 'accept',
+          outcomeText: `Desafio aceito: ${currentUnlockEvent.combatMetadata.encounterTitle}!`,
+        });
+      } catch {
+        // non-blocking event log
+      }
+      const saved = await persistRun(updatedRun);
+      const currentNode = saved.mapStateJson?.nodes.find(
+        (n) => n.id === saved.mapStateJson?.currentNodeId
+      );
+
+      startBattleEncounter(
+        saved,
+        player?.username,
+        `DESAFIO DE DESBLOQUEIO (${currentUnlockEvent.unlockClassName}): ${currentUnlockEvent.combatMetadata.encounterTitle}!`,
+        'elite',
+        currentNode?.row ?? Math.max(1, saved.currentStage - 1),
+        'elite',
+        currentUnlockEvent
+      );
+    },
+
+    avoidUnlockEventChallenge: async () => {
+      const { run, allies, currentUnlockEvent, isBusy } = get();
+      if (!run || !currentUnlockEvent || isBusy) return;
+
+      sound.playClick();
+      set({ isBusy: true });
+
+      const visited = Array.from(
+        new Set([...(run.visitedEventsJson ?? []), currentUnlockEvent.id])
+      );
+      const nextAllies = allies.map((h) => {
+        if (!currentUnlockEvent.avoidHpLossPct || h.hp <= 0) return h;
+        const loss = Math.max(
+          1,
+          Math.round(h.maxHp * currentUnlockEvent.avoidHpLossPct)
+        );
+        return { ...h, hp: Math.max(1, h.hp - loss) };
+      });
+      set({ allies: nextAllies });
+      const synced = syncRunFromAllies() ?? run;
+      const updatedRun: RunDTO = {
+        ...synced,
+        gold: Math.max(
+          0,
+          synced.gold - (currentUnlockEvent.avoidGoldLoss ?? 0)
+        ),
+        visitedEventsJson: visited,
+      };
+      try {
+        await api.logRunEvent(run.id, {
+          stageNumber: run.currentStage,
+          eventId: currentUnlockEvent.id,
+          choiceId: 'avoid',
+          outcomeText: currentUnlockEvent.avoidOutcomeText,
+        });
+      } catch {
+        // non-blocking
+      }
+      await persistRun(updatedRun, 'Escolha salva');
+      const tags: string[] = [];
+      if (currentUnlockEvent.avoidGoldLoss)
+        tags.push(`-${currentUnlockEvent.avoidGoldLoss} Ouro`);
+      if (currentUnlockEvent.avoidHpLossPct)
+        tags.push(
+          `-${Math.round(currentUnlockEvent.avoidHpLossPct * 100)}% HP`
+        );
+      set({
+        lastEventResolution: {
+          outcomeText: currentUnlockEvent.avoidOutcomeText,
+          summaryTags: tags,
+        },
+        isBusy: false,
+      });
+    },
+
+    chooseSoloEvolutionPath: async (evolutionId: string) => {
+      const { run, allies, currentEvolutionEvent, isBusy } = get();
+      if (!run || !currentEvolutionEvent || isBusy) return;
+      const evo = findEvolutionById(evolutionId);
+      if (!evo) return;
+
+      sound.playLevelUp();
+      set({ isBusy: true });
+
+      const nextAllies = allies.map((h) => {
+        const baseId = h.baseClassId ?? getClassIdFromName(h.className);
+        if (baseId === currentEvolutionEvent.baseClassId && !h.evolutionId) {
+          return applyCombatantEvolution(h, evolutionId);
+        }
+        return h;
+      });
+      set({ allies: nextAllies });
+      const synced = syncRunFromAllies() ?? run;
+      const completedRun: RunDTO = {
+        ...synced,
+        mapStateJson: markNodeCompletedInMap(synced.mapStateJson),
+      };
+      try {
+        await api.logRunEvent(run.id, {
+          stageNumber: run.currentStage,
+          eventId: currentEvolutionEvent.id,
+          choiceId: evolutionId,
+          outcomeText: `Evolução escolhida: ${evo.name} (${evo.title})!`,
+        });
+      } catch {
+        // non-blocking
+      }
+      await persistRun(completedRun, `Evoluiu para ${evo.name}!`);
+      set({
+        currentEvolutionEvent: null,
+        currentEvent: null,
+        currentUnlockEvent: null,
+        lastEventResolution: null,
+        screen: 'map',
+        screenPhase: 'map',
+        activeNodeType: null,
+        isBusy: false,
+      });
+    },
+
     proceedAfterEvent: async () => {
       const { run } = get();
       if (!run) return;
@@ -5015,6 +7193,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       await persistRun(completedRun, 'Evento concluído');
       set({
         currentEvent: null,
+        currentUnlockEvent: null,
+        currentEvolutionEvent: null,
         lastEventResolution: null,
         screen: 'map',
         screenPhase: 'map',

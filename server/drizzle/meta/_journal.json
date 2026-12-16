@@ -22,6 +22,20 @@
       "when": 1797303957225,
       "tag": "0002_tiny_shatterstar",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797372527093,
+      "tag": "0003_magenta_kate_bishop",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797378904950,
+      "tag": "0004_silent_stardust",
+      "breakpoints": true
     }
   ]
 }

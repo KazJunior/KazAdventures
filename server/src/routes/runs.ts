@@ -16,6 +16,8 @@ import {
   normalizeClassName,
 } from '../data/classes.js';
 import { requireAuth } from '../middleware/requireAuth.js';
+import { getUnlockedClassesForPlayer } from '../utils/auth.js';
+import { getClassIdFromName } from '../../../shared/data/classes.js';
 import { getAreaConfig } from '../../../shared/data/areas.js';
 import {
   MAP_TOTAL_ROWS,
@@ -91,9 +93,27 @@ const validClassInput = z.enum([
   'Curandeiro',
   'Arqueira',
   'Mago',
+  'Ladino',
+  'Lanceiro',
+  'Berserker',
+  'Bardo',
+  'Necromante',
+  'Alquimista',
   'Arqueiro',
   'Guerreiro',
-  'Ladino',
+]);
+
+const validBaseClassId = z.enum([
+  'cavaleiro',
+  'curandeiro',
+  'arqueira',
+  'mago',
+  'ladino',
+  'lanceiro',
+  'berserker',
+  'bardo',
+  'necromante',
+  'alquimista',
 ]);
 
 const createRunSchema = z.object({
@@ -114,8 +134,27 @@ const allocatedStatsSchema = z.object({
 
 const partyMemberSchema = z.object({
   slot: z.number().int().min(0).max(3),
-  className: z.enum(['Cavaleiro', 'Curandeiro', 'Arqueira', 'Mago']),
+  baseClassId: validBaseClassId.optional(),
+  className: z.enum([
+    'Cavaleiro',
+    'Curandeiro',
+    'Arqueira',
+    'Mago',
+    'Ladino',
+    'Lanceiro',
+    'Berserker',
+    'Bardo',
+    'Necromante',
+    'Alquimista',
+  ]),
   name: z.string(),
+  ownerPlayerId: z.string().uuid().optional(),
+  ownerUsername: z.string().optional(),
+  evolutionId: z.string().nullable().optional(),
+  evolutionName: z.string().nullable().optional(),
+  evolutionPassiveId: z.string().nullable().optional(),
+  evolutionPassiveDesc: z.string().nullable().optional(),
+  masterySkillIds: z.array(z.string()).optional(),
   level: z.number().int().min(1).default(1),
   xp: z.number().int().min(0).default(0),
   xpToNext: z.number().int().min(1).default(30),
@@ -147,6 +186,7 @@ const partyMemberSchema = z.object({
   bonusSpd: z.number().optional(),
   bonusMaxHp: z.number().optional(),
   bonusMaxMana: z.number().optional(),
+  bonusCrit: z.number().optional(),
 });
 
 const statsSchema = z
@@ -328,6 +368,21 @@ router.post('/', requireAuth, async (req, res, next) => {
           leaderClass,
           leaderClass === 'Cavaleiro' ? 'Curandeiro' : 'Cavaleiro',
         ];
+      }
+    }
+
+    // Security check: enforce that every selected class is unlocked on this account!
+    const unlockedClasses = await getUnlockedClassesForPlayer(authUser.id);
+    const unlockedSet = new Set<string>(unlockedClasses);
+    for (const cls of resolvedParty) {
+      const clsId = getClassIdFromName(cls);
+      if (!unlockedSet.has(clsId)) {
+        res.status(403).json({
+          code: 'CLASS_LOCKED',
+          lockedClassId: clsId,
+          error: `A classe ${cls} ainda está bloqueada na sua conta. Vença seu evento especial em uma expedição para desbloqueá-la!`,
+        });
+        return;
       }
     }
 

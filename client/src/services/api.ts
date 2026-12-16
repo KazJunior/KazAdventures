@@ -1,5 +1,7 @@
 import type {
   ActiveRunResponse,
+  AllocatableStatKey,
+  AllocatedStats,
   AuthLoginRequest,
   AuthLoginResponse,
   AuthMeResponse,
@@ -7,13 +9,23 @@ import type {
   AuthRegisterResponse,
   CreateRunRequest,
   CreateRunResponse,
+  HeroClassName,
+  InventoryItem,
   LeaderboardEntryDTO,
   LogRunEventRequest,
   RecoveryLookupResponse,
   RecoveryResetRequest,
   RecoveryResetResponse,
+  RoomActionEvent,
+  RoomDTO,
+  RoomMemberDTO,
+  RoomReadyPhase,
+  RoomSyncResponse,
+  RoomVoteTopic,
   RunDTO,
   RunEventLogDTO,
+  UnlockableClassId,
+  HeroClassId,
   UpdateRunRequest,
 } from '@shared/types';
 
@@ -235,5 +247,184 @@ export const api = {
       `/api/leaderboard?limit=${limit}`
     );
     return data.leaderboard;
+  },
+
+  // =========================================================================
+  // Co-op Multiplayer Rooms (/api/rooms)
+  // =========================================================================
+  createRoom(): Promise<{ room: RoomDTO; members: RoomMemberDTO[] }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[] }>('/api/rooms', {
+      method: 'POST',
+    });
+  },
+
+  joinRoom(
+    code: string
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run?: RunDTO | null }> {
+    return request<{
+      room: RoomDTO;
+      members: RoomMemberDTO[];
+      run?: RunDTO | null;
+    }>('/api/rooms/join', {
+      method: 'POST',
+      body: JSON.stringify({ code: code.trim().toUpperCase() }),
+    });
+  },
+
+  leaveRoom(
+    code: string
+  ): Promise<{ left: boolean; room: RoomDTO; members: RoomMemberDTO[] }> {
+    return request<{ left: boolean; room: RoomDTO; members: RoomMemberDTO[] }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/leave`,
+      { method: 'POST' }
+    );
+  },
+
+  updateRoomSelection(
+    code: string,
+    payload: { classes: HeroClassName[]; isReady?: boolean }
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[] }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[] }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/selection`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  startRoom(
+    code: string
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/start`,
+      { method: 'POST' }
+    );
+  },
+
+  syncRoom(code: string, sinceVersion = 0): Promise<RoomSyncResponse> {
+    return request<RoomSyncResponse>(
+      `/api/rooms/${encodeURIComponent(
+        code.trim().toUpperCase()
+      )}/sync?sinceVersion=${Math.max(0, Math.floor(sinceVersion))}`
+    );
+  },
+
+  sendRoomCombatAction(
+    code: string,
+    payload: {
+      expectedVersion: number;
+      nextCombatState: Record<string, unknown> | null;
+      lastActionEvent?: RoomActionEvent | null;
+      consumedItemId?: string;
+      goldDeltaByPlayer?: Record<string, number>;
+      screenPhase?: string;
+      runPatch?: Record<string, unknown>;
+    }
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/combat-action`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  sendRoomHeroProgression(
+    code: string,
+    payload: {
+      heroSlot?: number;
+      heroId?: string;
+      statKey?: AllocatableStatKey;
+      statDeltas?: Partial<AllocatedStats>;
+      milestoneSkillId?: string;
+    }
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(
+        code.trim().toUpperCase()
+      )}/hero-progression`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  castRoomVote(
+    code: string,
+    payload: { topic: RoomVoteTopic; contextId: string; optionId: string }
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/vote`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  sendRoomPlayerAction(
+    code: string,
+    payload:
+      | { action: 'shop_buy_consumable'; item: InventoryItem; price: number }
+      | { action: 'shop_buy_relic'; relicId: string; price: number }
+      | { action: 'shop_heal_hero'; heroSlot: number; price: number }
+      | { action: 'shop_revive_hero'; heroSlot: number; price: number }
+      | { action: 'campfire_rest' }
+      | { action: 'campfire_sharpen' }
+      | { action: 'campfire_stories' }
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/player-action`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  sendRoomReadyCheck(
+    code: string,
+    payload: { phase: RoomReadyPhase; ready?: boolean }
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/ready-check`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  evolveRoomHero(
+    code: string,
+    payload: { heroSlot: number; evolutionId: string }
+  ): Promise<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }> {
+    return request<{ room: RoomDTO; members: RoomMemberDTO[]; run: RunDTO }>(
+      `/api/rooms/${encodeURIComponent(code.trim().toUpperCase())}/evolve-hero`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+
+  unlockPlayerClass(classId: UnlockableClassId): Promise<{
+    unlocked: boolean;
+    classId: UnlockableClassId;
+    className: HeroClassName;
+    unlockedClasses: HeroClassId[];
+  }> {
+    return request<{
+      unlocked: boolean;
+      classId: UnlockableClassId;
+      className: HeroClassName;
+      unlockedClasses: HeroClassId[];
+    }>('/api/players/unlock-class', {
+      method: 'POST',
+      body: JSON.stringify({ classId }),
+    });
   },
 };

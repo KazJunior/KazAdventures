@@ -1,11 +1,20 @@
 import type {
+  AllocatedStats,
   CharacterStats,
+  HeroClassId,
   HeroClassName,
   InventoryItem,
   PartyMemberState,
 } from '../../../shared/types/index.js';
+import {
+  BASE_CLASSES,
+  getClassIdFromName,
+  normalizeClassName as sharedNormalizeClassName,
+} from '../../../shared/data/classes.js';
+import { findEvolutionById } from '../../../shared/data/evolutions.js';
 
 export interface ClassTemplate {
+  id: HeroClassId;
   className: HeroClassName;
   defaultCompanionName: string;
   hp: number;
@@ -50,89 +59,168 @@ const BASE_CONSUMABLES: InventoryItem[] = [
   },
 ];
 
-function cloneConsumables(): InventoryItem[] {
+export function cloneConsumables(): InventoryItem[] {
   return BASE_CONSUMABLES.map((i) => ({
     ...i,
     effect: i.effect ? { ...i.effect } : undefined,
   }));
 }
 
-export const CLASS_TEMPLATES: Record<HeroClassName, ClassTemplate> = {
-  Cavaleiro: {
-    className: 'Cavaleiro',
-    defaultCompanionName: 'Sir Rowan',
-    hp: 76,
-    maxHp: 76,
-    mana: 5,
-    maxMana: 5,
-    atk: 14,
-    mag: 4,
-    def: 16,
-    res: 10,
-    spd: 9,
-    crit: 0.08,
-    xpToNext: 30,
-    gold: 30,
-    inventory: cloneConsumables(),
+export const CLASS_GROWTH: Record<
+  HeroClassName,
+  {
+    hp: number;
+    mana: number;
+    atk: number;
+    mag: number;
+    def: number;
+    res: number;
+    spd: number;
+  }
+> = Object.fromEntries(
+  BASE_CLASSES.map((c) => [c.name, { ...c.growth }])
+) as Record<
+  HeroClassName,
+  {
+    hp: number;
+    mana: number;
+    atk: number;
+    mag: number;
+    def: number;
+    res: number;
+    spd: number;
+  }
+>;
+
+export const CLASS_TEMPLATES: Record<HeroClassName, ClassTemplate> =
+  Object.fromEntries(
+    BASE_CLASSES.map((c) => [
+      c.name,
+      {
+        id: c.id,
+        className: c.name,
+        defaultCompanionName: c.defaultCompanionName,
+        hp: c.base.hp,
+        maxHp: c.base.hp,
+        mana: c.base.mana,
+        maxMana: c.base.mana,
+        atk: c.base.atk,
+        mag: c.base.mag,
+        def: c.base.def,
+        res: c.base.res,
+        spd: c.base.spd,
+        crit: c.base.crit,
+        xpToNext: 30,
+        gold: c.name === 'Arqueira' || c.name === 'Ladino' ? 35 : 30,
+        inventory: cloneConsumables(),
+      },
+    ])
+  ) as Record<HeroClassName, ClassTemplate>;
+
+export function getServerXpToNext(level: number): number {
+  const lv = Math.max(1, Math.floor(level));
+  return 20 + lv * 10 + Math.floor(Math.pow(lv - 1, 2) * 5);
+}
+
+export function recalculateServerHeroStats(
+  className: HeroClassName,
+  level: number,
+  allocated: AllocatedStats,
+  bonuses?: {
+    maxHp?: number;
+    maxMana?: number;
+    atk?: number;
+    mag?: number;
+    def?: number;
+    res?: number;
+    spd?: number;
+    crit?: number;
   },
-  Curandeiro: {
-    className: 'Curandeiro',
-    defaultCompanionName: 'Irmã Clara',
-    hp: 60,
-    maxHp: 60,
-    mana: 8,
-    maxMana: 8,
-    atk: 7,
-    mag: 15,
-    def: 10,
-    res: 15,
-    spd: 11,
-    crit: 0.08,
-    xpToNext: 30,
-    gold: 30,
-    inventory: cloneConsumables(),
-  },
-  Arqueira: {
-    className: 'Arqueira',
-    defaultCompanionName: 'Lyra',
-    hp: 56,
-    maxHp: 56,
-    mana: 6,
-    maxMana: 6,
-    atk: 17,
-    mag: 6,
-    def: 8,
-    res: 8,
-    spd: 16,
-    crit: 0.2,
-    xpToNext: 30,
-    gold: 35,
-    inventory: cloneConsumables(),
-  },
-  Mago: {
-    className: 'Mago',
-    defaultCompanionName: 'Aldric',
-    hp: 48,
-    maxHp: 48,
-    mana: 9,
-    maxMana: 9,
-    atk: 5,
-    mag: 20,
-    def: 6,
-    res: 14,
-    spd: 12,
-    crit: 0.12,
-    xpToNext: 30,
-    gold: 30,
-    inventory: cloneConsumables(),
-  },
-};
+  evolutionId?: string | null
+) {
+  const tpl = CLASS_TEMPLATES[className] ?? CLASS_TEMPLATES.Cavaleiro;
+  const growth = CLASS_GROWTH[className] ?? CLASS_GROWTH.Cavaleiro;
+  const evo = findEvolutionById(evolutionId);
+  const evoBonus = evo?.statBonuses;
+  const lv = Math.max(0, Math.floor(level) - 1);
+
+  const preEvoMaxHp = Math.max(
+    20,
+    tpl.maxHp +
+      Math.floor(lv * growth.hp) +
+      allocated.vit * 7 +
+      allocated.str * 2 +
+      (bonuses?.maxHp ?? 0)
+  );
+  const maxHp = evoBonus?.maxHpPct
+    ? Math.round(preEvoMaxHp * (1 + evoBonus.maxHpPct))
+    : preEvoMaxHp;
+
+  const maxMana = Math.max(
+    3,
+    tpl.maxMana +
+      Math.floor(lv * growth.mana) +
+      Math.floor(allocated.int / 2) +
+      (bonuses?.maxMana ?? 0) +
+      (evoBonus?.maxMana ?? 0)
+  );
+  const atk = Math.max(
+    1,
+    tpl.atk +
+      Math.floor(lv * growth.atk) +
+      allocated.str * 2 +
+      (bonuses?.atk ?? 0) +
+      (evoBonus?.atk ?? 0)
+  );
+  const mag = Math.max(
+    1,
+    tpl.mag +
+      Math.floor(lv * growth.mag) +
+      allocated.int * 2 +
+      (bonuses?.mag ?? 0) +
+      (evoBonus?.mag ?? 0)
+  );
+  const def = Math.max(
+    0,
+    tpl.def +
+      Math.floor(lv * growth.def) +
+      allocated.vit * 1 +
+      allocated.fort * 2 +
+      (bonuses?.def ?? 0) +
+      (evoBonus?.def ?? 0)
+  );
+  const res = Math.max(
+    0,
+    tpl.res +
+      Math.floor(lv * growth.res) +
+      allocated.int * 1 +
+      allocated.fort * 2 +
+      (bonuses?.res ?? 0) +
+      (evoBonus?.res ?? 0)
+  );
+  const spd = Math.max(
+    1,
+    tpl.spd +
+      Math.floor(lv * growth.spd) +
+      allocated.agi * 1 +
+      (bonuses?.spd ?? 0) +
+      (evoBonus?.spd ?? 0)
+  );
+  const crit = Math.min(
+    0.95,
+    +(
+      tpl.crit +
+      allocated.agi * 0.01 +
+      (bonuses?.crit ?? 0) +
+      (evoBonus?.crit ?? 0)
+    ).toFixed(4)
+  );
+
+  return { maxHp, maxMana, atk, mag, def, res, spd, crit };
+}
 
 export function normalizeClassName(raw: string): HeroClassName {
-  if (raw === 'Cavaleiro' || raw === 'Guerreiro') return 'Cavaleiro';
-  if (raw === 'Curandeiro') return 'Curandeiro';
-  if (raw === 'Arqueira' || raw === 'Arqueiro' || raw === 'Ladino') return 'Arqueira';
-  return 'Mago';
+  return sharedNormalizeClassName(raw);
 }
 
 export function buildInitialPartyStats(
@@ -144,7 +232,7 @@ export function buildInitialPartyStats(
   const classCounts = new Map<HeroClassName, number>();
 
   const party: PartyMemberState[] = safeClasses.map((cls, idx) => {
-    const tpl = CLASS_TEMPLATES[cls];
+    const tpl = CLASS_TEMPLATES[cls] ?? CLASS_TEMPLATES.Cavaleiro;
     const seen = (classCounts.get(cls) ?? 0) + 1;
     classCounts.set(cls, seen);
 
@@ -157,8 +245,14 @@ export function buildInitialPartyStats(
 
     return {
       slot: idx,
+      baseClassId: getClassIdFromName(tpl.className),
       className: tpl.className,
       name: memberName,
+      evolutionId: null,
+      evolutionName: null,
+      evolutionPassiveId: null,
+      evolutionPassiveDesc: null,
+      masterySkillIds: [],
       level: 1,
       xp: 0,
       xpToNext: 30,
@@ -182,6 +276,73 @@ export function buildInitialPartyStats(
 
   const leader = party[0];
 
+  return {
+    atk: leader.atk,
+    mag: leader.mag,
+    def: leader.def,
+    res: leader.res,
+    spd: leader.spd,
+    crit: leader.crit,
+    turns: 0,
+    monstersDefeated: 0,
+    party,
+  };
+}
+
+export function buildCoopPartyStats(
+  selections: Array<{
+    ownerPlayerId: string;
+    ownerUsername: string;
+    className: HeroClassName;
+  }>
+): CharacterStats {
+  const safeSelections = selections.slice(0, 4);
+  const ownerCounts = new Map<string, number>();
+
+  const party: PartyMemberState[] = safeSelections.map((entry, idx) => {
+    const tpl = CLASS_TEMPLATES[entry.className] ?? CLASS_TEMPLATES.Cavaleiro;
+    const seenForOwner = (ownerCounts.get(entry.ownerPlayerId) ?? 0) + 1;
+    ownerCounts.set(entry.ownerPlayerId, seenForOwner);
+
+    const heroName =
+      seenForOwner === 1
+        ? `${entry.ownerUsername} (${tpl.className})`
+        : `${entry.ownerUsername} #${seenForOwner} (${tpl.className})`;
+
+    return {
+      slot: idx,
+      baseClassId: getClassIdFromName(tpl.className),
+      className: tpl.className,
+      name: heroName,
+      ownerPlayerId: entry.ownerPlayerId,
+      ownerUsername: entry.ownerUsername,
+      evolutionId: null,
+      evolutionName: null,
+      evolutionPassiveId: null,
+      evolutionPassiveDesc: null,
+      masterySkillIds: [],
+      level: 1,
+      xp: 0,
+      xpToNext: 30,
+      unspentStatPoints: 0,
+      allocatedStats: { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
+      unlockedSkillIds: [],
+      upgradedSkillIds: [],
+      pendingSkillMilestones: [],
+      hp: tpl.hp,
+      maxHp: tpl.maxHp,
+      mana: tpl.mana,
+      maxMana: tpl.maxMana,
+      atk: tpl.atk,
+      mag: tpl.mag,
+      def: tpl.def,
+      res: tpl.res,
+      spd: tpl.spd,
+      crit: tpl.crit,
+    };
+  });
+
+  const leader = party[0];
   return {
     atk: leader.atk,
     mag: leader.mag,

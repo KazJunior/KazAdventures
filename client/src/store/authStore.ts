@@ -1,10 +1,14 @@
 import { create } from 'zustand';
-import type {
-  ActiveRunSummaryDTO,
-  AuthLoginRequest,
-  AuthRegisterRequest,
-  AuthRegisterResponse,
-  AuthUserDTO,
+import {
+  STARTER_CLASS_IDS,
+  type ActiveRunSummaryDTO,
+  type AuthLoginRequest,
+  type AuthRegisterRequest,
+  type AuthRegisterResponse,
+  type AuthUserDTO,
+  type HeroClassId,
+  type HeroClassName,
+  type UnlockableClassId,
 } from '@shared/types';
 import {
   AUTH_TOKEN_STORAGE_KEY,
@@ -14,7 +18,12 @@ import {
 } from '../services/api';
 
 export type AuthModalView = 'login' | 'register' | 'recovery';
-export type PostAuthIntent = 'none' | 'play' | 'setup';
+export type PostAuthIntent =
+  | 'none'
+  | 'play'
+  | 'setup'
+  | 'create_room'
+  | 'join_room';
 
 function readStoredToken(): string | null {
   try {
@@ -37,10 +46,19 @@ function writeStoredToken(token: string | null) {
   }
 }
 
+export interface ClassUnlockedCelebration {
+  classId: UnlockableClassId;
+  className: HeroClassName;
+  unlockedForUsernames?: string[];
+  victoryText?: string;
+}
+
 interface AuthStoreState {
   token: string | null;
   user: AuthUserDTO | null;
   activeRunSummary: ActiveRunSummaryDTO | null;
+  unlockedClasses: HeroClassId[];
+  classUnlockedCelebration: ClassUnlockedCelebration | null;
   isAuthenticated: boolean;
   restoringSession: boolean;
 
@@ -57,6 +75,9 @@ interface AuthStoreState {
   closeAuthModal: () => void;
   setAuthModalView: (view: AuthModalView) => void;
   setActiveRunSummary: (summary: ActiveRunSummaryDTO | null) => void;
+  setUnlockedClasses: (classes: HeroClassId[]) => void;
+  triggerClassUnlockedCelebration: (celebration: ClassUnlockedCelebration) => void;
+  dismissClassUnlockedCelebration: () => void;
   clearPostAuthIntent: () => void;
 
   restoreSession: () => Promise<void>;
@@ -77,6 +98,8 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
   token: initialToken,
   user: null,
   activeRunSummary: null,
+  unlockedClasses: [...STARTER_CLASS_IDS],
+  classUnlockedCelebration: null,
   isAuthenticated: false,
   restoringSession: Boolean(initialToken),
 
@@ -103,6 +126,28 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
 
   setActiveRunSummary: (summary) => set({ activeRunSummary: summary }),
 
+  setUnlockedClasses: (classes) =>
+    set({
+      unlockedClasses: Array.from(
+        new Set<HeroClassId>([...STARTER_CLASS_IDS, ...classes])
+      ),
+    }),
+
+  triggerClassUnlockedCelebration: (celebration) =>
+    set((state) => ({
+      unlockedClasses: Array.from(
+        new Set<HeroClassId>([
+          ...STARTER_CLASS_IDS,
+          ...state.unlockedClasses,
+          celebration.classId,
+        ])
+      ),
+      classUnlockedCelebration: celebration,
+    })),
+
+  dismissClassUnlockedCelebration: () =>
+    set({ classUnlockedCelebration: null }),
+
   clearPostAuthIntent: () => set({ postAuthIntent: 'none' }),
 
   restoreSession: async () => {
@@ -112,6 +157,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         token: null,
         user: null,
         activeRunSummary: null,
+        unlockedClasses: [...STARTER_CLASS_IDS],
         isAuthenticated: false,
         restoringSession: false,
       });
@@ -126,6 +172,10 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         token,
         user: me.user,
         activeRunSummary: me.activeRunSummary,
+        unlockedClasses:
+          me.unlockedClasses && me.unlockedClasses.length > 0
+            ? me.unlockedClasses
+            : [...STARTER_CLASS_IDS],
         isAuthenticated: true,
         restoringSession: false,
       });
@@ -138,6 +188,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
         token: null,
         user: null,
         activeRunSummary: null,
+        unlockedClasses: [...STARTER_CLASS_IDS],
         isAuthenticated: false,
         restoringSession: false,
       });
@@ -152,6 +203,10 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       set({
         user: me.user,
         activeRunSummary: me.activeRunSummary,
+        unlockedClasses:
+          me.unlockedClasses && me.unlockedClasses.length > 0
+            ? me.unlockedClasses
+            : [...STARTER_CLASS_IDS],
         isAuthenticated: true,
       });
       return me.activeRunSummary;
@@ -167,6 +222,10 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       token: res.token,
       user: res.user,
       activeRunSummary: res.activeRunSummary,
+      unlockedClasses:
+        res.unlockedClasses && res.unlockedClasses.length > 0
+          ? res.unlockedClasses
+          : [...STARTER_CLASS_IDS],
       isAuthenticated: true,
       restoringSession: false,
     });
@@ -178,9 +237,16 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
     writeStoredToken(res.token);
     // Refresh activeRunSummary in case a legacy account with an active run was claimed
     let summary: ActiveRunSummaryDTO | null = null;
+    let unlocked: HeroClassId[] =
+      res.unlockedClasses && res.unlockedClasses.length > 0
+        ? res.unlockedClasses
+        : [...STARTER_CLASS_IDS];
     try {
       const me = await api.authMe();
       summary = me.activeRunSummary;
+      if (me.unlockedClasses && me.unlockedClasses.length > 0) {
+        unlocked = me.unlockedClasses;
+      }
     } catch {
       summary = null;
     }
@@ -188,6 +254,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       token: res.token,
       user: res.user,
       activeRunSummary: summary,
+      unlockedClasses: unlocked,
       isAuthenticated: true,
       restoringSession: false,
     });
@@ -200,6 +267,7 @@ export const useAuthStore = create<AuthStoreState>((set, get) => ({
       token: null,
       user: null,
       activeRunSummary: null,
+      unlockedClasses: [...STARTER_CLASS_IDS],
       isAuthenticated: false,
       restoringSession: false,
       authModalOpen: false,

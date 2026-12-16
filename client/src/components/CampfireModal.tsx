@@ -1,16 +1,19 @@
-import { useEffect } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   BookOpen,
   CheckCircle2,
   Flame,
   Heart,
   Loader2,
+  RefreshCw,
   Sparkles,
   Swords,
 } from 'lucide-react';
 import { getAreaConfig } from '@shared/data/areas';
 import { useBattleStore } from '../store/battleStore';
+import { useMultiplayerStore } from '../store/multiplayerStore';
 import { sound } from '../utils/sound';
 
 export function CampfireModal() {
@@ -20,7 +23,26 @@ export function CampfireModal() {
   const campfireActionUsed = useBattleStore((s) => s.campfireActionUsed);
   const campfireResultNote = useBattleStore((s) => s.campfireResultNote);
   const chooseCampfireAction = useBattleStore((s) => s.chooseCampfireAction);
+  const triggerCampfireBlessing = useBattleStore(
+    (s) => s.triggerCampfireBlessing
+  );
   const leaveCampfire = useBattleStore((s) => s.leaveCampfire);
+
+  // Co-op multiplayer individual campfire actions + auto ready-check
+  const mpMode = useMultiplayerStore((s) => s.mode);
+  const mpRoom = useMultiplayerStore((s) => s.room);
+  const mpMembers = useMultiplayerStore((s) => s.members);
+  const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
+  const mpBusy = useMultiplayerStore((s) => s.isBusy);
+  const mpError = useMultiplayerStore((s) => s.errorMessage);
+  const pusherConfigured = useMultiplayerStore((s) => s.pusherConfigured);
+  const performPlayerAction = useMultiplayerStore((s) => s.performPlayerAction);
+  const setReadyCheck = useMultiplayerStore((s) => s.setReadyCheck);
+  const manualSync = useMultiplayerStore((s) => s.manualSync);
+
+  const isMultiplayer = mpMode === 'multiplayer' && Boolean(mpRoom);
+  const [mpActionNote, setMpActionNote] = useState<string | null>(null);
+  const seenUsedIdsRef = useRef<Set<string>>(new Set());
 
   // Subtle crackling campfire ambient audio via Web Audio API while on campfire screen
   useEffect(() => {
@@ -30,10 +52,70 @@ export function CampfireModal() {
     };
   }, []);
 
+  // Trigger 3D golden blessing glow on whichever teammate just performed their campfire action!
+  const usedByIds = mpRoom?.syncStateJson?.campfireUsedByPlayerIds ?? [];
+  useEffect(() => {
+    if (!isMultiplayer) return;
+    for (const pid of usedByIds) {
+      if (!seenUsedIdsRef.current.has(pid)) {
+        seenUsedIdsRef.current.add(pid);
+        if (pid !== myPlayerId) {
+          sound.playFocus();
+          triggerCampfireBlessing(pid);
+        }
+      }
+    }
+  }, [isMultiplayer, usedByIds, myPlayerId, triggerCampfireBlessing]);
+
   if (!run) return null;
 
   const area = getAreaConfig(run.currentAct ?? 1);
   const storyXpReward = Math.round(35 * area.statMultiplier);
+
+  const myCampfireDone = isMultiplayer
+    ? Boolean(myPlayerId && usedByIds.includes(myPlayerId))
+    : campfireActionUsed;
+  const effectiveBusy = isBusy || (isMultiplayer && mpBusy);
+
+  const readyCheck =
+    isMultiplayer && mpRoom?.readyChecksJson?.phase === 'campfire'
+      ? mpRoom.readyChecksJson
+      : null;
+  const readyPlayerIds = readyCheck?.readyPlayerIds ?? [];
+  const totalMembers = Math.max(1, mpMembers.length);
+
+  const handleCampfirePick = async (choice: 'rest' | 'sharpen' | 'stories') => {
+    if (!isMultiplayer) {
+      await chooseCampfireAction(choice);
+      return;
+    }
+    if (effectiveBusy || myCampfireDone) return;
+
+    const actionMap = {
+      rest: 'campfire_rest',
+      sharpen: 'campfire_sharpen',
+      stories: 'campfire_stories',
+    } as const;
+
+    const noteMap = {
+      rest: 'Descanso Profundo aplicado aos seus heróis (+55% HP, 100% Mana).',
+      sharpen:
+        'Afiar Armas & Meditar aplicado aos seus heróis (+25% HP, +60% Mana, +18% ATK/MAG).',
+      stories: `Vigília aplicada aos seus heróis (+30% HP, +70% Mana, +${storyXpReward} XP).`,
+    };
+
+    sound.playLevelUp();
+    if (myPlayerId) {
+      seenUsedIdsRef.current.add(myPlayerId);
+    }
+    const ok = await performPlayerAction({ action: actionMap[choice] });
+    if (!ok) return;
+
+    triggerCampfireBlessing(myPlayerId ?? null);
+    setMpActionNote(noteMap[choice]);
+    // Automatically mark player ready in campfire ready-check so party returns together once all pick!
+    await setReadyCheck('campfire', true);
+  };
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-5 select-none">
@@ -49,7 +131,11 @@ export function CampfireModal() {
         </span>
         <span className="h-3.5 w-px bg-white/15" />
         <span className="text-[11px] font-semibold text-orange-300/90">
-          {campfireActionUsed
+          {isMultiplayer
+            ? myCampfireDone
+              ? `Aguardando aliados (${readyPlayerIds.length}/${totalMembers} prontos)`
+              : 'Escolha 1 ação para os seus heróis'
+            : campfireActionUsed
             ? 'Ação concluída'
             : 'Escolha 1 ação ao redor do fogo'}
         </span>
@@ -72,20 +158,40 @@ export function CampfireModal() {
               Math.min(100, (hero.mana / Math.max(1, hero.maxMana)) * 100)
             );
             const isFallen = hero.hp <= 0;
+            const isMine =
+              !isMultiplayer ||
+              !hero.ownerPlayerId ||
+              hero.ownerPlayerId === myPlayerId;
+            const ownerActed =
+              isMultiplayer && hero.ownerPlayerId
+                ? usedByIds.includes(hero.ownerPlayerId)
+                : campfireActionUsed;
+
             return (
               <div
                 key={hero.id}
                 className={`rounded-xl border px-3 py-1.5 backdrop-blur-md transition-all ${
-                  campfireActionUsed
-                    ? 'border-amber-400/50 bg-slate-950/84 shadow-[0_0_14px_rgba(251,191,36,0.18)]'
+                  ownerActed
+                    ? 'border-amber-400/55 bg-slate-950/84 shadow-[0_0_14px_rgba(251,191,36,0.2)]'
                     : isFallen
                     ? 'border-rose-500/50 bg-rose-950/65'
+                    : isMultiplayer && isMine
+                    ? 'border-emerald-400/50 bg-slate-950/82'
                     : 'border-white/12 bg-slate-950/76'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1 text-[11px] mb-1">
                   <span className="font-bold text-slate-100 truncate">
                     {hero.name}
+                    {isMultiplayer && hero.ownerUsername && (
+                      <span
+                        className={`ml-1 text-[9px] font-semibold ${
+                          isMine ? 'text-emerald-300' : 'text-slate-400'
+                        }`}
+                      >
+                        @{hero.ownerUsername}
+                      </span>
+                    )}
                     {isFallen && (
                       <span className="ml-1 text-[9px] text-rose-300">
                         (Caído)
@@ -121,12 +227,19 @@ export function CampfireModal() {
 
         {/* Campfire Actions OR Post-Action Departure Bar */}
         <div className="rounded-2xl border border-orange-400/30 bg-slate-950/88 p-3.5 backdrop-blur-xl shadow-2xl">
-          {!campfireActionUsed ? (
+          {isMultiplayer && mpError && (
+            <div className="mb-2.5 flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+              {mpError}
+            </div>
+          )}
+
+          {!myCampfireDone ? (
             <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
               <button
                 type="button"
-                disabled={isBusy}
-                onClick={() => void chooseCampfireAction('rest')}
+                disabled={effectiveBusy}
+                onClick={() => void handleCampfirePick('rest')}
                 className="group flex items-start gap-3 text-left rounded-xl border border-emerald-400/35 bg-emerald-950/30 p-3 hover:border-emerald-300 hover:bg-emerald-950/55 transition disabled:opacity-45"
               >
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-400/45 bg-emerald-500/15 text-emerald-300 group-hover:scale-105 transition">
@@ -138,15 +251,15 @@ export function CampfireModal() {
                   </div>
                   <p className="mt-0.5 text-[11px] text-slate-300 leading-snug">
                     Recupera <strong>55% HP</strong>, <strong>100% Mana</strong>{' '}
-                    dos vivos e reanima caídos com <strong>40% HP</strong>.
+                    dos {isMultiplayer ? 'seus heróis' : 'vivos'} e reanima caídos com <strong>40% HP</strong>.
                   </p>
                 </div>
               </button>
 
               <button
                 type="button"
-                disabled={isBusy}
-                onClick={() => void chooseCampfireAction('sharpen')}
+                disabled={effectiveBusy}
+                onClick={() => void handleCampfirePick('sharpen')}
                 className="group flex items-start gap-3 text-left rounded-xl border border-amber-400/35 bg-amber-950/30 p-3 hover:border-amber-300 hover:bg-amber-950/55 transition disabled:opacity-45"
               >
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-400/45 bg-amber-500/15 text-amber-300 group-hover:scale-105 transition">
@@ -166,8 +279,8 @@ export function CampfireModal() {
 
               <button
                 type="button"
-                disabled={isBusy}
-                onClick={() => void chooseCampfireAction('stories')}
+                disabled={effectiveBusy}
+                onClick={() => void handleCampfirePick('stories')}
                 className="group flex items-start gap-3 text-left rounded-xl border border-fuchsia-400/35 bg-fuchsia-950/30 p-3 hover:border-fuchsia-300 hover:bg-fuchsia-950/55 transition disabled:opacity-45"
               >
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-fuchsia-400/45 bg-fuchsia-500/15 text-fuchsia-300 group-hover:scale-105 transition">
@@ -179,11 +292,37 @@ export function CampfireModal() {
                   </div>
                   <p className="mt-0.5 text-[11px] text-slate-300 leading-snug">
                     Recupera <strong>30% HP</strong>, <strong>70% Mana</strong>{' '}
-                    e concede <strong>+{storyXpReward} XP</strong> para cada
-                    herói.
+                    e concede <strong>+{storyXpReward} XP</strong> para{' '}
+                    {isMultiplayer ? 'os seus heróis' : 'cada herói'}.
                   </p>
                 </div>
               </button>
+            </div>
+          ) : isMultiplayer ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-1">
+              <div className="flex items-center gap-2.5 text-xs sm:text-sm text-amber-100">
+                <CheckCircle2 className="h-5 w-5 text-emerald-400 shrink-0" />
+                <span>
+                  {mpActionNote ??
+                    'Sua ação na fogueira foi concluída! Você está pronto.'}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {!pusherConfigured && (
+                  <button
+                    type="button"
+                    onClick={() => void manualSync()}
+                    className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/10 px-2.5 py-2 text-xs font-semibold text-slate-200 hover:bg-white/20"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <div className="inline-flex items-center gap-2 rounded-xl border border-emerald-400/50 bg-emerald-500/15 px-4 py-2 text-xs sm:text-sm font-bold text-emerald-200">
+                  <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
+                  Aguardando aliados ({readyPlayerIds.length}/{totalMembers} prontos)
+                </div>
+              </div>
             </div>
           ) : (
             <div className="flex flex-wrap items-center justify-between gap-3 px-1">

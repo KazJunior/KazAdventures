@@ -13,6 +13,7 @@ import { EVENTS_CATALOG } from '@shared/data/events';
 import type { HeroClassName } from '@shared/types';
 import { useAuthStore } from '../../store/authStore';
 import { useBattleStore } from '../../store/battleStore';
+import { useMultiplayerStore } from '../../store/multiplayerStore';
 import { sound } from '../../utils/sound';
 
 export function RunEndScreen() {
@@ -24,9 +25,18 @@ export function RunEndScreen() {
   const returnToMenu = useBattleStore((s) => s.returnToMenu);
   const startNewRun = useBattleStore((s) => s.startNewRun);
   const openLeaderboard = useBattleStore((s) => s.openLeaderboard);
+  const mpMode = useMultiplayerStore((s) => s.mode);
+  const mpMembers = useMultiplayerStore((s) => s.members);
+  const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
+  const resetToSolo = useMultiplayerStore((s) => s.resetToSolo);
 
   if (!run || (screen !== 'victory' && screen !== 'defeat')) return null;
 
+  const isMultiplayer = mpMode === 'multiplayer';
+  const myMember = isMultiplayer
+    ? mpMembers.find((m) => m.playerId === myPlayerId) ?? null
+    : null;
+  const displayGold = isMultiplayer ? (myMember?.gold ?? run.gold) : run.gold;
   const isVictory = screen === 'victory';
   const monstersDefeated = run.statsJson.monstersDefeated ?? 0;
 
@@ -36,6 +46,7 @@ export function RunEndScreen() {
 
   const handleQuickRestart = async () => {
     sound.playClick();
+    resetToSolo();
     const authUser = useAuthStore.getState().user;
     const username = authUser?.username ?? player?.username ?? run.username;
     if (username && useAuthStore.getState().isAuthenticated) {
@@ -122,7 +133,7 @@ export function RunEndScreen() {
               <Coins className="h-3 w-3 text-amber-400" /> Ouro
             </div>
             <div className="font-mono font-bold text-lg text-amber-300 mt-0.5">
-              {run.gold}
+              {displayGold}
             </div>
           </div>
         </div>
@@ -192,6 +203,7 @@ export function RunEndScreen() {
             type="button"
             onClick={() => {
               sound.playClick();
+              resetToSolo();
               returnToMenu();
             }}
             className="inline-flex items-center justify-center gap-2 rounded-xl border border-white/12 bg-white/5 px-4 py-2.5 text-sm font-semibold text-slate-200 hover:bg-white/10 transition"

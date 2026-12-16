@@ -963,7 +963,10 @@ export const EVENTS_CATALOG: NarrativeEvent[] = [
   },
 ];
 
-function matchesCondition(event: NarrativeEvent, run: RunDTO): boolean {
+function matchesCondition(
+  event: NarrativeEvent,
+  run: Pick<RunDTO, 'currentStage' | 'storyFlagsJson'>
+): boolean {
   const cond = event.condition;
   if (!cond) return true;
 
@@ -992,7 +995,9 @@ function matchesCondition(event: NarrativeEvent, run: RunDTO): boolean {
  * - Never repeats any event ID present in `run.visitedEventsJson`.
  * - Prioritizes triggered story-chain follow-up events (`priority: 'high'`).
  */
-export function selectNextEvent(run: RunDTO): NarrativeEvent | null {
+export function selectNextEvent(
+  run: Pick<RunDTO, 'currentStage' | 'storyFlagsJson' | 'visitedEventsJson'>
+): NarrativeEvent | null {
   const visited = new Set(run.visitedEventsJson ?? []);
   const eligible = EVENTS_CATALOG.filter(
     (ev) => !visited.has(ev.id) && matchesCondition(ev, run)

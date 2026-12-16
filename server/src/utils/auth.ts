@@ -3,8 +3,12 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { and, desc, eq } from 'drizzle-orm';
 import { db } from '../db/index.js';
-import { runs } from '../db/schema.js';
-import type { ActiveRunSummaryDTO } from '../../../shared/types/index.js';
+import { playerUnlockedClasses, runs } from '../db/schema.js';
+import {
+  STARTER_CLASS_IDS,
+  type ActiveRunSummaryDTO,
+  type HeroClassId,
+} from '../../../shared/types/index.js';
 
 const BCRYPT_SALT_ROUNDS = 10;
 const DEV_FALLBACK_JWT_SECRET = 'kaz-adventures-dev-only-jwt-secret-change-me';
@@ -122,4 +126,25 @@ export async function getActiveRunSummaryForPlayer(
     gold: activeRun.gold,
     updatedAt: activeRun.updatedAt.toISOString(),
   };
+}
+
+/**
+ * Returns the 4 starter classes (always unlocked for every account) merged with
+ * any extra unlockable classes recorded in player_unlocked_classes.
+ */
+export async function getUnlockedClassesForPlayer(
+  playerId: string
+): Promise<HeroClassId[]> {
+  const rows = await db
+    .select({ classId: playerUnlockedClasses.classId })
+    .from(playerUnlockedClasses)
+    .where(eq(playerUnlockedClasses.playerId, playerId));
+
+  const set = new Set<HeroClassId>(STARTER_CLASS_IDS);
+  for (const row of rows) {
+    if (row.classId) {
+      set.add(row.classId);
+    }
+  }
+  return Array.from(set);
 }

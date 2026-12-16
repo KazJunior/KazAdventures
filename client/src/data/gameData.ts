@@ -1,11 +1,22 @@
 import type {
   AllocatedStats,
   BiomeName,
+  HeroClassId,
   HeroClassName,
   MapNodeDifficulty,
 } from '@shared/types';
 import {
+  BASE_CLASSES,
+  getBaseClassByName,
+  getClassIdFromName,
+  normalizeClassName as sharedNormalizeClassName,
+  type BaseClassDefinition,
+  type BaseClassGrowth,
+} from '@shared/data/classes';
+import { findEvolutionById } from '@shared/data/evolutions';
+import {
   findUnlockableSkillById,
+  type SharedCombatSkill,
   type SharedSkillAnimationType,
   type SharedSkillTargetType,
   type SharedStatusEffectType,
@@ -14,12 +25,17 @@ import {
 export type StatusEffectType = SharedStatusEffectType;
 export type SkillTargetType = SharedSkillTargetType;
 export type SkillAnimationType = SharedSkillAnimationType;
+export type CombatSkill = SharedCombatSkill;
+export type ClassGrowth = BaseClassGrowth;
+export type ClassMeta = BaseClassDefinition;
 
 export interface ActiveStatusEffect {
   type: StatusEffectType;
   label: string;
   turns: number;
-  sourceId?: string; // e.g., Cavaleiro's ID for 'guardiao' redirect!
+  sourceId?: string; // e.g., Cavaleiro's ID for 'guardiao' redirect or Trovador Sombrio debuff source!
+  stacks?: number;   // e.g., Queimadura up to 2x with Pirotécnico passive
+  counterAtkMult?: number; // e.g., Lanceiro Postura de Lança (0.8x ATK) / Falange Real (0.95x ATK)
 }
 
 export const NEGATIVE_STATUSES: StatusEffectType[] = [
@@ -29,6 +45,13 @@ export const NEGATIVE_STATUSES: StatusEffectType[] = [
   'atk_down',
   'marcado',
   'lento',
+  'queimadura',
+  'deterioracao',
+  'cegueira',
+  'cura_reduzida',
+  'def_down',
+  'enfraquecido',
+  'armadilha',
 ];
 
 export const POSITIVE_STATUSES: StatusEffectType[] = [
@@ -38,76 +61,15 @@ export const POSITIVE_STATUSES: StatusEffectType[] = [
   'regeneracao',
   'zelo',
   'provocar',
+  'furtividade',
+  'no_ar',
+  'roubo_vida',
+  'eco_temporal',
+  'atk_up',
+  'coragem',
+  'res_up',
+  'crit_up',
 ];
-
-export interface CombatSkill {
-  id: string;
-  name: string;
-  manaCost: number;
-  cooldown: number;
-  targetType: SkillTargetType;
-  damageType: 'physical' | 'magic' | 'support';
-  animationType: SkillAnimationType;
-  powerMultiplier: number;
-  ignoreDefPct?: number;
-  vengeanceBonus?: number;
-  healMultiplier?: number;
-  cleanseDebuff?: boolean;
-  cleanseAllDebuffs?: boolean;
-  shieldFromMaxHpPct?: number;
-  shieldFromMagMult?: number;
-  shieldFromDefMult?: number;
-  selfHealMaxHpPct?: number;
-  executeBonus?: number;
-  dispelsOneBuff?: boolean;
-  manaRestoreOnCast?: number;
-  selfLifestealPct?: number;
-  manaRestoreOnKill?: number;
-  hexBonusDamagePct?: number;
-  hexExtraStatus?: StatusEffectType;
-  shieldLowestAllyFromDmgPct?: number;
-  lifestealTeamPct?: number;
-  appliesStatus?: StatusEffectType;
-  statusTurns?: number;
-  isMilestone?: boolean;
-  upgradeLevel?: number; // 0 = normal, 1+ = +20% per upgrade
-  vfxColor: string;
-  description: string;
-}
-
-export interface ClassGrowth {
-  hp: number;
-  mana: number;
-  atk: number;
-  mag: number;
-  def: number;
-  res: number;
-  spd: number;
-}
-
-export interface ClassMeta {
-  name: HeroClassName;
-  role: string;
-  title: string;
-  defaultCompanionName: string;
-  description: string;
-  modelPath: string;
-  hudHeight: number;
-  accentColor: string;
-  primaryColor: string;
-  base: {
-    hp: number;
-    mana: number;
-    atk: number;
-    mag: number;
-    def: number;
-    res: number;
-    spd: number;
-    crit: number;
-  };
-  growth: ClassGrowth;
-  skills: CombatSkill[];
-}
 
 export const DEFAULT_ALLOCATED_STATS: AllocatedStats = {
   vit: 0,
@@ -128,9 +90,6 @@ export function getXpToNext(level: number): number {
 
 /**
  * Monster XP scaling rebalanced for the expanded 13-row Area Map (rows 0..12)
- * so players naturally reach Level 6–7 right before the Act 1 Boss (Row 12):
- * - Row progression: 1 + (row - 1) * 0.075 + (act - 1) * 0.35
- * - Difficulty multipliers: easy = 1.0x, hard = 1.25x, elite = 1.8x
  */
 export function getMonsterXpReward(
   baseXp: number,
@@ -148,415 +107,92 @@ export function getMonsterXpReward(
   return Math.round(baseXp * rowMult * diffMult);
 }
 
-export const HERO_CLASSES: ClassMeta[] = [
-  {
-    name: 'Cavaleiro',
-    role: 'Tanque / Protetor',
-    title: 'Bastião de Aço',
-    defaultCompanionName: 'Sir Rowan',
-    description:
-      'Alta armadura e HP. Provoca inimigos para proteger aliados, gera Escudo e pune atacantes com Lâmina da Vingança.',
-    modelPath: '/models/hero_cavaleiro.glb',
-    hudHeight: 2.25,
-    accentColor: '#60a5fa',
-    primaryColor: '#3b82f6',
-    base: {
-      hp: 76,
-      mana: 5,
-      atk: 14,
-      mag: 4,
-      def: 16,
-      res: 10,
-      spd: 9,
-      crit: 0.08,
-    },
-    // Rebalanced auto-growth floor: +8 HP, +1 ATK, +1 DEF, +0.5 RES
-    growth: {
-      hp: 8,
-      mana: 0,
-      atk: 1,
-      mag: 0,
-      def: 1,
-      res: 0.5,
-      spd: 0,
-    },
-    skills: [
-      {
-        id: 'corte_espada',
-        name: 'Corte de Espada',
-        manaCost: 0,
-        cooldown: 0,
-        targetType: 'single_enemy',
-        damageType: 'physical',
-        animationType: 'melee_slash',
-        powerMultiplier: 1.0,
-        vfxColor: '#e2e8f0',
-        description: 'Golpe físico firme (1.0x ATK).',
-      },
-      {
-        id: 'golpe_escudo',
-        name: 'Golpe de Escudo',
-        manaCost: 2,
-        cooldown: 2,
-        targetType: 'single_enemy',
-        damageType: 'physical',
-        animationType: 'heavy_slam',
-        powerMultiplier: 1.15,
-        appliesStatus: 'atk_down',
-        statusTurns: 2,
-        vfxColor: '#f59e0b',
-        description: '1.15x ATK e aplica -25% ATK no alvo por 2 turnos.',
-      },
-      {
-        id: 'provocar_bastiao',
-        name: 'Provocar & Bastião',
-        manaCost: 2,
-        cooldown: 2,
-        targetType: 'self',
-        damageType: 'support',
-        animationType: 'shield',
-        powerMultiplier: 0,
-        appliesStatus: 'provocar',
-        statusTurns: 2,
-        shieldFromMaxHpPct: 0.25,
-        vfxColor: '#38bdf8',
-        description: 'Provoca inimigos por 2 turnos e ganha Escudo = 25% do HP Máx.',
-      },
-      {
-        id: 'lamina_vinganca',
-        name: 'Lâmina da Vingança',
-        manaCost: 4,
-        cooldown: 3,
-        targetType: 'single_enemy',
-        damageType: 'physical',
-        animationType: 'melee_slash',
-        powerMultiplier: 1.75,
-        vengeanceBonus: 0.35,
-        vfxColor: '#ef4444',
-        description: '1.75x ATK (+35% dano se sofreu dano desde o último turno).',
-      },
-    ],
-  },
-  {
-    name: 'Curandeiro',
-    role: 'Suporte / Cura & Escudo',
-    title: 'Portador da Luz',
-    defaultCompanionName: 'Irmã Clara',
-    description:
-      'Mantém a equipe viva entre estágios com cura direcionada, purificação de debuffs, escudos coletivos e luz radiante.',
-    modelPath: '/models/hero_curandeiro.glb',
-    hudHeight: 2.25,
-    accentColor: '#34d399',
-    primaryColor: '#10b981',
-    base: {
-      hp: 60,
-      mana: 8,
-      atk: 7,
-      mag: 15,
-      def: 10,
-      res: 15,
-      spd: 11,
-      crit: 0.08,
-    },
-    // Rebalanced auto-growth floor: +6 HP, +0.5 Mana, +1 MAG, +0.5 RES
-    growth: {
-      hp: 6,
-      mana: 0.5,
-      atk: 0,
-      mag: 1,
-      def: 0,
-      res: 0.5,
-      spd: 0,
-    },
-    skills: [
-      {
-        id: 'raio_solar',
-        name: 'Raio Solar',
-        manaCost: 0,
-        cooldown: 0,
-        targetType: 'single_enemy',
-        damageType: 'magic',
-        animationType: 'magic_bolt',
-        powerMultiplier: 0.9,
-        vfxColor: '#fde047',
-        description: 'Feixe luminoso mágico (0.9x MAG).',
-      },
-      {
-        id: 'luz_restauradora',
-        name: 'Luz Restauradora',
-        manaCost: 2,
-        cooldown: 1,
-        targetType: 'single_ally',
-        damageType: 'support',
-        animationType: 'heal_buff',
-        powerMultiplier: 0,
-        healMultiplier: 1.55,
-        cleanseDebuff: true,
-        vfxColor: '#34d399',
-        description: 'Cura um aliado em 1.55x MAG e remove 1 debuff negativo.',
-      },
-      {
-        id: 'egide_sagrada',
-        name: 'Égide Sagrada',
-        manaCost: 3,
-        cooldown: 3,
-        targetType: 'all_allies',
-        damageType: 'support',
-        animationType: 'shield',
-        powerMultiplier: 0,
-        shieldFromMagMult: 1.05,
-        statusTurns: 2,
-        vfxColor: '#38bdf8',
-        description: 'Concede Escudo = 1.05x MAG para todos os aliados por 2 turnos.',
-      },
-      {
-        id: 'julgamento_radiante',
-        name: 'Julgamento Radiante',
-        manaCost: 4,
-        cooldown: 3,
-        targetType: 'all_enemies',
-        damageType: 'magic',
-        animationType: 'magic_aoe',
-        powerMultiplier: 0.75,
-        lifestealTeamPct: 0.3,
-        vfxColor: '#fde047',
-        description: '0.75x MAG em todos os inimigos e cura o time em 30% do dano total.',
-      },
-    ],
-  },
-  {
-    name: 'Arqueira',
-    role: 'DPS Físico / Crítico',
-    title: 'Sentinela da Clareira',
-    defaultCompanionName: 'Lyra',
-    description:
-      'Altíssima velocidade e crítico (20%). Envenena alvos, perfura armaduras pesadas e dispara saraivadas em área.',
-    modelPath: '/models/hero_arqueiro.glb',
-    hudHeight: 2.25,
-    accentColor: '#a3e635',
-    primaryColor: '#65a30d',
-    base: {
-      hp: 56,
-      mana: 6,
-      atk: 17,
-      mag: 6,
-      def: 8,
-      res: 8,
-      spd: 16,
-      crit: 0.2,
-    },
-    // Rebalanced auto-growth floor: +5 HP, +1 ATK, +0.5 DEF, +0.5 SPD
-    growth: {
-      hp: 5,
-      mana: 0,
-      atk: 1,
-      mag: 0,
-      def: 0.5,
-      res: 0,
-      spd: 0.5,
-    },
-    skills: [
-      {
-        id: 'disparo_preciso',
-        name: 'Disparo Preciso',
-        manaCost: 0,
-        cooldown: 0,
-        targetType: 'single_enemy',
-        damageType: 'physical',
-        animationType: 'arrow_shot',
-        powerMultiplier: 1.0,
-        vfxColor: '#fbbf24',
-        description: 'Flecha certeira de alta precisão (1.0x ATK).',
-      },
-      {
-        id: 'flecha_venenosa',
-        name: 'Flecha Venenosa',
-        manaCost: 2,
-        cooldown: 1,
-        targetType: 'single_enemy',
-        damageType: 'physical',
-        animationType: 'arrow_shot',
-        powerMultiplier: 1.1,
-        appliesStatus: 'veneno',
-        statusTurns: 2,
-        vfxColor: '#84cc16',
-        description: '1.1x ATK + Veneno (8% HP Máx/turno por 2 turnos).',
-      },
-      {
-        id: 'tiro_perfurante',
-        name: 'Tiro Perfurante',
-        manaCost: 3,
-        cooldown: 2,
-        targetType: 'single_enemy',
-        damageType: 'physical',
-        animationType: 'arrow_shot',
-        powerMultiplier: 1.45,
-        ignoreDefPct: 0.4,
-        vfxColor: '#f97316',
-        description: '1.45x ATK ignorando 40% da DEF do alvo.',
-      },
-      {
-        id: 'chuva_flechas',
-        name: 'Chuva de Flechas',
-        manaCost: 4,
-        cooldown: 3,
-        targetType: 'all_enemies',
-        damageType: 'physical',
-        animationType: 'arrow_rain',
-        powerMultiplier: 0.75,
-        vfxColor: '#eab308',
-        description: 'Dispara 0.75x ATK em todos os inimigos.',
-      },
-    ],
-  },
-  {
-    name: 'Mago',
-    role: 'DPS Mágico / Controle',
-    title: 'Arcanista das Runas',
-    defaultCompanionName: 'Aldric',
-    description:
-      'Maior poder mágico e mana inicial. Reduz DEF e RES com Maldição Hex e devasta grupos com Tempestade Arcana.',
-    modelPath: '/models/hero_mago.glb',
-    hudHeight: 2.25,
-    accentColor: '#38bdf8',
-    primaryColor: '#2563eb',
-    base: {
-      hp: 48,
-      mana: 9,
-      atk: 5,
-      mag: 20,
-      def: 6,
-      res: 14,
-      spd: 12,
-      crit: 0.12,
-    },
-    // Rebalanced auto-growth floor: +4 HP, +0.5 Mana, +1 MAG, +0.5 RES
-    growth: {
-      hp: 4,
-      mana: 0.5,
-      atk: 0,
-      mag: 1,
-      def: 0,
-      res: 0.5,
-      spd: 0,
-    },
-    skills: [
-      {
-        id: 'seta_arcana',
-        name: 'Seta Arcana',
-        manaCost: 0,
-        cooldown: 0,
-        targetType: 'single_enemy',
-        damageType: 'magic',
-        animationType: 'magic_bolt',
-        powerMultiplier: 0.95,
-        vfxColor: '#38bdf8',
-        description: 'Disparo arcano básico (0.95x MAG).',
-      },
-      {
-        id: 'maldicao_hex',
-        name: 'Maldição Hex',
-        manaCost: 2,
-        cooldown: 2,
-        targetType: 'single_enemy',
-        damageType: 'magic',
-        animationType: 'magic_bolt',
-        powerMultiplier: 1.05,
-        appliesStatus: 'hex',
-        statusTurns: 2,
-        vfxColor: '#a855f7',
-        description: '1.05x MAG e reduz DEF e RES do alvo em 25% por 2 turnos.',
-      },
-      {
-        id: 'lanca_eterea',
-        name: 'Lança Etérea',
-        manaCost: 3,
-        cooldown: 2,
-        targetType: 'single_enemy',
-        damageType: 'magic',
-        animationType: 'magic_bolt',
-        powerMultiplier: 1.65,
-        vfxColor: '#22d3ee',
-        description: 'Raio concentrado de alto dano mágico (1.65x MAG).',
-      },
-      {
-        id: 'tempestade_arcana',
-        name: 'Tempestade Arcana',
-        manaCost: 4,
-        cooldown: 3,
-        targetType: 'all_enemies',
-        damageType: 'magic',
-        animationType: 'magic_aoe',
-        powerMultiplier: 0.85,
-        vfxColor: '#60a5fa',
-        description: 'Explosão arcana de 0.85x MAG em todos os inimigos.',
-      },
-    ],
-  },
-];
+export const HERO_CLASSES: ClassMeta[] = BASE_CLASSES;
 
 export function normalizeClassName(raw: string): HeroClassName {
-  if (raw === 'Cavaleiro' || raw === 'Guerreiro') return 'Cavaleiro';
-  if (raw === 'Curandeiro') return 'Curandeiro';
-  if (raw === 'Arqueira' || raw === 'Arqueiro' || raw === 'Ladino')
-    return 'Arqueira';
-  return 'Mago';
+  return sharedNormalizeClassName(raw);
 }
 
 export function getClassMeta(className: string): ClassMeta {
-  const norm = normalizeClassName(className);
-  return HERO_CLASSES.find((c) => c.name === norm) ?? HERO_CLASSES[0];
+  return getBaseClassByName(className);
 }
 
+export function getClassIdForHero(className: string): HeroClassId {
+  return getClassIdFromName(className);
+}
+
+// Existing 3D .glb files present in client/public/models/ — used so rendering never crashes before new models are exported
+const EXISTING_HERO_MODELS = new Set<string>([
+  '/models/hero_cavaleiro.glb',
+  '/models/hero_curandeiro.glb',
+  '/models/hero_arqueiro.glb',
+  '/models/hero_mago.glb',
+  '/models/hero_ladino.glb',
+  '/models/hero_lanceiro.glb',
+  '/models/hero_berserker.glb',
+  '/models/hero_bardo.glb',
+  '/models/hero_necromante.glb',
+  '/models/hero_alquimista.glb',
+]);
+
+export function resolveRenderableHeroModelPath(className: string): string {
+  const meta = getClassMeta(className);
+  if (EXISTING_HERO_MODELS.has(meta.modelPath)) {
+    return meta.modelPath;
+  }
+  return meta.fallbackModelPath;
+}
+
+/**
+ * Builds the active combat skill kit for a hero:
+ * - If evolved (evolutionId set), the 4 evolution skills COMPLETELY replace the 4 base class skills.
+ * - Mastery skills (Level 5/10+ unlockedSkillIds / masterySkillIds) are ALWAYS preserved intact!
+ */
 export function buildSkillsForHero(
   className: string,
   unlockedSkillIds: string[] = [],
-  upgradedSkillIds: string[] = []
+  upgradedSkillIds: string[] = [],
+  evolutionId?: string | null,
+  masterySkillIds?: string[]
 ): CombatSkill[] {
-  const baseSkills = getClassMeta(className).skills;
+  const evo = findEvolutionById(evolutionId);
+  const coreSkills: CombatSkill[] = evo
+    ? evo.skills.map((s) => ({ ...s, isEvolutionSkill: true }))
+    : getClassMeta(className).skills.map((s) => ({ ...s }));
+
+  const mergedMasteryIds = Array.from(
+    new Set([...(masterySkillIds ?? []), ...(unlockedSkillIds ?? [])])
+  );
+
   const upgradeCounts = new Map<string, number>();
   for (const id of upgradedSkillIds) {
     upgradeCounts.set(id, (upgradeCounts.get(id) ?? 0) + 1);
   }
 
   const unlocked: CombatSkill[] = [];
-  for (const id of unlockedSkillIds) {
+  for (const id of mergedMasteryIds) {
     const raw = findUnlockableSkillById(id);
     if (!raw) continue;
     const upgCount = upgradeCounts.get(id) ?? 0;
     const multBoost = 1 + upgCount * 0.2; // +20% per milestone upgrade
     unlocked.push({
-      id: raw.id,
+      ...raw,
       name: upgCount > 0 ? `${raw.name} +${upgCount}` : raw.name,
-      manaCost: raw.manaCost,
-      cooldown: raw.cooldown,
-      targetType: raw.targetType,
-      damageType: raw.damageType,
-      animationType: raw.animationType,
       powerMultiplier: +(raw.powerMultiplier * multBoost).toFixed(3),
       shieldFromDefMult: raw.shieldFromDefMult
         ? +(raw.shieldFromDefMult * multBoost).toFixed(3)
         : undefined,
+      shieldFromMagMult: raw.shieldFromMagMult
+        ? +(raw.shieldFromMagMult * multBoost).toFixed(3)
+        : undefined,
       selfHealMaxHpPct: raw.selfHealMaxHpPct
         ? +(raw.selfHealMaxHpPct * multBoost).toFixed(3)
         : undefined,
-      executeBonus: raw.executeBonus,
-      dispelsOneBuff: raw.dispelsOneBuff,
-      manaRestoreOnCast: raw.manaRestoreOnCast,
-      selfLifestealPct: raw.selfLifestealPct,
-      manaRestoreOnKill: raw.manaRestoreOnKill,
-      hexBonusDamagePct: raw.hexBonusDamagePct,
-      hexExtraStatus: raw.hexExtraStatus,
-      shieldLowestAllyFromDmgPct: raw.shieldLowestAllyFromDmgPct,
       healMultiplier: raw.healMultiplier
         ? +(raw.healMultiplier * multBoost).toFixed(3)
         : undefined,
-      cleanseAllDebuffs: raw.cleanseAllDebuffs,
-      appliesStatus: raw.appliesStatus,
-      statusTurns: raw.statusTurns,
       isMilestone: true,
       upgradeLevel: upgCount,
-      vfxColor: raw.vfxColor,
       description:
         upgCount > 0
           ? `[Aprimorada +${upgCount * 20}%] ${raw.description}`
@@ -564,7 +200,7 @@ export function buildSkillsForHero(
     });
   }
 
-  return [...baseSkills, ...unlocked];
+  return [...coreSkills, ...unlocked];
 }
 
 export interface HeroEventBonuses {
@@ -575,23 +211,27 @@ export interface HeroEventBonuses {
   def?: number;
   res?: number;
   spd?: number;
+  crit?: number;
 }
 
 /**
  * Deterministic hero attribute computation:
- * Base + floor((level - 1) * AutoGrowth) + AllocatedStats + EventBonuses
+ * (Base + floor((level - 1) * AutoGrowth) + AllocatedStats + EventBonuses) + EvolutionStatBonuses
  * Eliminates cumulative rounding drift cleanly!
  */
 export function recalculateHeroStats(
   className: HeroClassName,
   level: number,
   allocated: AllocatedStats = DEFAULT_ALLOCATED_STATS,
-  bonuses: HeroEventBonuses = {}
+  bonuses: HeroEventBonuses = {},
+  evolutionId?: string | null
 ) {
   const meta = getClassMeta(className);
+  const evo = findEvolutionById(evolutionId);
+  const evoBonus = evo?.statBonuses;
   const lv = Math.max(0, Math.floor(level) - 1);
 
-  const maxHp = Math.max(
+  const preEvoMaxHp = Math.max(
     20,
     meta.base.hp +
       Math.floor(lv * meta.growth.hp) +
@@ -599,26 +239,33 @@ export function recalculateHeroStats(
       allocated.str * 2 +
       (bonuses.maxHp ?? 0)
   );
+  const maxHp = evoBonus?.maxHpPct
+    ? Math.round(preEvoMaxHp * (1 + evoBonus.maxHpPct))
+    : preEvoMaxHp;
+
   const maxMana = Math.max(
     3,
     meta.base.mana +
       Math.floor(lv * meta.growth.mana) +
       Math.floor(allocated.int / 2) +
-      (bonuses.maxMana ?? 0)
+      (bonuses.maxMana ?? 0) +
+      (evoBonus?.maxMana ?? 0)
   );
   const atk = Math.max(
     1,
     meta.base.atk +
       Math.floor(lv * meta.growth.atk) +
       allocated.str * 2 +
-      (bonuses.atk ?? 0)
+      (bonuses.atk ?? 0) +
+      (evoBonus?.atk ?? 0)
   );
   const mag = Math.max(
     1,
     meta.base.mag +
       Math.floor(lv * meta.growth.mag) +
       allocated.int * 2 +
-      (bonuses.mag ?? 0)
+      (bonuses.mag ?? 0) +
+      (evoBonus?.mag ?? 0)
   );
   const def = Math.max(
     0,
@@ -626,7 +273,8 @@ export function recalculateHeroStats(
       Math.floor(lv * meta.growth.def) +
       allocated.vit * 1 +
       allocated.fort * 2 +
-      (bonuses.def ?? 0)
+      (bonuses.def ?? 0) +
+      (evoBonus?.def ?? 0)
   );
   const res = Math.max(
     0,
@@ -634,18 +282,25 @@ export function recalculateHeroStats(
       Math.floor(lv * meta.growth.res) +
       allocated.int * 1 +
       allocated.fort * 2 +
-      (bonuses.res ?? 0)
+      (bonuses.res ?? 0) +
+      (evoBonus?.res ?? 0)
   );
   const spd = Math.max(
     1,
     meta.base.spd +
       Math.floor(lv * meta.growth.spd) +
       allocated.agi * 1 +
-      (bonuses.spd ?? 0)
+      (bonuses.spd ?? 0) +
+      (evoBonus?.spd ?? 0)
   );
   const crit = Math.min(
     0.95,
-    +(meta.base.crit + allocated.agi * 0.01).toFixed(4)
+    +(
+      meta.base.crit +
+      allocated.agi * 0.01 +
+      (bonuses.crit ?? 0) +
+      (evoBonus?.crit ?? 0)
+    ).toFixed(4)
   );
 
   return { maxHp, maxMana, atk, mag, def, res, spd, crit };
@@ -763,6 +418,127 @@ export const ENEMY_ARCHETYPES: Record<string, EnemyArchetype> = {
     hudHeight: 3.3,
     scale: 1.0,
   },
+  // Special Unlock Mini-Bosses (exported in client/public/models/)
+  rei_bandido: {
+    id: 'rei_bandido',
+    name: 'Rei Bandido',
+    title: 'Mini-Chefe • Guilda das Sombras',
+    modelPath: '/models/enemy_rei_bandido.glb',
+    aiPattern: 'rat_fast',
+    maxHp: 72,
+    maxMana: 8,
+    atk: 25,
+    mag: 10,
+    def: 11,
+    res: 9,
+    spd: 16,
+    crit: 0.2,
+    baseXp: 36,
+    goldReward: 38,
+    floating: false,
+    hudHeight: 2.55,
+    scale: 1.0,
+  },
+  campeao_lanca: {
+    id: 'campeao_lanca',
+    name: 'Campeão da Lança',
+    title: 'Mini-Chefe • Ordem da Ponte',
+    modelPath: '/models/enemy_campeao_lanca.glb',
+    aiPattern: 'golem_tank',
+    maxHp: 96,
+    maxMana: 8,
+    atk: 26,
+    mag: 12,
+    def: 17,
+    res: 13,
+    spd: 13,
+    crit: 0.15,
+    baseXp: 48,
+    goldReward: 48,
+    floating: false,
+    hudHeight: 2.5,
+    scale: 1.0,
+  },
+  chefe_barbaro: {
+    id: 'chefe_barbaro',
+    name: 'Chefe Bárbaro',
+    title: 'Mini-Chefe • Clãs Sangrentos',
+    modelPath: '/models/enemy_chefe_barbaro.glb',
+    aiPattern: 'golem_tank',
+    maxHp: 112,
+    maxMana: 6,
+    atk: 29,
+    mag: 6,
+    def: 12,
+    res: 9,
+    spd: 11,
+    crit: 0.16,
+    baseXp: 52,
+    goldReward: 52,
+    floating: false,
+    hudHeight: 2.7,
+    scale: 1.0,
+  },
+  fada_ladra: {
+    id: 'fada_ladra',
+    name: 'Fada Ladra de Voz',
+    title: 'Espírito Silenciador',
+    modelPath: '/models/enemy_fada.glb',
+    aiPattern: 'fairy_support',
+    maxHp: 46,
+    maxMana: 12,
+    atk: 10,
+    mag: 25,
+    def: 8,
+    res: 16,
+    spd: 14,
+    crit: 0.12,
+    baseXp: 24,
+    goldReward: 20,
+    floating: true,
+    hudHeight: 2.05,
+    scale: 1.12,
+  },
+  acolito_lich: {
+    id: 'acolito_lich',
+    name: 'Acólito Lich',
+    title: 'Mini-Chefe • Pacto Profano',
+    modelPath: '/models/enemy_acolito_lich.glb',
+    aiPattern: 'fairy_support',
+    maxHp: 82,
+    maxMana: 14,
+    atk: 12,
+    mag: 27,
+    def: 10,
+    res: 18,
+    spd: 13,
+    crit: 0.14,
+    baseXp: 42,
+    goldReward: 42,
+    floating: true,
+    hudHeight: 2.45,
+    scale: 1.0,
+  },
+  golem_instavel: {
+    id: 'golem_instavel',
+    name: 'Golem Instável',
+    title: 'Mini-Chefe • Núcleo Alquímico',
+    modelPath: '/models/enemy_golem_instavel.glb',
+    aiPattern: 'golem_tank',
+    maxHp: 78,
+    maxMana: 10,
+    atk: 25,
+    mag: 22,
+    def: 16,
+    res: 12,
+    spd: 9,
+    crit: 0.12,
+    baseXp: 36,
+    goldReward: 34,
+    floating: false,
+    hudHeight: 2.6,
+    scale: 1.0,
+  },
 };
 
 export interface StageEncounterDef {
@@ -795,7 +571,6 @@ export function getEncounterForStage(
   if (difficulty === 'boss') {
     return STAGE_ENCOUNTERS[STAGE_ENCOUNTERS.length - 1];
   }
-  // Ensure hard & elite encounters always pull from aggressive 3-monster compositions (rows 5..10)
   if (difficulty === 'hard' || difficulty === 'elite') {
     const hardPool = STAGE_ENCOUNTERS.slice(4, 10);
     const idx = Math.abs(Math.max(1, rowOrStage) - 5) % hardPool.length;

@@ -4,7 +4,9 @@ import dotenv from 'dotenv';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import cors from 'cors';
 import authRouter from './routes/auth.js';
+import playersRouter from './routes/players.js';
 import runsRouter from './routes/runs.js';
+import roomsRouter from './routes/rooms.js';
 import leaderboardRouter from './routes/leaderboard.js';
 import { getJwtSecret } from './utils/auth.js';
 
@@ -70,7 +72,9 @@ app.get('/api/health', (_req, res) => {
 });
 
 app.use('/api/auth', authRouter);
+app.use('/api/players', playersRouter);
 app.use('/api/runs', runsRouter);
+app.use('/api/rooms', roomsRouter);
 app.use('/api/leaderboard', leaderboardRouter);
 
 // Error handler

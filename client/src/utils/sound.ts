@@ -173,6 +173,25 @@ class SoundEngine {
     this.playTone(1318.5, 1567.98, 0.34, 'sine', 0.06, 0.3);
   }
 
+  public playAscensionFanfare() {
+    // Epic brassy RPG ascension fanfare (D4 -> A4 -> D5 -> F#5 -> A5 + shimmering chord!)
+    const melody = [
+      { freq: 293.66, dur: 0.16, delay: 0.0, vol: 0.11 },
+      { freq: 440.0, dur: 0.16, delay: 0.11, vol: 0.12 },
+      { freq: 587.33, dur: 0.2, delay: 0.22, vol: 0.13 },
+      { freq: 739.99, dur: 0.22, delay: 0.35, vol: 0.13 },
+      { freq: 880.0, dur: 0.68, delay: 0.48, vol: 0.14 },
+    ];
+    melody.forEach((n) => {
+      this.playTone(n.freq, n.freq, n.dur, 'triangle', n.vol, n.delay);
+      this.playTone(n.freq * 0.5, n.freq * 0.5, n.dur, 'sine', n.vol * 0.55, n.delay);
+    });
+    // Radiant harmonic crown chord (D5 + F#5 + A5 + D6)
+    this.playTone(587.33, 587.33, 0.72, 'sine', 0.08, 0.48);
+    this.playTone(739.99, 739.99, 0.72, 'sine', 0.07, 0.5);
+    this.playTone(1174.66, 1174.66, 0.75, 'sine', 0.075, 0.54);
+  }
+
   public playDefeat() {
     const notes = [329.63, 293.66, 261.63, 220.0];
     notes.forEach((n, idx) => {
@@ -215,6 +234,23 @@ class SoundEngine {
     this.playNoiseBurst(0.045, 0.2, 1350, 0);
     this.playTone(185, 84, 0.075, 'triangle', 0.22, 0);
     this.playTone(540, 290, 0.032, 'sine', 0.11, 0.005);
+  }
+
+  public playDiceRoll() {
+    // Crisp wooden dice tumble on tabletop + destiny chime for tiebreaker!
+    const taps = [0, 0.07, 0.145, 0.23, 0.33];
+    taps.forEach((delaySec, idx) => {
+      this.playNoiseBurst(0.025, 0.11 - idx * 0.012, 1500 + idx * 140, delaySec);
+      this.playTone(
+        260 + idx * 45,
+        150 + idx * 20,
+        0.04,
+        'triangle',
+        0.09,
+        delaySec
+      );
+    });
+    this.playTone(587.33, 880, 0.26, 'sine', 0.1, 0.4);
   }
 
   public playWoodToken() {

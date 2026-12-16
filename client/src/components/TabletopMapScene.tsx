@@ -8,9 +8,16 @@ import {
   type MutableRefObject,
 } from 'react';
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
-import { Sparkles, useGLTF } from '@react-three/drei';
+import { Html, Sparkles, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
-import type { MapDecoration, MapNode, MapNodeDifficulty, MapState } from '@shared/types';
+import type {
+  MapDecoration,
+  MapNode,
+  MapNodeDifficulty,
+  MapState,
+  RoomMemberDTO,
+  RoomVoteState,
+} from '@shared/types';
 import { inferNodeDifficulty } from '@shared/utils/mapGenerator';
 import {
   PARCHMENT_SURFACE_Y,
@@ -80,6 +87,14 @@ interface TabletopMapSceneProps {
   cameraCommand: TabletopCameraCommand | null;
   onHoverNode: (info: HoveredMapNodeInfo | null) => void;
   onSelectNodeCommit: (nodeId: string) => void;
+  // Multiplayer cooperative route voting
+  isMultiplayer?: boolean;
+  voteState?: RoomVoteState | null;
+  members?: RoomMemberDTO[];
+  myPlayerId?: string | null;
+  forcedLeapTargetId?: string | null;
+  onVoteNode?: (nodeId: string) => void;
+  onForcedLeapComplete?: () => void;
 }
 
 // =========================================================================
@@ -507,6 +522,8 @@ function MapNodePiece({
   dragMovedRef,
   onHover,
   onSelect,
+  voters = [],
+  isMyVote = false,
 }: {
   node: MapNode;
   position: [number, number, number];
@@ -517,6 +534,8 @@ function MapNodePiece({
   dragMovedRef: MutableRefObject<boolean>;
   onHover: (info: HoveredMapNodeInfo | null) => void;
   onSelect: (node: MapNode) => void;
+  voters?: string[];
+  isMyVote?: boolean;
 }) {
   const [hovered, setHovered] = useState(false);
   const liftGroupRef = useRef<THREE.Group>(null);
@@ -613,7 +632,7 @@ function MapNodePiece({
         <meshBasicMaterial transparent opacity={0} depthWrite={false} />
       </mesh>
 
-      {/* Glowing rotating golden selection ring on parchment for reachable nodes */}
+      {/* Glowing rotating selection ring on parchment for reachable nodes (cyan/emerald when voted by me) */}
       {isReachable && !locked && (
         <group position={[0, 0.025, 0]}>
           <mesh ref={reachRingRef} rotation={[-Math.PI / 2, 0, 0]}>
@@ -621,9 +640,15 @@ function MapNodePiece({
               args={[isBoss ? 0.68 : 0.44, isBoss ? 0.86 : 0.58, 28]}
             />
             <meshBasicMaterial
-              color={hovered ? '#fef08a' : '#fbbf24'}
+              color={
+                isMyVote
+                  ? '#34d399'
+                  : hovered
+                  ? '#fef08a'
+                  : '#fbbf24'
+              }
               transparent
-              opacity={hovered ? 0.96 : 0.8}
+              opacity={isMyVote || hovered ? 0.96 : 0.8}
               side={THREE.DoubleSide}
             />
           </mesh>
@@ -633,13 +658,36 @@ function MapNodePiece({
               args={[isBoss ? 0.88 : 0.60, isBoss ? 0.95 : 0.66, 28]}
             />
             <meshBasicMaterial
-              color="#f59e0b"
+              color={isMyVote ? '#10b981' : '#f59e0b'}
               transparent
-              opacity={0.38}
+              opacity={isMyVote ? 0.65 : 0.38}
               side={THREE.DoubleSide}
             />
           </mesh>
         </group>
+      )}
+
+      {/* Compact Co-op Vote Badge floating cleanly above pieces with votes */}
+      {voters.length > 0 && (
+        <Html
+          position={[0, isBoss ? 2.15 : 1.48, 0]}
+          center
+          zIndexRange={[18, 5]}
+          style={{ pointerEvents: 'none' }}
+        >
+          <div
+            className={`whitespace-nowrap rounded-lg border px-2 py-0.5 text-[10px] font-bold shadow-[0_6px_18px_rgba(0,0,0,0.85)] backdrop-blur-md transition ${
+              isMyVote
+                ? 'border-emerald-400/90 bg-emerald-950/92 text-emerald-100 ring-1 ring-emerald-400/40'
+                : 'border-amber-400/75 bg-slate-950/90 text-amber-100'
+            }`}
+          >
+            🗳 {voters.length}:{' '}
+            <span className="font-semibold">
+              {voters.map((u) => `@${u}`).join(', ')}
+            </span>
+          </div>
+        </Html>
       )}
 
       {/* Pulsing crimson aura ring on the base of Elite nodes */}
@@ -1046,6 +1094,13 @@ export function TabletopMapScene({
   cameraCommand,
   onHoverNode,
   onSelectNodeCommit,
+  isMultiplayer = false,
+  voteState = null,
+  members = [],
+  myPlayerId = null,
+  forcedLeapTargetId = null,
+  onVoteNode,
+  onForcedLeapComplete,
 }: TabletopMapSceneProps) {
   const maxRow = useMemo(() => getMapMaxRow(map), [map]);
   const completedSet = useMemo(
@@ -1092,11 +1147,38 @@ export function TabletopMapScene({
 
   const dragMovedRef = useRef(false);
   const leapRef = useRef<LeapAnimationState | null>(null);
+  const forcedLeapActiveRef = useRef(false);
   const [leaping, setLeaping] = useState(false);
+
+  // Build map of nodeId -> list of voter usernames (for co-op map route voting)
+  const { votersByNodeId, myVotedNodeId } = useMemo(() => {
+    const byNode = new Map<string, string[]>();
+    let mine: string | null = null;
+    if (
+      isMultiplayer &&
+      voteState &&
+      voteState.topic === 'map_node' &&
+      voteState.contextId === map.currentNodeId
+    ) {
+      const nameByPlayer = new Map(
+        members.map((m) => [m.playerId, m.username])
+      );
+      for (const [playerId, nodeId] of Object.entries(voteState.votes ?? {})) {
+        const list = byNode.get(nodeId) ?? [];
+        list.push(nameByPlayer.get(playerId) ?? 'Jogador');
+        byNode.set(nodeId, list);
+        if (playerId === myPlayerId) {
+          mine = nodeId;
+        }
+      }
+    }
+    return { votersByNodeId: byNode, myVotedNodeId: mine };
+  }, [isMultiplayer, voteState, map.currentNodeId, members, myPlayerId]);
 
   // Recenter smoothly on party whenever currentNode changes (after returning from a battle/event!)
   useEffect(() => {
     leapRef.current = null;
+    forcedLeapActiveRef.current = false;
     setLeaping(false);
     camTargetRef.current.desiredX = THREE.MathUtils.clamp(
       partyRestPos[0] * 0.5,
@@ -1109,6 +1191,34 @@ export function TabletopMapScene({
       PAN_MAX_Z
     );
   }, [map.currentNodeId, partyRestPos]);
+
+  // Synchronized co-op leap triggered by server vote resolution
+  useEffect(() => {
+    if (!forcedLeapTargetId) return;
+    if (leapRef.current && leapRef.current.targetNodeId === forcedLeapTargetId) {
+      return;
+    }
+    const dest = nodePositions.get(forcedLeapTargetId);
+    if (!dest) {
+      onForcedLeapComplete?.();
+      return;
+    }
+
+    onHoverNode(null);
+    forcedLeapActiveRef.current = true;
+    setLeaping(true);
+    sound.playWoodPickup();
+
+    leapRef.current = {
+      targetNodeId: forcedLeapTargetId,
+      from: [...partyRestPos],
+      to: [dest[0], dest[1], dest[2] + 0.32],
+      startedAt: performance.now(),
+      landed: false,
+      landedAt: 0,
+      completed: false,
+    };
+  }, [forcedLeapTargetId, nodePositions, partyRestPos, onHoverNode, onForcedLeapComplete]);
 
   // Handle explicit HUD camera jump commands ("Centralizar Party" / "Ver Chefe")
   useEffect(() => {
@@ -1137,10 +1247,19 @@ export function TabletopMapScene({
   const handleSelectNode = useCallback(
     (targetNode: MapNode) => {
       if (locked || leaping || !reachableIds.has(targetNode.id)) return;
+
+      // In multiplayer co-op, clicking a reachable node casts/switches the player's vote
+      if (isMultiplayer) {
+        sound.playClick();
+        onVoteNode?.(targetNode.id);
+        return;
+      }
+
       const dest = nodePositions.get(targetNode.id);
       if (!dest) return;
 
       onHoverNode(null);
+      forcedLeapActiveRef.current = false;
       setLeaping(true);
       sound.playWoodPickup();
 
@@ -1154,14 +1273,28 @@ export function TabletopMapScene({
         completed: false,
       };
     },
-    [locked, leaping, reachableIds, nodePositions, partyRestPos, onHoverNode]
+    [
+      locked,
+      leaping,
+      reachableIds,
+      isMultiplayer,
+      onVoteNode,
+      nodePositions,
+      partyRestPos,
+      onHoverNode,
+    ]
   );
 
   const handleLeapComplete = useCallback(
     (nodeId: string) => {
+      if (forcedLeapActiveRef.current) {
+        forcedLeapActiveRef.current = false;
+        onForcedLeapComplete?.();
+        return;
+      }
       onSelectNodeCommit(nodeId);
     },
-    [onSelectNodeCommit]
+    [onSelectNodeCommit, onForcedLeapComplete]
   );
 
   const act = map.act ?? 1;
@@ -1219,6 +1352,8 @@ export function TabletopMapScene({
                 dragMovedRef={dragMovedRef}
                 onHover={onHoverNode}
                 onSelect={handleSelectNode}
+                voters={votersByNodeId.get(node.id) ?? []}
+                isMyVote={myVotedNodeId === node.id}
               />
             );
           })}

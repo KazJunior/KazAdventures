@@ -21,6 +21,7 @@ import {
 import { ApiError, api } from '../services/api';
 import { useAuthStore } from '../store/authStore';
 import { useBattleStore } from '../store/battleStore';
+import { useMultiplayerStore } from '../store/multiplayerStore';
 import { sound } from '../utils/sound';
 
 const SECURITY_QUESTIONS = [
@@ -145,7 +146,15 @@ export function AuthModal() {
       sound.playVictory();
       const intent = postAuthIntent;
       closeAuthModal();
-      if (intent === 'setup' || (intent === 'play' && !activeRunSummary)) {
+      if (intent === 'create_room') {
+        void useMultiplayerStore.getState().createRoom();
+      } else if (intent === 'join_room') {
+        const code = useMultiplayerStore.getState().pendingJoinCode;
+        if (code) {
+          void useMultiplayerStore.getState().joinRoom(code);
+        }
+      } else if (intent === 'setup' || (intent === 'play' && !activeRunSummary)) {
+        useMultiplayerStore.getState().resetToSolo();
         goToPartySetup();
       }
     } catch (err) {
@@ -226,7 +235,15 @@ export function AuthModal() {
     const hasRun = Boolean(useAuthStore.getState().activeRunSummary);
     setIssuedRecoveryKey(null);
     closeAuthModal();
-    if (intent === 'setup' || (intent === 'play' && !hasRun)) {
+    if (intent === 'create_room') {
+      void useMultiplayerStore.getState().createRoom();
+    } else if (intent === 'join_room') {
+      const code = useMultiplayerStore.getState().pendingJoinCode;
+      if (code) {
+        void useMultiplayerStore.getState().joinRoom(code);
+      }
+    } else if (intent === 'setup' || (intent === 'play' && !hasRun)) {
+      useMultiplayerStore.getState().resetToSolo();
       goToPartySetup();
     }
   };

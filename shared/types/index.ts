@@ -1,10 +1,41 @@
 export type RunStatus = 'active' | 'victory' | 'defeat';
 
+export const STARTER_CLASS_IDS = [
+  'cavaleiro',
+  'arqueira',
+  'mago',
+  'curandeiro',
+] as const;
+
+export const UNLOCKABLE_CLASS_IDS = [
+  'ladino',
+  'lanceiro',
+  'berserker',
+  'bardo',
+  'necromante',
+  'alquimista',
+] as const;
+
+export const ALL_CLASS_IDS = [
+  ...STARTER_CLASS_IDS,
+  ...UNLOCKABLE_CLASS_IDS,
+] as const;
+
+export type StarterClassId = (typeof STARTER_CLASS_IDS)[number];
+export type UnlockableClassId = (typeof UNLOCKABLE_CLASS_IDS)[number];
+export type HeroClassId = (typeof ALL_CLASS_IDS)[number];
+
 export type HeroClassName =
   | 'Cavaleiro'
   | 'Curandeiro'
   | 'Arqueira'
-  | 'Mago';
+  | 'Mago'
+  | 'Ladino'
+  | 'Lanceiro'
+  | 'Berserker'
+  | 'Bardo'
+  | 'Necromante'
+  | 'Alquimista';
 
 export type BiomeName =
   | 'Floresta'
@@ -112,8 +143,16 @@ export interface AllocatedStats {
 
 export interface PartyMemberState {
   slot: number;
+  baseClassId?: HeroClassId;
   className: HeroClassName;
   name: string;
+  ownerPlayerId?: string;
+  ownerUsername?: string;
+  evolutionId?: string | null;
+  evolutionName?: string | null;
+  evolutionPassiveId?: string | null;
+  evolutionPassiveDesc?: string | null;
+  masterySkillIds?: string[];
   level: number;
   xp: number;
   xpToNext: number;
@@ -139,7 +178,10 @@ export interface PartyMemberState {
   bonusSpd?: number;
   bonusMaxHp?: number;
   bonusMaxMana?: number;
+  bonusCrit?: number;
 }
+
+export type Hero = PartyMemberState;
 
 export interface CharacterStats {
   atk: number;
@@ -214,6 +256,7 @@ export interface AuthRegisterResponse {
   user: AuthUserDTO;
   recoveryKey: string;
   legacyClaimed?: boolean;
+  unlockedClasses: HeroClassId[];
 }
 
 export interface AuthLoginRequest {
@@ -225,11 +268,13 @@ export interface AuthLoginResponse {
   token: string;
   user: AuthUserDTO;
   activeRunSummary: ActiveRunSummaryDTO | null;
+  unlockedClasses: HeroClassId[];
 }
 
 export interface AuthMeResponse {
   user: AuthUserDTO;
   activeRunSummary: ActiveRunSummaryDTO | null;
+  unlockedClasses: HeroClassId[];
 }
 
 export interface RecoveryLookupResponse {
@@ -352,4 +397,131 @@ export interface LeaderboardEntryDTO {
   gold: number;
   turnsTaken: number;
   updatedAt: string;
+}
+
+// =========================================================================
+// CO-OP MULTIPLAYER ROOMS (Pusher Channels + NeonDB)
+// =========================================================================
+
+export type RoomStatus = 'lobby' | 'in_progress' | 'finished';
+
+export type RoomVoteTopic = 'map_node' | 'event_choice' | 'area_advance';
+
+export interface RoomVoteState {
+  topic: RoomVoteTopic;
+  contextId: string;
+  votes: Record<string, string>; // playerId -> optionId
+  resolvedOptionId?: string;
+  wasTie?: boolean;
+  tiedOptions?: string[];
+}
+
+export type RoomReadyPhase =
+  | 'levelup'
+  | 'event_result'
+  | 'evolution_event'
+  | 'shop'
+  | 'campfire'
+  | 'area_cleared';
+
+export interface RoomReadyChecksState {
+  phase?: RoomReadyPhase | string;
+  readyPlayerIds?: string[];
+}
+
+export interface RoomActionPopup {
+  position: [number, number, number];
+  text: string;
+  kind: 'normal' | 'crit' | 'heal' | 'shield' | 'status' | 'xp';
+}
+
+export interface RoomActionEvent {
+  id: string;
+  actorId: string;
+  skillId?: string;
+  targetIds: string[];
+  animationType?: string;
+  vfxColor?: string;
+  shakeIntensity?: number;
+  popups?: RoomActionPopup[];
+  effectsSummary?: string;
+}
+
+export interface RoomEvolutionEventState {
+  eventId: string;
+  baseClassId: HeroClassId;
+  evolvedHeroSlots: number[];
+  supportedPlayerIds: string[];
+}
+
+export interface RoomClassUnlockedPayload {
+  classId: UnlockableClassId;
+  className: HeroClassName;
+  unlockedForUsernames: string[];
+}
+
+export interface RoomSyncState {
+  screenPhase:
+    | 'lobby'
+    | 'map'
+    | 'battle'
+    | 'event'
+    | 'event_result'
+    | 'evolution_event'
+    | 'shop'
+    | 'campfire'
+    | 'levelup'
+    | 'area_cleared'
+    | 'victory'
+    | 'defeat';
+  combatState?: Record<string, unknown> | null;
+  activeEvent?: {
+    eventId: string;
+    eventKind?: 'regular' | 'unlock' | 'evolution';
+    choiceId?: string;
+    outcomeText?: string;
+    summaryTags?: string[];
+  } | null;
+  activeUnlockEventId?: string | null;
+  unlockClassId?: UnlockableClassId | null;
+  evolutionEventState?: RoomEvolutionEventState | null;
+  lastActionEvent?: RoomActionEvent | null;
+  activeNodeId?: string | null;
+  activeNodeType?: MapNodeType | null;
+  campfireUsedByPlayerIds?: string[];
+}
+
+export interface RoomMemberDTO {
+  id: string;
+  roomId: string;
+  playerId: string;
+  username: string;
+  selectedClassesJson: HeroClassName[];
+  isReady: boolean;
+  gold: number;
+  inventoryJson: InventoryItem[];
+  relicsJson: RelicDTO[];
+  joinedAt: string;
+}
+
+export interface RoomDTO {
+  id: string;
+  code: string;
+  hostPlayerId: string;
+  status: RoomStatus;
+  runId: string | null;
+  version: number;
+  voteStateJson: RoomVoteState | null;
+  readyChecksJson: RoomReadyChecksState;
+  syncStateJson: RoomSyncState | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoomSyncResponse {
+  unchanged: boolean;
+  version: number;
+  room?: RoomDTO;
+  members?: RoomMemberDTO[];
+  run?: RunDTO | null;
 }

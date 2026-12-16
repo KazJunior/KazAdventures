@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { useFrame, type ThreeEvent } from '@react-three/fiber';
-import { Html, useGLTF } from '@react-three/drei';
+import { Html, Sparkles, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
+import { findEvolutionById } from '@shared/data/evolutions';
 import {
   AlertTriangle,
   Clock,
@@ -164,6 +165,139 @@ export function StatusBadge({ status }: { status: ActiveStatusEffect }) {
           {status.turns}
         </span>
       );
+    case 'furtividade':
+      return (
+        <span
+          title={`Furtividade (${status.turns}t): oculto de ataques únicos + +30% CRIT`}
+          className="inline-flex items-center gap-0.5 rounded bg-slate-900/95 border border-indigo-400/75 px-1 py-0.5 text-[9px] font-bold text-indigo-200"
+        >
+          Furt {status.turns}
+        </span>
+      );
+    case 'no_ar':
+      return (
+        <span
+          title="No Ar: inatingível até cair causando dano no próximo turno"
+          className="inline-flex items-center gap-0.5 rounded bg-cyan-950/95 border border-cyan-300/85 px-1 py-0.5 text-[9px] font-bold text-cyan-100"
+        >
+          Ar
+        </span>
+      );
+    case 'queimadura':
+      return (
+        <span
+          title={`Queimadura (${status.turns}t): ${6 * (status.stacks ?? 1)}% HP/t`}
+          className="inline-flex items-center gap-0.5 rounded bg-orange-950/95 border border-orange-400/85 px-1 py-0.5 text-[9px] font-bold text-orange-200"
+        >
+          <Flame className="h-2.5 w-2.5 text-orange-400" />
+          {(status.stacks ?? 1) > 1 ? `x${status.stacks}` : status.turns}
+        </span>
+      );
+    case 'deterioracao':
+      return (
+        <span
+          title={`Deterioração (${status.turns}t): 6% HP/t`}
+          className="inline-flex items-center gap-0.5 rounded bg-violet-950/95 border border-violet-400/80 px-1 py-0.5 text-[9px] font-bold text-violet-200"
+        >
+          <Skull className="h-2.5 w-2.5 text-violet-300" />
+          {status.turns}
+        </span>
+      );
+    case 'cegueira':
+      return (
+        <span
+          title={`Cegueira (${status.turns}t): 35% chance de errar`}
+          className="inline-flex items-center gap-0.5 rounded bg-zinc-900/95 border border-zinc-400/75 px-1 py-0.5 text-[9px] font-bold text-zinc-200"
+        >
+          Cego {status.turns}
+        </span>
+      );
+    case 'roubo_vida':
+      return (
+        <span
+          title={`Roubo de Vida (${status.turns}t): cura 25% do dano causado`}
+          className="inline-flex items-center gap-0.5 rounded bg-rose-950/95 border border-rose-400/75 px-1 py-0.5 text-[9px] font-bold text-rose-200"
+        >
+          <Heart className="h-2.5 w-2.5 text-rose-400" />
+          {status.turns}
+        </span>
+      );
+    case 'eco_temporal':
+      return (
+        <span
+          title={`Eco Temporal (${status.turns}t): +20% dano em habilidades`}
+          className="inline-flex items-center gap-0.5 rounded bg-indigo-950/95 border border-sky-400/80 px-1 py-0.5 text-[9px] font-bold text-sky-200"
+        >
+          <Clock className="h-2.5 w-2.5 text-sky-300" />
+          {status.turns}
+        </span>
+      );
+    case 'cura_reduzida':
+      return (
+        <span
+          title={`Cura Reduzida (${status.turns}t): -50% cura recebida`}
+          className="inline-flex items-center gap-0.5 rounded bg-rose-950/95 border border-rose-500/80 px-1 py-0.5 text-[9px] font-bold text-rose-300"
+        >
+          -Cura {status.turns}
+        </span>
+      );
+    case 'def_down':
+      return (
+        <span
+          title={`-25% DEF (${status.turns}t)`}
+          className="inline-flex items-center gap-0.5 rounded bg-amber-950/95 border border-amber-500/80 px-1 py-0.5 text-[9px] font-bold text-amber-200"
+        >
+          -DEF {status.turns}
+        </span>
+      );
+    case 'atk_up':
+    case 'coragem':
+      return (
+        <span
+          title={`${status.label} (${status.turns}t)`}
+          className="inline-flex items-center gap-0.5 rounded bg-amber-950/95 border border-amber-400/80 px-1 py-0.5 text-[9px] font-bold text-amber-200"
+        >
+          <Sword className="h-2.5 w-2.5 text-amber-300" />
+          {status.turns}
+        </span>
+      );
+    case 'enfraquecido':
+      return (
+        <span
+          title={`Enfraquecido (${status.turns}t): -20% ATK/MAG`}
+          className="inline-flex items-center gap-0.5 rounded bg-purple-950/95 border border-purple-400/75 px-1 py-0.5 text-[9px] font-bold text-purple-200"
+        >
+          -PWR {status.turns}
+        </span>
+      );
+    case 'res_up':
+      return (
+        <span
+          title={`+25% DEF/RES (${status.turns}t)`}
+          className="inline-flex items-center gap-0.5 rounded bg-emerald-950/95 border border-teal-400/75 px-1 py-0.5 text-[9px] font-bold text-teal-200"
+        >
+          <ShieldCheck className="h-2.5 w-2.5 text-teal-300" />
+          {status.turns}
+        </span>
+      );
+    case 'armadilha':
+      return (
+        <span
+          title={`Armadilha (${status.turns}t): 6% HP/t`}
+          className="inline-flex items-center gap-0.5 rounded bg-lime-950/95 border border-lime-500/75 px-1 py-0.5 text-[9px] font-bold text-lime-200"
+        >
+          Arm {status.turns}
+        </span>
+      );
+    case 'crit_up':
+      return (
+        <span
+          title={`+CRIT (${status.turns}t)`}
+          className="inline-flex items-center gap-0.5 rounded bg-amber-950/95 border border-yellow-300/85 px-1 py-0.5 text-[9px] font-bold text-yellow-200"
+        >
+          +CRIT {status.turns}
+        </span>
+      );
   }
 }
 
@@ -173,6 +307,7 @@ export interface CombatantModelProps {
   isSelected: boolean;
   isHovered: boolean;
   canTarget: boolean;
+  isOwnedByMe?: boolean;
   hideFloatingBar?: boolean;
   onSelect?: (id: string) => void;
   onHoverChange?: (id: string | null) => void;
@@ -184,7 +319,11 @@ interface ClonedMatRecord {
   baseEmissiveIntensity: number;
   baseOpacity: number;
   baseTransparent: boolean;
+  isAccentOrWeapon: boolean;
 }
+
+const ACCENT_WEAPON_REGEX =
+  /sword|blade|staff|wand|bow|spear|lance|axe|dagger|lute|harp|flask|potion|orb|gem|crystal|crown|helm|visor|shield|plume|trim|gold|metal|ring|glow|accent|emissive|cape|book|skull/i;
 
 const WHITE_COLOR = new THREE.Color('#ffffff');
 const RED_COLOR = new THREE.Color('#ef4444');
@@ -206,6 +345,7 @@ export function CombatantModel({
   isSelected,
   isHovered,
   canTarget,
+  isOwnedByMe = false,
   hideFloatingBar = false,
   onSelect,
   onHoverChange,
@@ -214,6 +354,23 @@ export function CombatantModel({
   const rootRef = useRef<THREE.Group>(null);
   const modelWrapRef = useRef<THREE.Group>(null);
   const ringRef = useRef<THREE.Mesh>(null);
+  const evoRingRef = useRef<THREE.Group>(null);
+
+  const evolutionDef = useMemo(
+    () =>
+      combatant.team === 'ally' && combatant.evolutionId
+        ? findEvolutionById(combatant.evolutionId) ?? null
+        : null,
+    [combatant.team, combatant.evolutionId]
+  );
+  const isEvolved = Boolean(evolutionDef);
+  const evoAuraHex = evolutionDef?.auraColor ?? null;
+  const evoAuraColor = useMemo(
+    () => (evoAuraHex ? new THREE.Color(evoAuraHex) : null),
+    [evoAuraHex]
+  );
+  // Evolved heroes stand slightly taller (1.08x) to convey ascended power
+  const effectiveScale = combatant.scale * (isEvolved ? 1.08 : 1);
 
   const hitFlashRef = useRef(0);
   const knockbackRef = useRef(0);
@@ -242,12 +399,18 @@ export function CombatantModel({
           const copy = m.clone();
           if ((copy as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
             const std = copy as THREE.MeshStandardMaterial;
+            const isAccentOrWeapon =
+              ACCENT_WEAPON_REGEX.test(mesh.name || '') ||
+              ACCENT_WEAPON_REGEX.test(std.name || '') ||
+              std.metalness >= 0.35 ||
+              std.emissiveIntensity > 0.05;
             records.push({
               mat: std,
               baseEmissive: std.emissive.clone(),
               baseEmissiveIntensity: std.emissiveIntensity,
               baseOpacity: std.opacity,
               baseTransparent: std.transparent,
+              isAccentOrWeapon,
             });
           }
           return copy;
@@ -260,6 +423,9 @@ export function CombatantModel({
         }
       }
     });
+    if (records.length > 0 && !records.some((r) => r.isAccentOrWeapon)) {
+      records[records.length - 1].isAccentOrWeapon = true;
+    }
     return { clonedScene: clone, matRecords: records };
   }, [scene]);
 
@@ -303,7 +469,7 @@ export function CombatantModel({
       wrap.rotation.z = THREE.MathUtils.lerp(0, dir * -1.45, p);
       wrap.position.y = THREE.MathUtils.lerp(0, -0.25, p);
       const shrink = Math.max(0.01, 1 - Math.max(0, p - 0.35) * 1.5);
-      wrap.scale.setScalar(combatant.scale * shrink);
+      wrap.scale.setScalar(effectiveScale * shrink);
 
       matRecords.forEach((r) => {
         r.mat.transparent = true;
@@ -321,9 +487,9 @@ export function CombatantModel({
     let rotY = 0;
     let rotZ = combatant.floating ? Math.sin(t * 1.8) * 0.04 : 0;
     let scaleY =
-      combatant.scale * (combatant.floating ? 1 : 1 + Math.sin(t * 2.6) * 0.025);
+      effectiveScale * (combatant.floating ? 1 : 1 + Math.sin(t * 2.6) * 0.025);
     let scaleXZ =
-      combatant.scale * (combatant.floating ? 1 : 1 - Math.sin(t * 2.6) * 0.012);
+      effectiveScale * (combatant.floating ? 1 : 1 - Math.sin(t * 2.6) * 0.012);
 
     const motion = combatant.motion;
     if (motion && now - motion.startedAt <= motion.durationMs + 40) {
@@ -351,7 +517,7 @@ export function CombatantModel({
           posZ = relZ;
           rotZ = dir * 0.28 * u;
           rotY = -dir * 0.28 * u;
-          scaleY = combatant.scale * (1 - 0.05 * u);
+          scaleY = effectiveScale * (1 - 0.05 * u);
         } else if (elapsed < 400) {
           // Explosive slash (320-340ms) + 60ms Hit-Stop freeze (340-400ms)!
           const u = Math.min(1, (elapsed - 320) / 22);
@@ -394,8 +560,8 @@ export function CombatantModel({
           posX = relX;
           posZ = relZ;
           posY = 0;
-          scaleY = combatant.scale * (0.82 + u * 0.18);
-          scaleXZ = combatant.scale * (1.16 - u * 0.16);
+          scaleY = effectiveScale * (0.82 + u * 0.18);
+          scaleXZ = effectiveScale * (1.16 - u * 0.16);
         } else {
           const u = easeInOutQuad(Math.min(1, (elapsed - 550) / Math.max(160, motion.durationMs - 550)));
           posX = relX * (1 - u);
@@ -442,12 +608,12 @@ export function CombatantModel({
         // heal_buff / shield: gentle rise & aura focus
         const p = Math.min(1, elapsed / motion.durationMs);
         posY += Math.sin(p * Math.PI) * 0.24;
-        scaleY = combatant.scale * (1 + Math.sin(p * Math.PI) * 0.05);
+        scaleY = effectiveScale * (1 + Math.sin(p * Math.PI) * 0.05);
       }
     } else if (combatant.isCharging) {
       // Menacing boss charging tremble
       posX = Math.sin(t * 36) * 0.045;
-      scaleY = combatant.scale * (1.03 + Math.sin(t * 10) * 0.03);
+      scaleY = effectiveScale * (1.03 + Math.sin(t * 10) * 0.03);
     }
 
     // 3. Apply Hit Knockback Recoil (additive so it snaps cleanly on impact!)
@@ -492,6 +658,11 @@ export function CombatantModel({
       } else if (chargeGlow > 0) {
         r.mat.emissive.copy(r.baseEmissive).lerp(CHARGE_COLOR, 0.4);
         r.mat.emissiveIntensity = Math.max(r.baseEmissiveIntensity, chargeGlow);
+      } else if (evoAuraColor && r.isAccentOrWeapon) {
+        // Subtle pulsing ascension glow on weapon / accent materials preserving low-poly colors
+        const evoPulse = 0.24 + Math.sin(t * 2.6) * 0.08;
+        r.mat.emissive.copy(r.baseEmissive).lerp(evoAuraColor, 0.52);
+        r.mat.emissiveIntensity = Math.max(r.baseEmissiveIntensity, evoPulse);
       } else {
         r.mat.emissive.copy(r.baseEmissive);
         r.mat.emissiveIntensity = r.baseEmissiveIntensity;
@@ -502,6 +673,12 @@ export function CombatantModel({
       ringRef.current.rotation.z += dt * (isHovered ? 1.8 : 0.7);
       const pulse = 1 + Math.sin(t * 5) * (isHovered ? 0.08 : 0.04);
       ringRef.current.scale.set(pulse, pulse, 1);
+    }
+
+    if (evoRingRef.current) {
+      evoRingRef.current.rotation.y += dt * 0.55;
+      const ep = 1 + Math.sin(t * 2.4) * 0.03;
+      evoRingRef.current.scale.set(ep, 1, ep);
     }
   });
 
@@ -556,7 +733,7 @@ export function CombatantModel({
     <group ref={rootRef} position={combatant.position}>
       <group
         ref={modelWrapRef}
-        scale={combatant.scale}
+        scale={effectiveScale}
         onPointerOver={handlePointerOver}
         onPointerOut={handlePointerOut}
         onClick={handleClick}
@@ -578,6 +755,66 @@ export function CombatantModel({
           </mesh>
         )}
       </group>
+
+      {/* Evolved Hero Ascension 3D Visuals: Spinning Runic Ground Ring + Rising Aura Sparkles */}
+      {!isDead && isEvolved && evoAuraHex && (
+        <>
+          <group ref={evoRingRef} position={[0, 0.038, 0]}>
+            {/* Outer luminous runic circle */}
+            <mesh rotation={[-Math.PI / 2, 0, 0]}>
+              <ringGeometry args={[0.68, 0.76, 32]} />
+              <meshBasicMaterial
+                color={evoAuraHex}
+                transparent
+                opacity={0.72}
+                side={THREE.DoubleSide}
+                depthWrite={false}
+              />
+            </mesh>
+            {/* Inner hexagonal runic sigil ring */}
+            <mesh rotation={[-Math.PI / 2, 0, Math.PI / 6]}>
+              <ringGeometry args={[0.48, 0.53, 6]} />
+              <meshBasicMaterial
+                color={evoAuraHex}
+                transparent
+                opacity={0.55}
+                side={THREE.DoubleSide}
+                depthWrite={false}
+              />
+            </mesh>
+            {/* 6 cardinal runic pips rotating around the feet */}
+            {[0, 1, 2, 3, 4, 5].map((idx) => {
+              const angle = (idx / 6) * Math.PI * 2;
+              return (
+                <mesh
+                  key={idx}
+                  position={[Math.cos(angle) * 0.72, 0.004, Math.sin(angle) * 0.72]}
+                  rotation={[-Math.PI / 2, 0, 0]}
+                >
+                  <circleGeometry args={[0.045, 6]} />
+                  <meshBasicMaterial
+                    color={evoAuraHex}
+                    transparent
+                    opacity={0.85}
+                    depthWrite={false}
+                  />
+                </mesh>
+              );
+            })}
+          </group>
+
+          {/* Discreet rising sparkles in evolution auraColor */}
+          <Sparkles
+            position={[0, 1.05, 0]}
+            count={16}
+            scale={[1.15, 1.85, 1.15]}
+            size={2.4}
+            speed={0.45}
+            opacity={0.75}
+            color={evoAuraHex}
+          />
+        </>
+      )}
 
       {/* Grounded ally ring (hidden in diorama menu/setup modes) */}
       {!isDead && !hideFloatingBar && combatant.team === 'ally' && !canTarget && (
@@ -676,28 +913,39 @@ export function CombatantModel({
             )}
 
             <div
-              className={`w-[118px] rounded-md border px-1.5 py-1 backdrop-blur-md transition-all duration-150 ${
+              className={`w-[128px] rounded-md border px-1.5 py-1 backdrop-blur-md transition-all duration-150 ${
                 isHovered && canTarget
                   ? 'border-amber-300 bg-slate-950/94 ring-1 ring-amber-300/60 shadow-[0_0_14px_rgba(251,191,36,0.35)] scale-105'
                   : isActiveTurn
                   ? 'border-emerald-300/95 bg-slate-950/92 ring-1 ring-emerald-400/50 shadow-[0_0_12px_rgba(52,211,153,0.3)] scale-[1.03]'
+                  : isOwnedByMe
+                  ? 'border-sky-400/75 bg-slate-950/82 ring-1 ring-sky-400/25 shadow-md'
                   : isSelected && combatant.team === 'enemy'
                   ? 'border-rose-400/95 bg-slate-950/90 shadow-lg'
                   : 'border-slate-700/60 bg-slate-950/64 shadow-md'
               }`}
             >
-              {/* Name in 1 truncated line */}
+              {/* Name in 1 truncated line (shows Class • @owner in Multiplayer) */}
               <div className="flex items-center justify-between gap-1 mb-0.5">
                 <span
                   className={`truncate text-[9.5px] font-bold leading-tight ${
                     combatant.team === 'ally'
                       ? isActiveTurn
                         ? 'text-emerald-200'
+                        : isOwnedByMe
+                        ? 'text-sky-200'
                         : 'text-emerald-100/90'
                       : 'text-rose-100/95'
                   }`}
+                  style={
+                    isEvolved && evoAuraHex
+                      ? { color: evoAuraHex }
+                      : undefined
+                  }
                 >
-                  {combatant.name}
+                  {combatant.team === 'ally' && combatant.ownerUsername
+                    ? `${combatant.evolutionName ?? combatant.className} • @${combatant.ownerUsername}`
+                    : combatant.evolutionName ?? combatant.name}
                 </span>
                 {combatant.isBoss ? (
                   <span className="shrink-0 rounded bg-amber-500/25 px-1 text-[7.5px] font-black text-amber-300 leading-tight">

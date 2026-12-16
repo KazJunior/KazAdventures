@@ -4,17 +4,25 @@ import {
   uuid,
   text,
   integer,
+  boolean,
   jsonb,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 import { relations } from 'drizzle-orm';
 import type {
   CharacterStats,
+  HeroClassName,
   InventoryItem,
   MapState,
   NextCombatModifiers,
   RelicDTO,
+  RoomReadyChecksState,
+  RoomStatus,
+  RoomSyncState,
+  RoomVoteState,
   StoryFlags,
+  UnlockableClassId,
 } from '../../../shared/types/index.js';
 
 export const runStatusEnum = pgEnum('run_status', [
@@ -97,9 +105,101 @@ export const runEventsLog = pgTable('run_events_log', {
     .notNull(),
 });
 
+export const rooms = pgTable('rooms', {
+  id: uuid('id').defaultRandom().primaryKey(),
+  code: text('code').notNull().unique(),
+  hostPlayerId: uuid('host_player_id')
+    .notNull()
+    .references(() => players.id, { onDelete: 'cascade' }),
+  status: text('status').$type<RoomStatus>().notNull().default('lobby'),
+  runId: uuid('run_id').references(() => runs.id, { onDelete: 'set null' }),
+  version: integer('version').notNull().default(1),
+  voteStateJson: jsonb('vote_state_json').$type<RoomVoteState | null>(),
+  readyChecksJson: jsonb('ready_checks_json')
+    .$type<RoomReadyChecksState>()
+    .notNull()
+    .default({}),
+  syncStateJson: jsonb('sync_state_json').$type<RoomSyncState | null>(),
+  createdAt: timestamp('created_at', { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true })
+    .defaultNow()
+    .notNull(),
+});
+
+export const roomMembers = pgTable(
+  'room_members',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    roomId: uuid('room_id')
+      .notNull()
+      .references(() => rooms.id, { onDelete: 'cascade' }),
+    playerId: uuid('player_id')
+      .notNull()
+      .references(() => players.id, { onDelete: 'cascade' }),
+    username: text('username').notNull(),
+    selectedClassesJson: jsonb('selected_classes_json')
+      .$type<HeroClassName[]>()
+      .notNull()
+      .default([]),
+    isReady: boolean('is_ready').notNull().default(false),
+    gold: integer('gold').notNull().default(30),
+    inventoryJson: jsonb('inventory_json')
+      .$type<InventoryItem[]>()
+      .notNull()
+      .default([]),
+    relicsJson: jsonb('relics_json')
+      .$type<RelicDTO[]>()
+      .notNull()
+      .default([]),
+    joinedAt: timestamp('joined_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => ({
+    roomPlayerUnique: uniqueIndex('room_members_room_player_idx').on(
+      table.roomId,
+      table.playerId
+    ),
+  })
+);
+
+export const playerUnlockedClasses = pgTable(
+  'player_unlocked_classes',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    playerId: uuid('player_id')
+      .notNull()
+      .references(() => players.id, { onDelete: 'cascade' }),
+    classId: text('class_id').$type<UnlockableClassId>().notNull(),
+    unlockedAt: timestamp('unlocked_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => ({
+    playerClassUnique: uniqueIndex(
+      'player_unlocked_classes_player_class_idx'
+    ).on(table.playerId, table.classId),
+  })
+);
+
 export const playersRelations = relations(players, ({ many }) => ({
   runs: many(runs),
+  hostedRooms: many(rooms),
+  roomMemberships: many(roomMembers),
+  unlockedClasses: many(playerUnlockedClasses),
 }));
+
+export const playerUnlockedClassesRelations = relations(
+  playerUnlockedClasses,
+  ({ one }) => ({
+    player: one(players, {
+      fields: [playerUnlockedClasses.playerId],
+      references: [players.id],
+    }),
+  })
+);
 
 export const runsRelations = relations(runs, ({ one, many }) => ({
   player: one(players, {
@@ -116,6 +216,32 @@ export const runEventsLogRelations = relations(runEventsLog, ({ one }) => ({
   }),
 }));
 
+export const roomsRelations = relations(rooms, ({ one, many }) => ({
+  hostPlayer: one(players, {
+    fields: [rooms.hostPlayerId],
+    references: [players.id],
+  }),
+  run: one(runs, {
+    fields: [rooms.runId],
+    references: [runs.id],
+  }),
+  members: many(roomMembers),
+}));
+
+export const roomMembersRelations = relations(roomMembers, ({ one }) => ({
+  room: one(rooms, {
+    fields: [roomMembers.roomId],
+    references: [rooms.id],
+  }),
+  player: one(players, {
+    fields: [roomMembers.playerId],
+    references: [players.id],
+  }),
+}));
+
 export type PlayerRow = typeof players.$inferSelect;
 export type RunRow = typeof runs.$inferSelect;
 export type RunEventLogRow = typeof runEventsLog.$inferSelect;
+export type RoomRow = typeof rooms.$inferSelect;
+export type RoomMemberRow = typeof roomMembers.$inferSelect;
+export type PlayerUnlockedClassRow = typeof playerUnlockedClasses.$inferSelect;

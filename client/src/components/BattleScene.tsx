@@ -4,12 +4,14 @@ import { Html, Sparkles, useGLTF } from '@react-three/drei';
 import * as THREE from 'three';
 import type { HeroClassName } from '@shared/types';
 import { getAreaConfig } from '@shared/data/areas';
-import { getClassMeta } from '../data/gameData';
+import { findEvolutionById } from '@shared/data/evolutions';
+import { getClassMeta, resolveRenderableHeroModelPath } from '../data/gameData';
 import {
   useBattleStore,
   type BattleCombatant,
   type DamagePopup,
 } from '../store/battleStore';
+import { useMultiplayerStore } from '../store/multiplayerStore';
 import { CombatantModel } from './CombatantModel';
 import { AttackVFX } from './AttackVFX';
 
@@ -23,6 +25,12 @@ const MODEL_PATHS = [
   '/models/hero_curandeiro.glb',
   '/models/hero_arqueiro.glb',
   '/models/hero_mago.glb',
+  '/models/hero_ladino.glb',
+  '/models/hero_lanceiro.glb',
+  '/models/hero_berserker.glb',
+  '/models/hero_bardo.glb',
+  '/models/hero_necromante.glb',
+  '/models/hero_alquimista.glb',
   '/models/enemy_pedrinha.glb',
   '/models/enemy_fada.glb',
   '/models/enemy_rato.glb',
@@ -167,6 +175,8 @@ function ArenaFloresta() {
 
 const GOLD_BLESS_COLOR = new THREE.Color('#fbbf24');
 const FALLEN_DIM_COLOR = new THREE.Color('#1e293b');
+const CAMPFIRE_ACCENT_REGEX =
+  /sword|blade|staff|wand|bow|spear|lance|axe|dagger|lute|harp|flask|potion|orb|gem|crystal|crown|helm|visor|shield|plume|trim|gold|metal|ring|glow|accent|emissive|cape|book|skull/i;
 
 function CampfireSeatedHero({
   hero,
@@ -182,6 +192,18 @@ function CampfireSeatedHero({
   const { scene } = useGLTF(hero.modelPath);
   const wrapRef = useRef<THREE.Group>(null);
   const auraRef = useRef<THREE.Mesh>(null);
+  const evoRingRef = useRef<THREE.Group>(null);
+
+  const evolutionDef = useMemo(
+    () => (hero.evolutionId ? findEvolutionById(hero.evolutionId) ?? null : null),
+    [hero.evolutionId]
+  );
+  const isEvolved = Boolean(evolutionDef);
+  const evoAuraHex = evolutionDef?.auraColor ?? null;
+  const evoAuraColor = useMemo(
+    () => (evoAuraHex ? new THREE.Color(evoAuraHex) : null),
+    [evoAuraHex]
+  );
 
   const { clonedScene, matRecords } = useMemo(() => {
     const clone = scene.clone(true);
@@ -190,6 +212,7 @@ function CampfireSeatedHero({
       baseEmissive: THREE.Color;
       baseEmissiveIntensity: number;
       baseColor: THREE.Color;
+      isAccentOrWeapon: boolean;
     }> = [];
     clone.traverse((child) => {
       if ((child as THREE.Mesh).isMesh) {
@@ -200,11 +223,17 @@ function CampfireSeatedHero({
           const copy = m.clone();
           if ((copy as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
             const std = copy as THREE.MeshStandardMaterial;
+            const isAccentOrWeapon =
+              CAMPFIRE_ACCENT_REGEX.test(mesh.name || '') ||
+              CAMPFIRE_ACCENT_REGEX.test(std.name || '') ||
+              std.metalness >= 0.35 ||
+              std.emissiveIntensity > 0.05;
             records.push({
               mat: std,
               baseEmissive: std.emissive.clone(),
               baseEmissiveIntensity: std.emissiveIntensity,
               baseColor: std.color.clone(),
+              isAccentOrWeapon,
             });
           }
           return copy;
@@ -216,6 +245,9 @@ function CampfireSeatedHero({
         }
       }
     });
+    if (records.length > 0 && !records.some((r) => r.isAccentOrWeapon)) {
+      records[records.length - 1].isAccentOrWeapon = true;
+    }
     return { clonedScene: clone, matRecords: records };
   }, [scene]);
 
@@ -228,8 +260,10 @@ function CampfireSeatedHero({
   // Hero forward is +X -> rotate Y by atan2(-dz, dx) so hero faces the campfire at [0, 0.4, 0]
   const yawToFire = Math.atan2(-(0 - seatPosition[2]), 0 - seatPosition[0]);
   const isFallen = hero.hp <= 0;
+  const seatScale = 0.96 * (isEvolved ? 1.08 : 1);
 
-  useFrame((state) => {
+  useFrame((state, delta) => {
+    const dt = Math.min(delta, 0.05);
     const t = state.clock.elapsedTime + seatIndex * 1.4;
     const wrap = wrapRef.current;
     if (wrap) {
@@ -243,7 +277,7 @@ function CampfireSeatedHero({
         const breath = Math.sin(t * 1.8) * 0.022;
         wrap.position.set(0, Math.sin(t * 1.8) * 0.015, 0);
         wrap.rotation.set(0, 0, -0.07 + Math.sin(t * 1.2) * 0.02);
-        wrap.scale.set(0.96, 0.96 * (1 + breath), 0.96);
+        wrap.scale.set(seatScale, seatScale * (1 + breath), seatScale);
       }
     }
 
@@ -267,12 +301,21 @@ function CampfireSeatedHero({
           r.baseEmissiveIntensity,
           blessPulse * 1.75
         );
+      } else if (evoAuraColor && r.isAccentOrWeapon) {
+        const evoPulse = 0.22 + Math.sin(t * 2.2) * 0.07;
+        r.mat.color.copy(r.baseColor);
+        r.mat.emissive.copy(r.baseEmissive).lerp(evoAuraColor, 0.48);
+        r.mat.emissiveIntensity = Math.max(r.baseEmissiveIntensity, evoPulse);
       } else {
         r.mat.color.copy(r.baseColor);
         r.mat.emissive.copy(r.baseEmissive);
         r.mat.emissiveIntensity = r.baseEmissiveIntensity;
       }
     });
+
+    if (evoRingRef.current) {
+      evoRingRef.current.rotation.y += dt * 0.45;
+    }
 
     if (auraRef.current) {
       auraRef.current.visible = blessPulse > 0.02 && !isFallen;
@@ -293,6 +336,44 @@ function CampfireSeatedHero({
       <group ref={wrapRef}>
         <primitive object={clonedScene} />
       </group>
+
+      {/* Evolved Hero Runic Ground Ring + Rising Sparkles at the Campfire */}
+      {!isFallen && isEvolved && evoAuraHex && (
+        <>
+          <group ref={evoRingRef} position={[0, -0.31, 0]}>
+            <mesh rotation={[-Math.PI / 2, 0, 0]}>
+              <ringGeometry args={[0.62, 0.7, 28]} />
+              <meshBasicMaterial
+                color={evoAuraHex}
+                transparent
+                opacity={0.62}
+                side={THREE.DoubleSide}
+                depthWrite={false}
+              />
+            </mesh>
+            <mesh rotation={[-Math.PI / 2, 0, Math.PI / 6]}>
+              <ringGeometry args={[0.44, 0.49, 6]} />
+              <meshBasicMaterial
+                color={evoAuraHex}
+                transparent
+                opacity={0.48}
+                side={THREE.DoubleSide}
+                depthWrite={false}
+              />
+            </mesh>
+          </group>
+          <Sparkles
+            position={[0, 0.95, 0]}
+            count={14}
+            scale={[1.05, 1.7, 1.05]}
+            size={2.1}
+            speed={0.38}
+            opacity={0.7}
+            color={evoAuraHex}
+          />
+        </>
+      )}
+
       {/* Rising translucent golden light pillar on campfire action */}
       <mesh ref={auraRef} position={[0, 1.05, 0]} visible={false}>
         <cylinderGeometry args={[0.45, 0.62, 2.3, 14, 1, true]} />
@@ -311,9 +392,11 @@ function CampfireSeatedHero({
 function CampfireDiorama({
   allies,
   blessingAt,
+  blessingOwnerId,
 }: {
   allies: BattleCombatant[];
   blessingAt: number;
+  blessingOwnerId: string | null;
 }) {
   const { scene } = useGLTF('/models/arena_fogueira.glb');
   const fireLightRef = useRef<THREE.PointLight>(null);
@@ -426,13 +509,17 @@ function CampfireDiorama({
       {/* Party heroes seated around the campfire */}
       {allies.slice(0, 4).map((hero, idx) => {
         const sIdx = seatIndices[idx] ?? idx;
+        const heroBlessingAt =
+          !blessingOwnerId || hero.ownerPlayerId === blessingOwnerId
+            ? blessingAt
+            : 0;
         return (
           <CampfireSeatedHero
             key={hero.id}
             hero={hero}
             seatPosition={CAMPFIRE_SEATS[sIdx]}
             seatIndex={sIdx}
-            blessingAt={blessingAt}
+            blessingAt={heroBlessingAt}
           />
         );
       })}
@@ -506,12 +593,17 @@ function VfxPruner() {
 }
 
 const PREVIEW_PROGRESSION = {
+  evolutionId: null as string | null,
+  evolutionName: null as string | null,
+  evolutionPassiveId: null as string | null,
+  evolutionPassiveDesc: null as string | null,
   level: 1,
   xp: 0,
   xpToNext: 30,
   unspentStatPoints: 0,
   allocatedStats: { vit: 0, str: 0, int: 0, fort: 0, agi: 0 },
   unlockedSkillIds: [] as string[],
+  masterySkillIds: [] as string[],
   upgradedSkillIds: [] as string[],
   pendingSkillMilestones: [] as number[],
   eventBonuses: { atk: 0, mag: 0, def: 0, res: 0, spd: 0, crit: 0 },
@@ -781,22 +873,29 @@ const SETUP_SHOWCASE_SLOTS: Record<number, Array<[number, number, number]>> = {
 };
 
 function buildSetupPreviewActors(
-  classes: HeroClassName[]
-): BattleCombatant[] {
-  const count = Math.min(4, classes.length);
+  entries: Array<{
+    className: HeroClassName;
+    ownerUsername?: string;
+    ownerColor?: string;
+  }>
+): Array<BattleCombatant & { lobbyOwnerColor?: string }> {
+  const count = Math.min(4, entries.length);
   if (count === 0) return [];
   const slots = SETUP_SHOWCASE_SLOTS[count] ?? SETUP_SHOWCASE_SLOTS[4];
 
-  return classes.slice(0, 4).map((cls, idx) => {
+  return entries.slice(0, 4).map((entry, idx) => {
+    const cls = entry.className;
     const meta = getClassMeta(cls);
     return {
       ...PREVIEW_PROGRESSION,
-      id: `setup-hero-${idx}-${cls}`,
+      id: `setup-hero-${idx}-${cls}-${entry.ownerUsername ?? 'solo'}`,
       name: cls,
       className: cls,
+      ownerUsername: entry.ownerUsername,
+      lobbyOwnerColor: entry.ownerColor,
       title: meta.title,
       team: 'ally',
-      modelPath: meta.modelPath,
+      modelPath: resolveRenderableHeroModelPath(cls),
       position: slots[idx] ?? slots[0],
       hp: meta.base.hp,
       maxHp: meta.base.hp,
@@ -826,6 +925,8 @@ function buildSetupPreviewActors(
   });
 }
 
+const LOBBY_OWNER_COLORS = ['#34d399', '#38bdf8', '#fbbf24', '#e879f9'];
+
 export interface BattleSceneProps {
   mode: BattleSceneMode;
 }
@@ -833,7 +934,15 @@ export interface BattleSceneProps {
 export function BattleScene({ mode }: BattleSceneProps) {
   const run = useBattleStore((s) => s.run);
   const screen = useBattleStore((s) => s.screen);
+  const screenPhase = useBattleStore((s) => s.screenPhase);
   const campfireBlessingAt = useBattleStore((s) => s.campfireBlessingAt);
+  const campfireBlessingOwnerId = useBattleStore(
+    (s) => s.campfireBlessingOwnerId
+  );
+  const mpMode = useMultiplayerStore((s) => s.mode);
+  const mpMembers = useMultiplayerStore((s) => s.members);
+  const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
+  const mpIsHost = useMultiplayerStore((s) => s.isHost);
   const areaTheme = getAreaConfig(
     mode === 'battle' ? run?.currentAct ?? 1 : 1
   );
@@ -854,22 +963,56 @@ export function BattleScene({ mode }: BattleSceneProps) {
   const isBattle = mode === 'battle';
   const hideBars = mode !== 'battle';
 
+  const activeHeroUnit = allies.find((a) => a.id === activeCombatantId);
+  const canControlActiveHero =
+    mpMode !== 'multiplayer' ||
+    Boolean(
+      activeHeroUnit &&
+        (activeHeroUnit.ownerPlayerId
+          ? activeHeroUnit.ownerPlayerId === myPlayerId
+          : mpIsHost)
+    );
+
   const canTargetEnemy =
     isBattle &&
     screen === 'combat' &&
+    canControlActiveHero &&
     ((phase === 'SELECT_TARGET' && pendingTargetTeam === 'enemy') ||
       phase === 'PLAYER_TURN' ||
       phase === 'SELECT_SKILL');
   const canTargetAlly =
     isBattle &&
     screen === 'combat' &&
+    canControlActiveHero &&
     phase === 'SELECT_TARGET' &&
     pendingTargetTeam === 'ally';
 
-  const setupActors = useMemo(
-    () => (mode === 'setup' ? buildSetupPreviewActors(setupPartyClasses) : []),
-    [mode, setupPartyClasses]
-  );
+  const isLobbyShowcase = mode === 'setup' && screenPhase === 'lobby';
+
+  const setupActors = useMemo(() => {
+    if (mode !== 'setup') return [];
+    if (isLobbyShowcase) {
+      const entries: Array<{
+        className: HeroClassName;
+        ownerUsername?: string;
+        ownerColor?: string;
+      }> = [];
+      mpMembers.forEach((member, mIdx) => {
+        const color = LOBBY_OWNER_COLORS[mIdx % LOBBY_OWNER_COLORS.length];
+        for (const cls of member.selectedClassesJson ?? []) {
+          entries.push({
+            className: cls,
+            ownerUsername: member.username,
+            ownerColor: color,
+          });
+        }
+      });
+      return buildSetupPreviewActors(entries);
+    }
+    return buildSetupPreviewActors(
+      setupPartyClasses.map((className) => ({ className }))
+    );
+  }, [mode, isLobbyShowcase, mpMembers, setupPartyClasses]);
 
   const activeAllies =
     mode === 'menu'
@@ -914,7 +1057,11 @@ export function BattleScene({ mode }: BattleSceneProps) {
 
         {isCampfire ? (
           <Suspense fallback={null}>
-            <CampfireDiorama allies={allies} blessingAt={campfireBlessingAt} />
+            <CampfireDiorama
+              allies={allies}
+              blessingAt={campfireBlessingAt}
+              blessingOwnerId={campfireBlessingOwnerId}
+            />
           </Suspense>
         ) : (
           <>
@@ -966,23 +1113,55 @@ export function BattleScene({ mode }: BattleSceneProps) {
             <Suspense fallback={null}>
               <ArenaFloresta />
 
-              {activeAllies.map((ally) => (
-                <CombatantModel
-                  key={ally.id}
-                  combatant={ally}
-                  isActiveTurn={
-                    isBattle &&
-                    screen === 'combat' &&
-                    ally.id === activeCombatantId
-                  }
-                  isSelected={false}
-                  isHovered={isBattle && ally.id === hoveredTargetId}
-                  canTarget={canTargetAlly}
-                  hideFloatingBar={hideBars}
-                  onSelect={(id) => void selectTarget(id)}
-                  onHoverChange={setHoveredTarget}
-                />
-              ))}
+              {activeAllies.map((ally) => {
+                const lobbyColor = (
+                  ally as BattleCombatant & { lobbyOwnerColor?: string }
+                ).lobbyOwnerColor;
+                return (
+                  <group key={ally.id}>
+                    <CombatantModel
+                      combatant={ally}
+                      isActiveTurn={
+                        isBattle &&
+                        screen === 'combat' &&
+                        ally.id === activeCombatantId
+                      }
+                      isSelected={false}
+                      isHovered={isBattle && ally.id === hoveredTargetId}
+                      canTarget={canTargetAlly}
+                      isOwnedByMe={
+                        isBattle &&
+                        mpMode === 'multiplayer' &&
+                        Boolean(myPlayerId && ally.ownerPlayerId === myPlayerId)
+                      }
+                      hideFloatingBar={hideBars}
+                      onSelect={(id) => void selectTarget(id)}
+                      onHoverChange={setHoveredTarget}
+                    />
+                    {isLobbyShowcase && ally.ownerUsername && (
+                      <Html
+                        position={[
+                          ally.position[0],
+                          ally.hudHeight + 0.2,
+                          ally.position[2],
+                        ]}
+                        center
+                        zIndexRange={[8, 0]}
+                      >
+                        <div
+                          className="pointer-events-none whitespace-nowrap rounded-full border bg-slate-950/88 px-2.5 py-0.5 text-[10px] font-extrabold shadow-lg backdrop-blur-md"
+                          style={{
+                            borderColor: lobbyColor ?? '#34d399',
+                            color: lobbyColor ?? '#a7f3d0',
+                          }}
+                        >
+                          @{ally.ownerUsername} • {ally.className}
+                        </div>
+                      </Html>
+                    )}
+                  </group>
+                );
+              })}
 
               {activeEnemies.map((enemy) => (
                 <CombatantModel

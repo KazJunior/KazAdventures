@@ -18,6 +18,7 @@ export type SharedSkillAnimationType =
   | 'shield';
 
 export type SharedStatusEffectType =
+  // Original 14 statuses
   | 'provocar'
   | 'veneno'
   | 'sangramento'
@@ -31,11 +32,28 @@ export type SharedStatusEffectType =
   | 'guardiao'
   | 'regeneracao'
   | 'lento'
-  | 'zelo';
+  | 'zelo'
+  // Expanded statuses for 10 classes + 20 evolutions
+  | 'furtividade'
+  | 'no_ar'
+  | 'queimadura'
+  | 'deterioracao'
+  | 'cegueira'
+  | 'roubo_vida'
+  | 'eco_temporal'
+  | 'cura_reduzida'
+  | 'def_down'
+  | 'atk_up'
+  | 'coragem'
+  | 'enfraquecido'
+  | 'res_up'
+  | 'armadilha'
+  | 'crit_up';
 
-export interface UnlockableMilestoneSkill {
+export type SharedSkillElement = 'fire' | 'ice' | 'lightning' | 'tri';
+
+export interface SharedCombatSkill {
   id: string;
-  className: HeroClassName;
   name: string;
   manaCost: number;
   cooldown: number;
@@ -43,23 +61,53 @@ export interface UnlockableMilestoneSkill {
   damageType: 'physical' | 'magic' | 'support';
   animationType: SharedSkillAnimationType;
   powerMultiplier: number;
-  // Special milestone mechanics
-  shieldFromDefMult?: number;        // Cavaleiro: Baluarte Inabalável (1.6x DEF)
-  selfHealMaxHpPct?: number;         // Cavaleiro: Juramento do Guardião (20% HP máx)
-  executeBonus?: number;             // Arqueira: Tiro de Execução (+45% & ignora Escudo se <40% HP ou Veneno/Sangramento)
-  dispelsOneBuff?: boolean;          // Mago: Dreno Etéreo (remove 1 buff)
-  manaRestoreOnCast?: number;        // Mago: Dreno Etéreo (+2 Mana) / Curandeiro: Bênção do Zelo (+2 Mana ao alvo)
-  selfLifestealPct?: number;         // Mago: Dreno Etéreo (cura 30% do dano)
-  manaRestoreOnKill?: number;        // Mago: Singularidade Arcana (+3 Mana se abater)
-  hexBonusDamagePct?: number;        // Mago: Ruptura Elemental (+35% se alvo tiver Hex)
-  hexExtraStatus?: SharedStatusEffectType; // Mago: Ruptura Elemental (-30% SPD / 'lento' por 2t)
-  shieldLowestAllyFromDmgPct?: number; // Curandeiro: Lança de Luz (Escudo = 50% do dano no aliado com menor HP)
-  healMultiplier?: number;           // Curandeiro: Prece da Alvorada (1.35x MAG)
-  cleanseAllDebuffs?: boolean;       // Curandeiro: Prece da Alvorada
+  element?: SharedSkillElement;
+  bonusCritChance?: number;
+  ignoreDefPct?: number;
+  ignoreResPct?: number;
+  ignoreShield?: boolean;
+  breaksShield?: boolean;
+  vengeanceBonus?: number;
+  stealthOrBleedBonus?: number;
+  missingHpDamageRatio?: number;
+  bonusPerDebuffPct?: number;
+  executeBonus?: number;
+  hexBonusDamagePct?: number;
+  hexExtraStatus?: SharedStatusEffectType;
+  detonateDots?: boolean;
+  selfHpCostPct?: number;
+  jumpDelay?: boolean;
+  healMultiplier?: number;
+  healMaxHpPct?: number;
+  reviveHpPct?: number;
+  selfHealMaxHpPct?: number;
+  cleanseDebuff?: boolean;
+  cleanseAllDebuffs?: boolean;
+  dispelsOneBuff?: boolean;
+  shieldFromMaxHpPct?: number;
+  shieldFromMagMult?: number;
+  shieldFromDefMult?: number;
+  shieldLowestAllyFromDmgPct?: number;
+  selfLifestealPct?: number;
+  lifestealTeamPct?: number;
+  manaRestoreOnCast?: number;
+  manaRestoreOnKill?: number;
+  reduceOwnCooldowns?: number;
   appliesStatus?: SharedStatusEffectType;
+  appliesStatusChance?: number;
+  secondaryStatus?: SharedStatusEffectType;
+  selfStatus?: SharedStatusEffectType;
   statusTurns?: number;
+  counterAtkMult?: number;
+  isMilestone?: boolean;
+  isEvolutionSkill?: boolean;
+  upgradeLevel?: number;
   vfxColor: string;
   description: string;
+}
+
+export interface UnlockableMilestoneSkill extends SharedCombatSkill {
+  className: HeroClassName;
 }
 
 export const UNLOCKABLE_SKILLS_BY_CLASS: Record<
@@ -268,6 +316,321 @@ export const UNLOCKABLE_SKILLS_BY_CLASS: Record<
       vfxColor: '#34d399',
       description:
         'Cura todos os aliados em 1.05x MAG, remove debuffs negativos e aplica Regeneração (10% HP/turno por 2 turnos).',
+    },
+  ],
+  Ladino: [
+    {
+      id: 'po_cegante',
+      className: 'Ladino',
+      name: 'Pó Cegante',
+      manaCost: 2,
+      cooldown: 2,
+      targetType: 'all_enemies',
+      damageType: 'physical',
+      animationType: 'melee_slash',
+      powerMultiplier: 0.65,
+      appliesStatus: 'cegueira',
+      statusTurns: 2,
+      vfxColor: '#94a3b8',
+      description:
+        '0.65x ATK em todos os inimigos e aplica Cegueira (35% de chance de errar) por 2 turnos.',
+    },
+    {
+      id: 'danca_adagas',
+      className: 'Ladino',
+      name: 'Dança das Adagas',
+      manaCost: 3,
+      cooldown: 3,
+      targetType: 'all_enemies',
+      damageType: 'physical',
+      animationType: 'melee_slash',
+      powerMultiplier: 0.75,
+      bonusCritChance: 0.15,
+      appliesStatus: 'sangramento',
+      statusTurns: 2,
+      vfxColor: '#f43f5e',
+      description:
+        '0.75x ATK em todos os inimigos (+15% CRIT) aplicando Sangramento por 2 turnos.',
+    },
+    {
+      id: 'passo_fantasma',
+      className: 'Ladino',
+      name: 'Passo Fantasma',
+      manaCost: 3,
+      cooldown: 3,
+      targetType: 'single_enemy',
+      damageType: 'physical',
+      animationType: 'melee_slash',
+      powerMultiplier: 1.5,
+      ignoreDefPct: 0.35,
+      selfStatus: 'furtividade',
+      statusTurns: 1,
+      vfxColor: '#6366f1',
+      description:
+        '1.5x ATK ignorando 35% DEF e entra em Furtividade por 1 turno após o golpe.',
+    },
+  ],
+  Lanceiro: [
+    {
+      id: 'lanca_trovao',
+      className: 'Lanceiro',
+      name: 'Lança do Trovão',
+      manaCost: 3,
+      cooldown: 2,
+      targetType: 'single_enemy',
+      damageType: 'physical',
+      animationType: 'melee_slash',
+      powerMultiplier: 1.5,
+      ignoreDefPct: 0.3,
+      appliesStatus: 'lento',
+      statusTurns: 2,
+      vfxColor: '#38bdf8',
+      description:
+        '1.5x ATK ignorando 30% DEF e aplica Lento (-30% SPD) por 2 turnos.',
+    },
+    {
+      id: 'formacao_aco',
+      className: 'Lanceiro',
+      name: 'Formação de Aço',
+      manaCost: 3,
+      cooldown: 3,
+      targetType: 'all_allies',
+      damageType: 'support',
+      animationType: 'shield',
+      powerMultiplier: 0,
+      shieldFromDefMult: 1.0,
+      appliesStatus: 'def_up',
+      statusTurns: 2,
+      vfxColor: '#60a5fa',
+      description:
+        'Concede Escudo igual a 1.0x DEF e +30% DEF para toda a equipe por 2 turnos.',
+    },
+    {
+      id: 'empalamento_cruel',
+      className: 'Lanceiro',
+      name: 'Empalamento Cruel',
+      manaCost: 3,
+      cooldown: 3,
+      targetType: 'single_enemy',
+      damageType: 'physical',
+      animationType: 'melee_slash',
+      powerMultiplier: 1.45,
+      breaksShield: true,
+      appliesStatus: 'sangramento',
+      statusTurns: 2,
+      vfxColor: '#ef4444',
+      description:
+        'Destrói Escudo, causa 1.45x ATK e aplica Sangramento por 2 turnos.',
+    },
+  ],
+  Berserker: [
+    {
+      id: 'frenesi_incontrolavel',
+      className: 'Berserker',
+      name: 'Frenesi Incontrolável',
+      manaCost: 2,
+      cooldown: 3,
+      targetType: 'self',
+      damageType: 'support',
+      animationType: 'heal_buff',
+      powerMultiplier: 0,
+      selfHpCostPct: 0.1,
+      appliesStatus: 'zelo',
+      secondaryStatus: 'roubo_vida',
+      statusTurns: 2,
+      vfxColor: '#dc2626',
+      description:
+        'Sacrifica 10% do HP atual para ganhar Zelo (+30% ATK/MAG, +4 SPD) e Roubo de Vida 25% por 2 turnos.',
+    },
+    {
+      id: 'golpe_catastrofico',
+      className: 'Berserker',
+      name: 'Golpe Catastrófico',
+      manaCost: 4,
+      cooldown: 3,
+      targetType: 'all_enemies',
+      damageType: 'physical',
+      animationType: 'heavy_slam',
+      powerMultiplier: 0.85,
+      appliesStatus: 'def_down',
+      statusTurns: 2,
+      vfxColor: '#ea580c',
+      description:
+        '0.85x ATK em todos os inimigos reduzindo a DEF deles em 25% por 2 turnos.',
+    },
+    {
+      id: 'corte_carniceiro',
+      className: 'Berserker',
+      name: 'Corte do Carniceiro',
+      manaCost: 3,
+      cooldown: 2,
+      targetType: 'single_enemy',
+      damageType: 'physical',
+      animationType: 'melee_slash',
+      powerMultiplier: 1.55,
+      selfLifestealPct: 0.35,
+      appliesStatus: 'cura_reduzida',
+      statusTurns: 2,
+      vfxColor: '#b91c1c',
+      description:
+        '1.55x ATK, cura 35% do dano causado e aplica Cura Reduzida (-50% cura) por 2 turnos.',
+    },
+  ],
+  Bardo: [
+    {
+      id: 'hino_renovacao',
+      className: 'Bardo',
+      name: 'Hino da Renovação',
+      manaCost: 3,
+      cooldown: 3,
+      targetType: 'all_allies',
+      damageType: 'support',
+      animationType: 'heal_buff',
+      powerMultiplier: 0,
+      healMultiplier: 0.85,
+      cleanseDebuff: true,
+      appliesStatus: 'regeneracao',
+      statusTurns: 2,
+      vfxColor: '#34d399',
+      description:
+        'Cura toda a equipe em 0.85x MAG, remove 1 debuff e aplica Regeneração por 2 turnos.',
+    },
+    {
+      id: 'aria_cortante',
+      className: 'Bardo',
+      name: 'Ária Cortante',
+      manaCost: 3,
+      cooldown: 2,
+      targetType: 'all_enemies',
+      damageType: 'magic',
+      animationType: 'magic_aoe',
+      powerMultiplier: 0.75,
+      appliesStatus: 'marcado',
+      statusTurns: 2,
+      vfxColor: '#ec4899',
+      description:
+        '0.75x MAG em todos os inimigos e aplica Marcado (+30% dano recebido) por 2 turnos.',
+    },
+    {
+      id: 'marcha_veloz',
+      className: 'Bardo',
+      name: 'Marcha Veloz',
+      manaCost: 2,
+      cooldown: 3,
+      targetType: 'all_allies',
+      damageType: 'support',
+      animationType: 'heal_buff',
+      powerMultiplier: 0,
+      manaRestoreOnCast: 1,
+      appliesStatus: 'zelo',
+      statusTurns: 2,
+      vfxColor: '#f59e0b',
+      description:
+        'Concede Zelo (+30% ATK/MAG, +4 SPD) por 2 turnos e +1 Mana para toda a equipe.',
+    },
+  ],
+  Necromante: [
+    {
+      id: 'grilhoes_osseo',
+      className: 'Necromante',
+      name: 'Grilhões Ósseos',
+      manaCost: 2,
+      cooldown: 2,
+      targetType: 'single_enemy',
+      damageType: 'magic',
+      animationType: 'magic_bolt',
+      powerMultiplier: 1.25,
+      appliesStatus: 'lento',
+      secondaryStatus: 'cura_reduzida',
+      statusTurns: 2,
+      vfxColor: '#a855f7',
+      description:
+        '1.25x MAG e aplica Lento (-30% SPD) e Cura Reduzida (-50% cura) por 2 turnos.',
+    },
+    {
+      id: 'pacto_sombras',
+      className: 'Necromante',
+      name: 'Pacto das Sombras',
+      manaCost: 2,
+      cooldown: 3,
+      targetType: 'self',
+      damageType: 'support',
+      animationType: 'shield',
+      powerMultiplier: 0,
+      shieldFromMagMult: 1.25,
+      manaRestoreOnCast: 3,
+      vfxColor: '#7c3aed',
+      description:
+        'Ganha Escudo igual a 1.25x MAG por 2 turnos e recupera +3 de Mana imediatamente.',
+    },
+    {
+      id: 'nevoa_cadaverica',
+      className: 'Necromante',
+      name: 'Névoa Cadavérica',
+      manaCost: 4,
+      cooldown: 3,
+      targetType: 'all_enemies',
+      damageType: 'magic',
+      animationType: 'magic_aoe',
+      powerMultiplier: 0.7,
+      appliesStatus: 'deterioracao',
+      secondaryStatus: 'hex',
+      statusTurns: 2,
+      vfxColor: '#4c1d95',
+      description:
+        '0.7x MAG em todos os inimigos aplicando Deterioração (6% HP/t) e Hex (-25% DEF/RES) por 2 turnos.',
+    },
+  ],
+  Alquimista: [
+    {
+      id: 'elixir_volatil',
+      className: 'Alquimista',
+      name: 'Elixir Volátil',
+      manaCost: 3,
+      cooldown: 2,
+      targetType: 'single_enemy',
+      damageType: 'magic',
+      animationType: 'magic_bolt',
+      powerMultiplier: 1.4,
+      appliesStatus: 'queimadura',
+      secondaryStatus: 'cegueira',
+      statusTurns: 2,
+      vfxColor: '#f97316',
+      description:
+        '1.4x MAG e aplica Queimadura (6% HP/t) e Cegueira (35% chance de erro) por 2 turnos.',
+    },
+    {
+      id: 'soro_regenerador',
+      className: 'Alquimista',
+      name: 'Soro Regenerador',
+      manaCost: 3,
+      cooldown: 3,
+      targetType: 'all_allies',
+      damageType: 'support',
+      animationType: 'heal_buff',
+      powerMultiplier: 0,
+      healMultiplier: 0.9,
+      cleanseDebuff: true,
+      appliesStatus: 'res_up',
+      statusTurns: 2,
+      vfxColor: '#10b981',
+      description:
+        'Cura toda a equipe em 0.9x MAG, remove 1 debuff e concede +25% DEF/RES por 2 turnos.',
+    },
+    {
+      id: 'catalisador_letal',
+      className: 'Alquimista',
+      name: 'Catalisador Letal',
+      manaCost: 3,
+      cooldown: 3,
+      targetType: 'single_enemy',
+      damageType: 'magic',
+      animationType: 'magic_bolt',
+      powerMultiplier: 1.25,
+      detonateDots: true,
+      vfxColor: '#84cc16',
+      description:
+        '1.25x MAG e detona efeitos de Veneno, Queimadura e Deterioração no alvo causando dano extra por efeito ativo.',
     },
   ],
 };

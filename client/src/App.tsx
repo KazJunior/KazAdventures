@@ -4,9 +4,11 @@ import { AuthModal } from './components/AuthModal';
 import { BattleScene, type BattleSceneMode } from './components/BattleScene';
 import { BattleHUD } from './components/BattleHUD';
 import { CampfireModal } from './components/CampfireModal';
+import { ClassUnlockedModal } from './components/ClassUnlockedModal';
 import { EventModal } from './components/EventModal';
 import { ExpeditionMap } from './components/ExpeditionMap';
 import { LevelUpModal } from './components/LevelUpModal';
+import { MultiplayerLobby } from './components/MultiplayerLobby';
 import { PartySetupScreen } from './components/PartySetupScreen';
 import { ShopModal } from './components/ShopModal';
 import { TitleScreen } from './components/TitleScreen';
@@ -16,6 +18,7 @@ import { LeaderboardModal } from './components/ui/LeaderboardModal';
 import { RunEndScreen } from './components/ui/RunEndScreen';
 import { useAuthStore } from './store/authStore';
 import { useBattleStore } from './store/battleStore';
+import { useMultiplayerStore } from './store/multiplayerStore';
 
 export function App() {
   const screenPhase = useBattleStore((s) => s.screenPhase);
@@ -23,12 +26,15 @@ export function App() {
 
   useEffect(() => {
     void restoreSession();
+    return () => {
+      useMultiplayerStore.getState().disconnectFromRoom();
+    };
   }, [restoreSession]);
 
   const sceneMode: BattleSceneMode =
     screenPhase === 'title'
       ? 'menu'
-      : screenPhase === 'setup'
+      : screenPhase === 'setup' || screenPhase === 'lobby'
       ? 'setup'
       : screenPhase === 'campfire'
       ? 'campfire'
@@ -42,8 +48,11 @@ export function App() {
       {/* Stage 1: Cinematic Fullscreen Title Screen */}
       {screenPhase === 'title' && <TitleScreen />}
 
-      {/* Stage 3: Expedition Party Preparation Screen */}
+      {/* Stage 3: Expedition Party Preparation Screen (Solo) */}
       {screenPhase === 'setup' && <PartySetupScreen />}
+
+      {/* Co-op Multiplayer Room Lobby (3D live party showcase behind) */}
+      {screenPhase === 'lobby' && <MultiplayerLobby />}
 
       {/* 3D Inscryption-style War Table Campaign Map */}
       {screenPhase === 'map' && <ExpeditionMap />}
@@ -73,6 +82,9 @@ export function App() {
 
       {/* Hero Stat Allocation & Level 5/10/15 Milestone Skills Modal */}
       <LevelUpModal />
+
+      {/* Permanent Class Unlocked Commemorative Modal */}
+      <ClassUnlockedModal />
 
       {/* Global Leaderboard Modal */}
       <LeaderboardModal />
