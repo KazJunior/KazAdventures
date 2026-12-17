@@ -22,6 +22,7 @@ import {
   Trophy,
   Users,
   X,
+  Zap,
 } from 'lucide-react';
 import {
   getEffectiveSpeed,
@@ -30,7 +31,6 @@ import {
 } from '../store/battleStore';
 import { useMultiplayerStore } from '../store/multiplayerStore';
 import { getHeroControllerId } from '@shared/types';
-import { getAreaConfig } from '@shared/data/areas';
 import { COMBAT_MODIFIER_LABELS } from '@shared/data/events';
 import { findEvolutionById } from '@shared/data/evolutions';
 import { getKitSkillsForHero } from '@shared/utils/heroSkills';
@@ -40,12 +40,15 @@ import { StatusBadge } from './CombatantModel';
 
 export function BattleHUD() {
   const run = useBattleStore((s) => s.run);
+  const screenPhase = useBattleStore((s) => s.screenPhase);
   const phase = useBattleStore((s) => s.phase);
   const roundNumber = useBattleStore((s) => s.roundNumber);
+  const currentTurnIndex = useBattleStore((s) => s.currentTurnIndex);
   const initiativeOrder = useBattleStore((s) => s.initiativeOrder);
   const activeCombatantId = useBattleStore((s) => s.activeCombatantId);
   const allies = useBattleStore((s) => s.allies);
   const enemies = useBattleStore((s) => s.enemies);
+  const isAnimating = useBattleStore((s) => s.isAnimating);
   const pendingSkillId = useBattleStore((s) => s.pendingSkillId);
   const pendingTargetTeam = useBattleStore((s) => s.pendingTargetTeam);
   const itemsMenuOpen = useBattleStore((s) => s.itemsMenuOpen);
@@ -71,41 +74,270 @@ export function BattleHUD() {
   const openProgressionModal = useBattleStore((s) => s.openProgressionModal);
   const openLeaderboard = useBattleStore((s) => s.openLeaderboard);
   const returnToMenu = useBattleStore((s) => s.returnToMenu);
-  const triggerHostEnemyTurnWatchdog = useBattleStore(
-    (s) => s.triggerHostEnemyTurnWatchdog
-  );
+  const clearAnimationLock = useBattleStore((s) => s.clearAnimationLock);
+  const executeHostEnemyTurn = useBattleStore((s) => s.executeHostEnemyTurn);
 
   const mpMode = useMultiplayerStore((s) => s.mode);
+  const mpRoom = useMultiplayerStore((s) => s.room);
   const mpMembers = useMultiplayerStore((s) => s.members);
   const myPlayerId = useMultiplayerStore((s) => s.myPlayerId);
   const mpIsHost = useMultiplayerStore((s) => s.isHost);
-  const mpVersion = useMultiplayerStore((s) => s.version);
   const manualSync = useMultiplayerStore((s) => s.manualSync);
 
-  // 5-second Host Watchdog: if an enemy turn stalls > 5s without progressing, unlock & execute!
+  // Strict Host check reading both camelCase and snake_case room host fields
+  const roomHostId =
+    mpRoom?.hostPlayerId ??
+    (mpRoom as unknown as { host_player_id?: string } | null)?.host_player_id ??
+    null;
+  const isHost =
+    mpMode === 'multiplayer' &&
+    (Boolean(myPlayerId && roomHostId && roomHostId === myPlayerId) || mpIsHost);
+
+  const activeEnemyUnit =
+    enemies.find((e) => e.id === activeCombatantId && e.hp > 0) ?? null;
+  const isEnemyTurn =
+    screenPhase === 'battle' &&
+    phase === 'ENEMY_TURN' &&
+    Boolean(activeEnemyUnit);
+  const enemyTurnKey =
+    isEnemyTurn && activeEnemyUnit
+      ? `${roundNumber}:${currentTurnIndex}:${activeEnemyUnit.id}`
+      : null;
+
+  // Refs outside React re-render cycle so Pusher echoes with the SAME enemyTurnKey NEVER cancel active timers!
+  const scheduledTurnKeyRef = useRef<string | null>(null);
+  const inFlightTurnKeyRef = useRef<string | null>(null);
+  const scheduledTimerRef = useRef<number | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const retryCountByKeyRef = useRef<Record<string, number>>({});
+  const latestTurnKeyRef = useRef<string | null>(null);
+  const turnKeyStartedAtRef = useRef<{ key: string | null; at: number }>({
+    key: null,
+    at: 0,
+  });
+  const [showForceEnemyBtn, setShowForceEnemyBtn] = useState(false);
+  const [forcingEnemyTurn, setForcingEnemyTurn] = useState(false);
+
+  // Track exact timestamp when the current enemyTurnKey began
   useEffect(() => {
+    latestTurnKeyRef.current = enemyTurnKey;
+    if (enemyTurnKey !== turnKeyStartedAtRef.current.key) {
+      turnKeyStartedAtRef.current = {
+        key: enemyTurnKey,
+        at: enemyTurnKey ? Date.now() : 0,
+      };
+      setShowForceEnemyBtn(false);
+      setForcingEnemyTurn(false);
+      // Clear any stale scheduled/retry timer belonging to a PREVIOUS turn key
+      if (
+        scheduledTimerRef.current !== null &&
+        scheduledTurnKeyRef.current !== enemyTurnKey
+      ) {
+        window.clearTimeout(scheduledTimerRef.current);
+        scheduledTimerRef.current = null;
+        scheduledTurnKeyRef.current = null;
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+    }
+  }, [enemyTurnKey]);
+
+  // Clear timers only when leaving battle or unmounting
+  useEffect(() => {
+    if (screenPhase !== 'battle') {
+      if (scheduledTimerRef.current !== null) {
+        window.clearTimeout(scheduledTimerRef.current);
+        scheduledTimerRef.current = null;
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      scheduledTurnKeyRef.current = null;
+      inFlightTurnKeyRef.current = null;
+      setShowForceEnemyBtn(false);
+    }
+  }, [screenPhase]);
+
+  useEffect(() => {
+    return () => {
+      if (scheduledTimerRef.current !== null) {
+        window.clearTimeout(scheduledTimerRef.current);
+        scheduledTimerRef.current = null;
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      scheduledTurnKeyRef.current = null;
+      inFlightTurnKeyRef.current = null;
+    };
+  }, []);
+
+  // Hard 1200ms safety cap ensuring isAnimating NEVER remains stuck true
+  useEffect(() => {
+    if (!isAnimating) return;
+    const capTimer = window.setTimeout(() => {
+      clearAnimationLock();
+    }, 1200);
+    return () => window.clearTimeout(capTimer);
+  }, [isAnimating, clearAnimationLock]);
+
+  // SINGLE CENTRALIZED HOST ENEMY AI DRIVER — strictly keyed by [screenPhase, enemyTurnKey, isHost, isAnimating]
+  useEffect(() => {
+    if (screenPhase !== 'battle' || !isHost || !enemyTurnKey) {
+      return;
+    }
+    if (isAnimating) {
+      // Wait for animation to finish (guaranteed <= 1200ms) without cancelling existing timers
+      return;
+    }
+    // Immune to Pusher echoes: never double-schedule or cancel if THIS turnKey is already scheduled/in-flight!
     if (
-      mpMode !== 'multiplayer' ||
-      !mpIsHost ||
-      phase !== 'ENEMY_TURN' ||
-      enemies.length === 0
+      scheduledTurnKeyRef.current === enemyTurnKey ||
+      inFlightTurnKeyRef.current === enemyTurnKey
     ) {
       return;
     }
-    const timer = window.setTimeout(() => {
-      triggerHostEnemyTurnWatchdog();
-    }, 5000);
-    return () => window.clearTimeout(timer);
-  }, [
-    mpMode,
-    mpIsHost,
-    phase,
-    activeCombatantId,
-    roundNumber,
-    mpVersion,
-    enemies.length,
-    triggerHostEnemyTurnWatchdog,
-  ]);
+
+    const aliveCount = useBattleStore
+      .getState()
+      .enemies.filter((e) => e.hp > 0).length;
+    const delayMs = aliveCount >= 4 ? 550 : 800;
+
+    const scheduleExecution = (keyToRun: string, waitMs: number) => {
+      if (scheduledTimerRef.current !== null) {
+        window.clearTimeout(scheduledTimerRef.current);
+      }
+      scheduledTurnKeyRef.current = keyToRun;
+      scheduledTimerRef.current = window.setTimeout(() => {
+        scheduledTimerRef.current = null;
+        if (
+          latestTurnKeyRef.current !== keyToRun ||
+          inFlightTurnKeyRef.current === keyToRun
+        ) {
+          if (scheduledTurnKeyRef.current === keyToRun) {
+            scheduledTurnKeyRef.current = null;
+          }
+          return;
+        }
+        inFlightTurnKeyRef.current = keyToRun;
+        void (async () => {
+          try {
+            const res = await executeHostEnemyTurn(keyToRun, false);
+            if (!res.ok && res.retryable && latestTurnKeyRef.current === keyToRun) {
+              const attempts = (retryCountByKeyRef.current[keyToRun] ?? 0) + 1;
+              retryCountByKeyRef.current[keyToRun] = attempts;
+              if (attempts <= 3) {
+                console.warn(
+                  `[EnemyAI] Retry ${attempts}/3 agendado em 600ms para ${keyToRun}`
+                );
+                await manualSync();
+                if (latestTurnKeyRef.current === keyToRun) {
+                  retryTimerRef.current = window.setTimeout(() => {
+                    retryTimerRef.current = null;
+                    if (
+                      latestTurnKeyRef.current === keyToRun &&
+                      inFlightTurnKeyRef.current !== keyToRun
+                    ) {
+                      scheduledTurnKeyRef.current = null;
+                      scheduleExecution(keyToRun, 50);
+                    }
+                  }, 600);
+                }
+              }
+            }
+          } finally {
+            if (inFlightTurnKeyRef.current === keyToRun) {
+              inFlightTurnKeyRef.current = null;
+            }
+            if (scheduledTurnKeyRef.current === keyToRun) {
+              scheduledTurnKeyRef.current = null;
+            }
+          }
+        })();
+      }, waitMs);
+    };
+
+    scheduleExecution(enemyTurnKey, delayMs);
+    // CRITICAL: Do NOT clear scheduledTimerRef in cleanup here — only enemyTurnKey change / unmount clears it!
+  }, [screenPhase, enemyTurnKey, isHost, isAnimating]);
+
+  // Independent 3-second Host Watchdog + 7-second Emergency Button trigger (Zero Softlock!)
+  useEffect(() => {
+    if (screenPhase !== 'battle' || !isHost) {
+      setShowForceEnemyBtn(false);
+      return;
+    }
+
+    const intervalId = window.setInterval(() => {
+      const currentKey = latestTurnKeyRef.current;
+      const startedAt = turnKeyStartedAtRef.current.at;
+      if (!currentKey || startedAt <= 0) {
+        setShowForceEnemyBtn(false);
+        return;
+      }
+
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= 7000) {
+        setShowForceEnemyBtn(true);
+      }
+
+      if (elapsedMs > 3500) {
+        console.warn('[EnemyAI Watchdog] Turno inimigo parado > 3.5s; destravando automaticamente:', {
+          enemyTurnKey: currentKey,
+          elapsedMs,
+        });
+        clearAnimationLock();
+        inFlightTurnKeyRef.current = null;
+        scheduledTurnKeyRef.current = null;
+        if (scheduledTimerRef.current !== null) {
+          window.clearTimeout(scheduledTimerRef.current);
+          scheduledTimerRef.current = null;
+        }
+        inFlightTurnKeyRef.current = currentKey;
+        void (async () => {
+          try {
+            const res = await executeHostEnemyTurn(currentKey, true);
+            if (!res.ok && res.retryable) {
+              await manualSync();
+            }
+          } finally {
+            if (inFlightTurnKeyRef.current === currentKey) {
+              inFlightTurnKeyRef.current = null;
+            }
+          }
+        })();
+      }
+    }, 3000);
+
+    return () => window.clearInterval(intervalId);
+  }, [screenPhase, isHost, clearAnimationLock, executeHostEnemyTurn, manualSync]);
+
+  const handleForceEnemyTurn = async () => {
+    if (!isHost || forcingEnemyTurn) return;
+    sound.playClick();
+    setForcingEnemyTurn(true);
+    try {
+      if (scheduledTimerRef.current !== null) {
+        window.clearTimeout(scheduledTimerRef.current);
+        scheduledTimerRef.current = null;
+      }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      scheduledTurnKeyRef.current = null;
+      inFlightTurnKeyRef.current = null;
+      clearAnimationLock();
+      await manualSync();
+      await executeHostEnemyTurn(undefined, true);
+    } finally {
+      setForcingEnemyTurn(false);
+    }
+  };
 
   const prevBossPhaseRef = useRef<1 | 2>(bossPhase);
   const lastPhaseEventKeyRef = useRef<string | null>(null);
@@ -794,22 +1026,19 @@ export function BattleHUD() {
           </div>
         )}
 
-        {(activeNodeType === 'boss' || run.currentStage >= run.maxStages) && (
+        {activeBossUnit && (
           <div className="flex flex-col items-end gap-1">
             <div
               className={`rounded-lg border px-3 py-1 text-[11px] font-bold backdrop-blur-md shadow-lg ${
-                bossPhase === 2
+                (activeBossUnit.bossPhase ?? 1) === 2 || bossPhase === 2
                   ? 'border-amber-400 bg-rose-950/85 text-amber-200'
                   : 'border-rose-400/50 bg-slate-950/80 text-rose-200'
               }`}
             >
-              {
-                getAreaConfig(
-                  run.currentAct ?? 1,
-                  run.mapStateJson?.biomeId ?? run.biome
-                ).boss.name
-              }{' '}
-              • {bossPhase === 2 ? 'Fase 2 (Enfurecido)' : 'Fase 1'}
+              {activeBossUnit.name} •{' '}
+              {(activeBossUnit.bossPhase ?? 1) === 2 || bossPhase === 2
+                ? 'Fase 2 (Enfurecido)'
+                : 'Fase 1'}
             </div>
             {bossStoryNotes.map((note, idx) => (
               <div
@@ -1511,6 +1740,26 @@ export function BattleHUD() {
                 <span>
                   ⏳ Turno de @{activeUnit.ownerUsername ?? 'Aliado'} ({activeUnit.className})...
                 </span>
+              </div>
+            )}
+
+            {/* Host Emergency Escape Button if an enemy turn stalls > 7s in Multiplayer */}
+            {isCoop && isHost && isEnemyTurn && showForceEnemyBtn && (
+              <div className="mb-2.5 flex items-center justify-between gap-2 rounded-xl border border-amber-400/55 bg-amber-950/65 px-3 py-1.5 text-xs text-amber-100">
+                <span className="truncate font-semibold">
+                  Turno de {activeEnemyUnit?.name ?? 'Inimigo'} demorando...
+                </span>
+                <button
+                  type="button"
+                  disabled={forcingEnemyTurn}
+                  onClick={() => void handleForceEnemyTurn()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-amber-300/75 bg-amber-400 px-2.5 py-1 text-[11px] font-black text-slate-950 shadow hover:bg-amber-300 transition disabled:opacity-60"
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  {forcingEnemyTurn
+                    ? 'Executando...'
+                    : '⚡ Forçar Ação do Inimigo'}
+                </button>
               </div>
             )}
 

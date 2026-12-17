@@ -2404,19 +2404,10 @@ router.post('/:code/combat-action', async (req, res, next) => {
       runPatch,
     } = parsed.data;
 
-    // 1. Optimistic concurrency check
-    if (room.version !== expectedVersion) {
-      res.status(409).json({
-        code: 'VERSION_CONFLICT',
-        currentVersion: room.version,
-        error: 'Estado da sala desatualizado. Sincronize antes de agir.',
-      });
-      return;
-    }
-
-    // 2. Strict controller validation (Current hero controller vs Host for Enemy turn)
+    // 1. Inspect current combat state & actor before strict/tolerant version check
     const prevCombat = room.syncStateJson?.combatState as
       | {
+          phase?: string;
           activeCombatantId?: string;
           allies?: Array<{
             id?: string;
@@ -2439,6 +2430,33 @@ router.post('/:code/combat-action', async (req, res, next) => {
     const matchedAlly = prevAllies.find((a) => a.id === actorId);
     const matchedEnemy =
       prevEnemies.find((e) => e.id === actorId) || actorId.startsWith('enemy-');
+
+    // Optimistic concurrency check:
+    // If expectedVersion is slightly behind during consecutive Host enemy turns, accept it
+    // ONLY when the DB's active turn is STILL the exact same enemy actor!
+    let effectiveExpectedVersion = expectedVersion;
+    if (room.version !== expectedVersion) {
+      const isHostSameActiveEnemyTurn =
+        room.hostPlayerId === authUser.id &&
+        room.syncStateJson?.screenPhase === 'battle' &&
+        Boolean(matchedEnemy) &&
+        Boolean(actorId) &&
+        prevCombat?.activeCombatantId === actorId &&
+        Math.abs(room.version - expectedVersion) <= 3;
+
+      if (isHostSameActiveEnemyTurn) {
+        effectiveExpectedVersion = room.version;
+      } else {
+        res.status(409).json({
+          code: 'VERSION_CONFLICT',
+          currentVersion: room.version,
+          error: 'Estado da sala desatualizado. Sincronize antes de agir.',
+        });
+        return;
+      }
+    }
+
+    // 2. Strict controller validation (Current hero controller vs Host for Enemy turn)
 
     let isDelegatedAllyAction = false;
     let delegatedHeroOwnerId: string | undefined;
@@ -2584,7 +2602,9 @@ router.post('/:code/combat-action', async (req, res, next) => {
         ...buildAutoSaveFields(run, patchedPartyForSummary, combatNow),
         updatedAt: combatNow,
       })
-      .where(and(eq(rooms.id, room.id), eq(rooms.version, expectedVersion)))
+      .where(
+        and(eq(rooms.id, room.id), eq(rooms.version, effectiveExpectedVersion))
+      )
       .returning();
 
     if (!updatedRoom) {

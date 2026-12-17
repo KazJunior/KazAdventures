@@ -1260,7 +1260,12 @@ registerMultiplayerBridge({
   isMultiplayer: () => useMultiplayerStore.getState().mode === 'multiplayer',
   getRoomCode: () => useMultiplayerStore.getState().roomCode,
   getVersion: () => useMultiplayerStore.getState().version,
-  isHost: () => useMultiplayerStore.getState().isHost,
+  isHost: () => {
+    const st = useMultiplayerStore.getState();
+    const myId = st.myPlayerId ?? useAuthStore.getState().user?.id ?? null;
+    const hostId = st.room ? resolveRoomHostId(st.room) : '';
+    return Boolean(myId && hostId && hostId === myId) || st.isHost;
+  },
   getMyPlayerId: () =>
     useMultiplayerStore.getState().myPlayerId ??
     useAuthStore.getState().user?.id ??
@@ -1275,11 +1280,12 @@ registerMultiplayerBridge({
     const authUser = useAuthStore.getState().user;
     const myPlayerId =
       authUser?.id ?? useMultiplayerStore.getState().myPlayerId;
+    const hostId = resolveRoomHostId(room);
     useMultiplayerStore.setState({
       room,
       members,
       version: room.version,
-      isHost: Boolean(myPlayerId && room.hostPlayerId === myPlayerId),
+      isHost: Boolean(myPlayerId && hostId === myPlayerId),
       errorMessage: null,
     });
   },

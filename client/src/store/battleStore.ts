@@ -2059,6 +2059,8 @@ export interface BattleStoreState {
   bossChargingWarning: string | null;
   bossStoryNotes: string[];
   isBusy: boolean;
+  isAnimating: boolean;
+  isSubmittingAction: boolean;
   checkingActiveRun: boolean;
   syncState: SyncState;
   saveToastMessage: string | null;
@@ -2089,6 +2091,11 @@ export interface BattleStoreState {
     run: RunDTO | null,
     lastPlayedActionId: string | null
   ) => string | null;
+  clearAnimationLock: () => void;
+  executeHostEnemyTurn: (
+    expectedTurnKey?: string,
+    force?: boolean
+  ) => Promise<{ ok: boolean; retryable?: boolean }>;
   triggerHostEnemyTurnWatchdog: () => void;
   checkActiveRun: (username: string) => Promise<RunDTO | null>;
   startNewRun: (
@@ -2198,6 +2205,7 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     }
   > = {};
   let hostAiLoopBusy = false;
+  let lastPushFailedRetryable = false;
 
   function resetTurnRecorder() {
     recordedPopups = [];
@@ -2293,6 +2301,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
         : undefined;
     resetTurnRecorder();
 
+    set({ isSubmittingAction: true });
+    lastPushFailedRetryable = false;
     try {
       const res = await api.sendRoomCombatAction(code, {
         expectedVersion: mp.getVersion(),
@@ -2307,24 +2317,22 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       mp.acceptServerUpdate(res.room, res.members, res.run, actionEvent?.id ?? null);
       return true;
     } catch (err) {
+      lastPushFailedRetryable = true;
       const wasEnemyTurn =
         hostAiLoopBusy ||
         get().phase === 'ENEMY_TURN' ||
         Boolean(actionEvent?.actorId?.startsWith('enemy-'));
 
-      // CRITICAL: Release Host AI lock BEFORE resyncing so applyMultiplayerRoomState / retry can act!
       if (wasEnemyTurn) {
         hostAiLoopBusy = false;
       }
 
       if (err instanceof ApiError && err.status === 409) {
-        // Optimistic lock conflict -> resync authoritative state cleanly & schedule retry if still enemy turn
+        console.warn('[EnemyAI] 409 Conflict em combat-action; ressincronizando estado...', {
+          expectedVersion: mp.getVersion(),
+          actorId: actionEvent?.actorId,
+        });
         await mp.forceResync();
-        if (wasEnemyTurn && mp.isHost()) {
-          window.setTimeout(() => {
-            get().triggerHostEnemyTurnWatchdog();
-          }, 500);
-        }
         return false;
       }
 
@@ -2337,11 +2345,10 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
 
       if (wasEnemyTurn && mp.isHost()) {
         await mp.forceResync();
-        window.setTimeout(() => {
-          get().triggerHostEnemyTurnWatchdog();
-        }, 500);
       }
       return false;
+    } finally {
+      set({ isSubmittingAction: false });
     }
   }
 
@@ -2440,30 +2447,44 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       color
     );
 
-    updateCombatant(actor.id, (c) => ({
-      ...c,
-      motion: {
-        id: uid('mot'),
-        type,
-        targetPos: primaryTargetPos,
-        startedAt,
-        impactDelayMs,
-        durationMs,
-      },
-    }));
+    const cappedImpactMs = Math.min(impactDelayMs, 750);
+    const cappedTotalMs = Math.min(durationMs, 1100);
+    set({ isAnimating: true });
+    // Hard 1200ms safety ceiling so isAnimating can NEVER remain stuck true
+    const safetyTimer = window.setTimeout(() => {
+      if (get().isAnimating) {
+        set({ isAnimating: false });
+      }
+    }, 1200);
 
-    await delay(impactDelayMs);
+    try {
+      updateCombatant(actor.id, (c) => ({
+        ...c,
+        motion: {
+          id: uid('mot'),
+          type,
+          targetPos: primaryTargetPos,
+          startedAt,
+          impactDelayMs: cappedImpactMs,
+          durationMs: cappedTotalMs,
+        },
+      }));
 
-    onImpact();
+      await delay(cappedImpactMs);
 
-    if (shakeOnImpact && shakeOnImpact > 0) {
-      triggerCameraShake(shakeOnImpact, 280);
+      onImpact();
+
+      if (shakeOnImpact && shakeOnImpact > 0) {
+        triggerCameraShake(shakeOnImpact, 280);
+      }
+
+      const remainingMs = Math.max(180, cappedTotalMs - cappedImpactMs);
+      await delay(remainingMs);
+    } finally {
+      window.clearTimeout(safetyTimer);
+      updateCombatant(actor.id, (c) => ({ ...c, motion: null, anim: 'idle' }));
+      set({ isAnimating: false });
     }
-
-    const remainingMs = Math.max(220, durationMs - impactDelayMs);
-    await delay(remainingMs);
-
-    updateCombatant(actor.id, (c) => ({ ...c, motion: null, anim: 'idle' }));
   }
 
   function toPartyMemberState(live: BattleCombatant, idx: number): PartyMemberState {
@@ -4151,23 +4172,11 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       });
 
       const mp = getMpBridge();
-      const aliveEnemiesForPace = get().enemies.filter((e) => e.hp > 0).length;
-      const aiPaceMs = aliveEnemiesForPace >= 4 ? 550 : 850;
       if (mp.isMultiplayer()) {
-        // In Co-op Multiplayer, ONLY the Host drives monster AI (faster ~550ms pace when 4-5 enemies alive!)
-        if (!mp.isHost() || hostAiLoopBusy) {
-          return;
-        }
-        hostAiLoopBusy = true;
-        try {
-          await delay(aiPaceMs);
-          const freshEnemy = findCombatant(currentActor.id);
-          if (freshEnemy && freshEnemy.hp > 0 && get().screenPhase === 'battle') {
-            await runEnemyAiTurn(freshEnemy);
-          }
-        } finally {
-          hostAiLoopBusy = false;
-        }
+        // In Co-op Multiplayer, the single centralized Host AI driver in BattleHUD
+        // schedules & executes enemy turns by unique `enemyTurnKey` (`round:turnIndex:actorId`),
+        // preventing recursive lockouts across consecutive enemy turns!
+        return;
       } else {
         await runEnemyAiTurn(currentActor);
       }
@@ -5528,7 +5537,28 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       }
     }
 
-    if (primaryTargets.length === 0) return;
+    if (primaryTargets.length === 0) {
+      // All heroes are airborne or untargetable -> record clean pass turn so turn ALWAYS advances!
+      if (getMpBridge().isMultiplayer()) {
+        recordedActionMeta = {
+          actorId: actor.id,
+          targetIds: [actor.id],
+          animationType: 'shield',
+          vfxColor: '#94a3b8',
+        };
+      }
+      spawnDamagePopup(actor.position, 'SEM ALVO', 'status', actor.hudHeight);
+      set((s) => ({
+        combatLog: [
+          ...s.combatLog,
+          makeLog(
+            `${actor.name} não encontrou nenhum alvo ao alcance e manteve a guarda.`,
+            'enemy'
+          ),
+        ].slice(-30),
+      }));
+      return;
+    }
 
     if (isMagic) sound.playMagic();
     else sound.playAttack();
@@ -5918,17 +5948,46 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
       console.error(`[EnemyAI] Erro no turno de '${enemy.name}' (${enemy.id}). Executando ataque básico de segurança:`, err);
       try {
         const aliveAllies = get().allies.filter((a) => a.hp > 0);
-        const target = aliveAllies[0];
-        if (target) {
-          const useMagic = enemy.mag > enemy.atk;
-          const power = getEffectiveAttackerPower(enemy, useMagic);
-          const dmg = calculateDamage(power, 1.0, useMagic, target, false);
+        const groundedAllies = aliveAllies.filter(
+          (a) => !a.statuses.some((st) => st.type === 'no_ar')
+        );
+        const pool = groundedAllies.length > 0 ? groundedAllies : aliveAllies;
+        const target =
+          pool.length > 0
+            ? pool[Math.floor(Math.random() * pool.length)]
+            : undefined;
+        if (target && !target.statuses.some((st) => st.type === 'no_ar')) {
+          const power = getEffectiveAttackerPower(enemy, false);
+          const dmg = calculateDamage(power, 1.0, false, target, false);
+          if (getMpBridge().isMultiplayer()) {
+            recordedActionMeta = {
+              actorId: enemy.id,
+              targetIds: [target.id],
+              animationType: 'melee_slash',
+              vfxColor: '#f87171',
+            };
+          }
           sound.playHit(false);
           applyEnemyHitToHero(target, dmg, false, enemy);
           set((s) => ({
             combatLog: [
               ...s.combatLog,
               makeLog(`${enemy.name} atacou ${target.name} (-${dmg}).`, 'enemy'),
+            ].slice(-30),
+          }));
+        } else {
+          if (getMpBridge().isMultiplayer()) {
+            recordedActionMeta = {
+              actorId: enemy.id,
+              targetIds: [enemy.id],
+              animationType: 'shield',
+              vfxColor: '#94a3b8',
+            };
+          }
+          set((s) => ({
+            combatLog: [
+              ...s.combatLog,
+              makeLog(`${enemy.name} passou o turno sem alvo válido.`, 'enemy'),
             ].slice(-30),
           }));
         }
@@ -7624,6 +7683,8 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
     bossChargingWarning: null,
     bossStoryNotes: [],
     isBusy: false,
+    isAnimating: false,
+    isSubmittingAction: false,
     checkingActiveRun: false,
     syncState: 'idle',
     saveToastMessage: null,
@@ -8176,80 +8237,98 @@ export const useBattleStore = create<BattleStoreState>((set, get) => {
           : s.combatLog,
       }));
 
-      // If synced state places an Enemy as active actor, Host automatically drives its AI turn!
-      const mp = getMpBridge();
-      if (
-        sync.screenPhase === 'battle' &&
-        nextPhase === 'ENEMY_TURN' &&
-        mp.isMultiplayer() &&
-        mp.isHost() &&
-        !hostAiLoopBusy
-      ) {
-        const activeEnemy = nextEnemies.find(
-          (e) => e.id === nextActiveId && e.hp > 0
-        );
-        if (activeEnemy) {
-          const aliveEnemyCount = nextEnemies.filter((e) => e.hp > 0).length;
-          const aiPaceMs = aliveEnemyCount >= 4 ? 550 : 850;
-          hostAiLoopBusy = true;
-          window.setTimeout(() => {
-            void (async () => {
-              try {
-                const liveEnemy = findCombatant(activeEnemy.id);
-                if (
-                  liveEnemy &&
-                  liveEnemy.hp > 0 &&
-                  get().screenPhase === 'battle' &&
-                  get().activeCombatantId === liveEnemy.id
-                ) {
-                  await runEnemyAiTurn(liveEnemy);
-                }
-              } finally {
-                hostAiLoopBusy = false;
-              }
-            })();
-          }, aiPaceMs);
-        }
-      }
-
+      // NOTE: Host enemy AI turns are driven exclusively by the single centralized
+      // useEffect + watchdog in BattleHUD.tsx keyed by `enemyTurnKey` (`round:turnIndex:actorId`),
+      // eliminating duplicate scheduling and Pusher-echo cancellations!
       return nextPlayedId;
     },
 
-    triggerHostEnemyTurnWatchdog: () => {
+    clearAnimationLock: () => {
+      set({ isAnimating: false });
+    },
+
+    executeHostEnemyTurn: async (expectedTurnKey?: string, force = false) => {
       const mp = getMpBridge();
       const s = get();
-      if (
-        !mp.isMultiplayer() ||
-        !mp.isHost() ||
-        s.screenPhase !== 'battle' ||
-        s.phase !== 'ENEMY_TURN' ||
-        s.enemies.length === 0
-      ) {
-        return;
-      }
-      const activeEnemy =
-        s.enemies.find((e) => e.id === s.activeCombatantId && e.hp > 0) ??
-        s.enemies.find((e) => e.hp > 0);
-      if (!activeEnemy) return;
+      const isHostNow = mp.isHost();
 
-      console.warn(
-        `[HostWatchdog] Destravando turno inimigo parado: ${activeEnemy.name} (${activeEnemy.id})`
-      );
-      hostAiLoopBusy = true;
-      void (async () => {
-        try {
-          const liveEnemy = findCombatant(activeEnemy.id);
-          if (
-            liveEnemy &&
-            liveEnemy.hp > 0 &&
-            get().screenPhase === 'battle'
-          ) {
-            await runEnemyAiTurn(liveEnemy);
-          }
-        } finally {
-          hostAiLoopBusy = false;
+      if (!mp.isMultiplayer() || !isHostNow || s.screenPhase !== 'battle') {
+        return { ok: false, retryable: false };
+      }
+
+      const currentActiveEnemy =
+        s.enemies.find((e) => e.id === s.activeCombatantId && e.hp > 0) ??
+        (force ? s.enemies.find((e) => e.hp > 0) : undefined);
+
+      const currentTurnKey = currentActiveEnemy
+        ? `${s.roundNumber}:${s.currentTurnIndex}:${currentActiveEnemy.id}`
+        : null;
+
+      console.info('[EnemyAI]', {
+        activeCombatant: currentActiveEnemy
+          ? `${currentActiveEnemy.name} (${currentActiveEnemy.id})`
+          : s.activeCombatantId,
+        isHost: isHostNow,
+        enemyTurnKey: currentTurnKey,
+        expectedTurnKey: expectedTurnKey ?? null,
+        phase: s.phase,
+        isAnimating: s.isAnimating,
+        isSubmittingAction: s.isSubmittingAction,
+        hostAiLoopBusy,
+        force,
+      });
+
+      if (!currentActiveEnemy || !currentTurnKey) {
+        // Active combatant might be a dead enemy left over in turn index -> force advance safely!
+        if (force && s.phase === 'ENEMY_TURN' && s.enemies.some((e) => e.hp > 0)) {
+          await checkOutcomeAndContinue();
+          return { ok: true };
         }
-      })();
+        return { ok: false, retryable: false };
+      }
+
+      if (expectedTurnKey && expectedTurnKey !== currentTurnKey && !force) {
+        return { ok: false, retryable: false };
+      }
+
+      if (s.phase !== 'ENEMY_TURN' && !force) {
+        return { ok: false, retryable: false };
+      }
+
+      if (force) {
+        hostAiLoopBusy = false;
+        set({ isAnimating: false, isSubmittingAction: false, phase: 'ENEMY_TURN' });
+      } else if (hostAiLoopBusy || s.isSubmittingAction || s.isAnimating) {
+        // Previous action animation or HTTP commit still wrapping up -> let driver retry cleanly!
+        return { ok: false, retryable: true };
+      }
+
+      hostAiLoopBusy = true;
+      set({ isSubmittingAction: true });
+      lastPushFailedRetryable = false;
+
+      try {
+        const liveEnemy = findCombatant(currentActiveEnemy.id);
+        if (!liveEnemy || liveEnemy.hp <= 0 || get().screenPhase !== 'battle') {
+          if (get().screenPhase === 'battle' && get().phase === 'ENEMY_TURN') {
+            await checkOutcomeAndContinue();
+          }
+          return { ok: true };
+        }
+
+        await runEnemyAiTurn(liveEnemy);
+        return { ok: !lastPushFailedRetryable, retryable: lastPushFailedRetryable };
+      } catch (err) {
+        console.error('[EnemyAI] Exceção não tratada em executeHostEnemyTurn:', err);
+        return { ok: false, retryable: true };
+      } finally {
+        hostAiLoopBusy = false;
+        set({ isAnimating: false, isSubmittingAction: false });
+      }
+    },
+
+    triggerHostEnemyTurnWatchdog: () => {
+      void get().executeHostEnemyTurn(undefined, true);
     },
 
     openProgressionModal: () => {
